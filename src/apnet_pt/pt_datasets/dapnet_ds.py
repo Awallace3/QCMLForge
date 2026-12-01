@@ -34,9 +34,13 @@ pretrained_pairwise_model_path = None
 def clean_str_for_filename(string):
     """
     Remove all non-alphanumeric characters from a string and replace spaces with underscores.
+
+    "(", ")" and "+" are encoded first ("_LP_", "_RP_", "plus") so that
+    levels of theory differing only in them (SAPT2 vs SAPT2+) keep distinct
+    model and target-cache file names.
     """
     # Remove all non-alphanumeric characters
-    string = string.replace("(", "_LP_").replace(")", "_RP_")
+    string = string.replace("(", "_LP_").replace(")", "_RP_").replace("+", "plus")
     string = "".join(e for e in string if e.isalnum() or e.isspace() or e in ["-", "_"])
     # Replace spaces with underscores
     string = string.replace(" ", "_")

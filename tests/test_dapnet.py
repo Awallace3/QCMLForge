@@ -104,6 +104,22 @@ def test_dapnet2_architecture():
     print(output)
     assert np.allclose(output[0], target_energies, atol=1e-6)
 
+def test_clean_str_for_filename_keeps_plus_levels_distinct():
+    from apnet_pt.pt_datasets.dapnet_ds import clean_str_for_filename
+
+    sapt2 = clean_str_for_filename("SAPT2/aug-cc-pVDZ/SA")
+    sapt2_plus = clean_str_for_filename("SAPT2+/aug-cc-pVDZ/SA")
+    assert sapt2 == "SAPT2aug-cc-pVDZSA"
+    assert sapt2_plus == "SAPT2plusaug-cc-pVDZSA"
+    assert clean_str_for_filename("CCSD(T)/CBS/CP") == "CCSD_LP_T_RP_CBSCP"
+    assert (
+        apnet_pt.pretrained_models._format_dapnet2_level_of_theory(
+            f"{sapt2_plus}_CCSD_LP_T_RP_CBSCP.pt"
+        )
+        == "SAPT2+/aug-cc-pVDZ/SA"
+    )
+
+
 def test_dapnet2_pretrained_levels_are_user_facing():
     levels = apnet_pt.pretrained_models.dapnet2_levels_of_theory_pretrained()
 
