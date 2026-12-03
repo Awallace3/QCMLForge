@@ -759,7 +759,7 @@ _DAPNET2_TARGET_SUFFIX = f"_{clean_str_for_filename('CCSD(T)/CBS/CP')}.pt"
 
 
 def _decode_dapnet2_method(method: str) -> str:
-    return method.replace("_LP_", "(").replace("_RP_", ")")
+    return method.replace("_LP_", "(").replace("_RP_", ")").replace("plus", "+")
 
 
 def _format_dapnet2_level_of_theory(filename: str) -> str:
