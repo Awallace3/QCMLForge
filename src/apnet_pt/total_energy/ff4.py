@@ -862,9 +862,20 @@ class FF4FullEnergy(nn.Module):
         N = z.shape[0]
 
         R_td = R.to(td)
-        q_trunk = q_mon if self.use_charge_embed else torch.zeros_like(q_mon)
+        num_unpaired = batch.get("num_unpaired_electrons")
+        if self.use_charge_embed:
+            q_trunk = q_mon
+        else:
+            # Compute spin parity from the true formal charge before zeroing
+            # q_trunk so closed-shell ions (e.g. Na+, Cl-) remain singlets.
+            if num_unpaired is None:
+                z_sum = mon.new_zeros(q_mon.shape, dtype=torch.long).index_add(
+                    0, mon, z
+                )
+                num_unpaired = (z_sum - q_mon.round().long()) & 1
+            q_trunk = torch.zeros_like(q_mon)
         x, ev, q_so3lr = self.so3lr_trunk(
-            z, R_td, edges, mon, q_trunk, batch.get("num_unpaired_electrons")
+            z, R_td, edges, mon, q_trunk, num_unpaired
         )
 
         # Edge-gated FF1Layer physics adapter on structure-wide edges within r_cut_topo

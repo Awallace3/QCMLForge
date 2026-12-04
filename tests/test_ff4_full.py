@@ -337,6 +337,36 @@ def test_exact_2nd_order_polarization_force_loss_gradients():
         assert an == pytest.approx(fd, rel=1e-4, abs=1e-7)
 
 
+def test_no_charge_embed_spectator_size_extensivity():
+    """With use_charge_embed=False, a distant closed-shell ion (10 A away) must
+    not perturb neutral spectator water's SO3LR trunk features (x, ev) or spin."""
+    torch.manual_seed(11)
+    model = FF4FullEnergy.from_preset(
+        "so3lr-tauri-s-2606", groups=["toy|PBE0+MBD"],
+        n_feat=32, n_chan=8, topo_hidden=32, phi_hidden=32,
+        use_charge_embed=False, elst_screen="topo", use_nlh=True,
+        trunk_dtype=torch.float64, physics_dtype=torch.float64,
+    )
+    model.eval()
+    rec_h2o = {
+        "atomic_numbers": WATER[0], "positions": WATER[1], "charge": 0, "multiplicity": 1,
+        "energy": 0.0, "forces": np.zeros((3, 3)),
+        "source": "toy", "theory": "PBE0+MBD", "subset": "probe",
+    }
+    rec_na_h2o = _ion_water_record(z_ion=11, charge=1, sep=10.0)
+    b_iso = tb.batch_from_records([rec_h2o], r_cut=4.5)
+    b_sep = tb.batch_from_records([rec_na_h2o], r_cut=4.5)
+    # Also test without explicit num_unpaired_electrons (as in v6cb dimer batches)
+    b_iso_ns = {k: v for k, v in b_iso.items() if k != "num_unpaired_electrons"}
+    b_sep_ns = {k: v for k, v in b_sep.items() if k != "num_unpaired_electrons"}
+    with torch.no_grad():
+        p_iso = model.forward_physics(b_iso_ns)
+        p_sep = model.forward_physics(b_sep_ns)
+    assert torch.allclose(p_iso["x"], p_sep["x"][1:], atol=1e-13)
+    assert torch.allclose(p_iso["ev"], p_sep["ev"][1:], atol=1e-13)
+    assert torch.allclose(p_iso["h"], p_sep["h"][1:], atol=1e-13)
+
+
 def test_spd_cholesky_guard_handles_non_spd_matrix():
     # Batch of 2: first SPD, second strongly indefinite (-0.5 on diagonal)
     A = torch.eye(6, dtype=torch.float64).unsqueeze(0).repeat(2, 1, 1)
