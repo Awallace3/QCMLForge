@@ -235,12 +235,18 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
         "ai": t(ai), "aj": t(aj), "pair_dimer": t(pdim), "n": len(records),
         "n_atoms": n_atoms,
         "charge": torch.as_tensor(charge, device=device),
+        # read by the SO3LR trunk's charge/spin embedding (one value per unit)
+        "num_unpaired_electrons": torch.as_tensor(
+            [int(r.get("multiplicity") or 1) - 1 for r in records], device=device)
+        if not frag_mode else None,
         "energy": torch.as_tensor(energy, dtype=torch.float64, device=device),
         "energy_ref": torch.as_tensor(e_ref, dtype=torch.float64, device=device),
         "forces": t(forces, torch.float64),
         "theory": [str(r.get("theory")) for r in records],
         "mode": mode,
     }
+    if batch["num_unpaired_electrons"] is None:
+        del batch["num_unpaired_electrons"]
     if frag_mode:
         batch.update({"intra_i": t(ii), "intra_j": t(ij), "intra_hops": t(ihop),
                       "intra_dimer": t(idim)})
