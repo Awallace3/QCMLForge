@@ -73,3 +73,72 @@ class OMol25ColabFit:
 def parse_metadata(text: str) -> dict:
     """Full JSON parse of one ``property_metadata`` (for audits/tests)."""
     return json.loads(text)
+
+
+# OPoly26 names end in ``..._<charge>_<multiplicity>/orca.tar.zst``; the
+# mirror has no charge/spin columns and its ``multiplicity`` column is 1 for
+# every row.  Checked on 54,000 rows (charges -4..+6, doublets): the suffix
+# matches electron-count parity every time.
+_OPOLY_NAME = re.compile(r"^OPoly26-train__(?P<path>.+?)/(?P<system>[^/]+)_"
+                         r"(?P<q>-?\d+)_(?P<m>\d+)/orca\.tar\.zst$")
+
+
+class OPoly26ColabFit:
+    """OPoly26 train from its ColabFit mirror (``colabfit/OPoly26-train``).
+
+    Units, positions, energies and forces as OMol25.  The per-row metadata
+    gives the theory (wB97M-V/def2-TZVPD, the OMol25 level; the mirror's
+    README says B97M-V/def2-SVP, which the metadata contradicts); a row with
+    other metadata is refused.  Subset = the generation path in the name
+    (for example ``omers/fragmented/random_copolymers``).
+    """
+
+    source = "opoly26"
+    _COLUMNS = ["names", "atomic_numbers", "positions", "energy",
+                "atomic_forces", "metadata"]
+
+    def __init__(self, raw: str, batch_rows: int = 4096):
+        self.raw, self.batch_rows = raw, batch_rows
+
+    def info(self) -> SourceInfo:
+        return SourceInfo(self.source, [THEORY], "total",
+                          "OPoly26 train via ColabFit; subset = generation path; "
+                          "charge and multiplicity from the name suffix", {})
+
+    def units(self) -> list[str]:
+        files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
+        return [os.path.basename(f)[:-len(".parquet")] for f in files]
+
+    def rows(self, unit: str) -> Iterator[tuple[str, dict]]:
+        pf = pq.ParquetFile(os.path.join(self.raw, "co", unit + ".parquet"))
+        for batch in pf.iter_batches(batch_size=self.batch_rows,
+                                     columns=self._COLUMNS):
+            meta = batch["metadata"]
+            ok = pc.and_(pc.match_substring(meta, "def2-TZVPD"),
+                         pc.match_substring(meta, "B97M-V"))
+            if not pc.all(ok).as_py():
+                bad = meta.filter(pc.invert(ok))[0].as_py()
+                raise ValueError(f"{unit}: unexpected theory metadata {bad[:200]!r}")
+            names = batch["names"].to_pylist()
+            z = batch["atomic_numbers"].to_pylist()
+            pos = batch["positions"].to_pylist()
+            frc = batch["atomic_forces"].to_pylist()
+            energy = batch["energy"].to_numpy(zero_copy_only=False)
+            for i in range(batch.num_rows):
+                name = names[i][0]
+                m = parse_opoly_name(name)
+                yield m["path"], make_row(
+                    self.source, f"{m['path']}/{m['system']}_{m['q']}_{m['m']}",
+                    z[i], pos[i], theory=THEORY, charge=m["q"],
+                    multiplicity=m["m"], energy=energy[i],
+                    forces=np.asarray(frc[i]))
+
+
+def parse_opoly_name(name: str) -> dict:
+    """``path``, ``system``, charge ``q`` and multiplicity ``m`` of an OPoly26
+    configuration name; raises on any other form."""
+    m = _OPOLY_NAME.match(name)
+    if m is None:
+        raise ValueError(f"unparsed OPoly26 name {name!r}")
+    return {"path": m["path"], "system": m["system"], "q": int(m["q"]),
+            "m": int(m["m"])}

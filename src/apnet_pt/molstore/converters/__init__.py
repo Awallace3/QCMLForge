@@ -31,6 +31,9 @@ def get_converter(name: str, raw: str, **kwargs) -> Converter:
     if name == "omol25":
         from .colabfit import OMol25ColabFit
         return OMol25ColabFit(raw, **kwargs)
+    if name == "opoly26":
+        from .colabfit import OPoly26ColabFit
+        return OPoly26ColabFit(raw, **kwargs)
     if name == "qcell":
         from .qcell import QCell
         return QCell(raw, **kwargs)
@@ -50,11 +53,19 @@ def get_converter(name: str, raw: str, **kwargs) -> Converter:
 
 
 def convert(conv: Converter, out: str, task: int = 0, n_tasks: int = 1,
-            log=print) -> dict:
-    """Convert this task's share of units (round robin); returns row counts."""
+            log=print, units: list[str] | None = None) -> dict:
+    """Convert this task's share of units (round robin); returns row counts.
+    ``units`` restricts the conversion to those units (a slice of a large
+    source); ``None`` converts every unit."""
     register_source(out, conv.info())
     done = {}
-    for i, unit in enumerate(conv.units()):
+    todo = conv.units()
+    if units is not None:
+        unknown = sorted(set(units) - set(todo))
+        if unknown:
+            raise ValueError(f"{conv.source}: unknown units {unknown}")
+        todo = [u for u in todo if u in set(units)]
+    for i, unit in enumerate(todo):
         if i % n_tasks != task:
             continue
         if unit_done(out, conv.source, unit):

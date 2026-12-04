@@ -104,3 +104,11 @@ def test_continuous_mode_has_no_topology():
     assert b["diag_hops"][:28].min() == 1 and b["diag_hops"][28:].max() == tb.MAX_HOPS
     plain = tb.batch_from_records(recs, r_cut=5.0)
     assert "diag_frag" not in plain and "diag_charge_rule" not in plain
+
+
+def test_heavy_elements_get_diagnostics_and_batches():
+    """Z > 54 (OMol25 metal complexes): continuous batches and diagnostics."""
+    pt = (np.array([78, 17, 17]), np.array([[0, 0, 0], [2.3, 0, 0], [-2.3, 0, 0]]))
+    b = tb.batch_from_records([_rec(*pt, charge=-1)], diagnostics=True)
+    assert b["diag_frag"].tolist() == [0, 0, 0]       # Pt-Cl bonded (r_cov 1.36+1.02)
+    assert b["z"].max() == 78

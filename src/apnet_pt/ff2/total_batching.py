@@ -50,7 +50,16 @@ RULE_NAMES = ("single_fragment", "ion_rule", "assumed_neutral", "ambiguous")
 # ``batching.covalent_fragments`` has no such exception.
 NONBONDING = frozenset({3, 4, 11, 12, 19, 20, 37, 38, 55, 56})
 
-_R_COV = np.asarray(ff1_elements.table("r_cov"))
+# FF-1's table (Cordero et al. 2008) stops at Xe; diagnostics extend it with
+# Cordero's radii for Cs..Rn and 1.5 A beyond, so OMol25/OPoly26 structures with
+# heavier elements still get covalent diagnostics (never model inputs).
+_CORDERO_55_86 = (2.44, 2.15, 2.07, 2.04, 2.03, 2.01, 1.99, 1.98, 1.98, 1.96,
+                  1.94, 1.92, 1.92, 1.89, 1.90, 1.87, 1.87, 1.75, 1.70, 1.62,
+                  1.51, 1.44, 1.41, 1.36, 1.36, 1.32, 1.45, 1.46, 1.48, 1.40,
+                  1.50, 1.50)
+_R_COV = np.concatenate([np.asarray(ff1_elements.table("r_cov"), np.float64),
+                         _CORDERO_55_86, np.full(119 - 87, 1.5)])
+assert len(_R_COV) == 119
 
 
 def bond_graph(z: np.ndarray, pos: np.ndarray) -> np.ndarray:

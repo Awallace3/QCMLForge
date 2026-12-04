@@ -24,12 +24,14 @@ from .converters import convert, get_converter
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("source", choices=["omol25", "qcell", "qcml", "qm7x", "aqm", "so3lr"])
+    ap.add_argument("source", choices=["omol25", "opoly26", "qcell", "qcml", "qm7x", "aqm", "so3lr"])
     ap.add_argument("--raw", required=True, help="raw download directory")
     ap.add_argument("--out", required=True, help="molstore root")
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--n-tasks", type=int, default=1)
     ap.add_argument("--list-units", action="store_true")
+    ap.add_argument("--units", default=None,
+                    help="comma-separated units to convert (a slice); default all")
     args = ap.parse_args(argv)
     conv = get_converter(args.source, args.raw)
     if args.list_units:
@@ -38,7 +40,8 @@ def main(argv=None) -> int:
     if not 0 <= args.task < args.n_tasks:
         ap.error("--task must be in [0, --n-tasks)")
     convert(conv, args.out, args.task, args.n_tasks,
-            log=lambda m: print(m, flush=True))
+            log=lambda m: print(m, flush=True),
+            units=args.units.split(",") if args.units else None)
     return 0
 
 
