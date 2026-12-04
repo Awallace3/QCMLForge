@@ -56,7 +56,7 @@ def test_batch_layout_is_ff2_compatible():
     z, pos = WATER
     recs = [_rec(*ETHANE), _rec(np.concatenate([z, z]),
                                 np.concatenate([pos, _shift(pos, 3.0)]))]
-    b = tb.batch_from_records(recs, r_cut=5.0)
+    b = tb.batch_from_records(recs, r_cut=5.0, mode="fragments")
     assert b["n"] == 2 and b["z"].shape == (14,)
     assert b["monomer"].tolist() == [0] * 8 + [1, 1, 1, 2, 2, 2]
     assert b["monomer_charge"].tolist() == [0.0, 0.0, 0.0]
@@ -67,7 +67,7 @@ def test_batch_layout_is_ff2_compatible():
     assert torch.all(b["monomer"][b["intra_i"]] == b["monomer"][b["intra_j"]])
     assert b["ai"].numel() == 9 and b["intra_i"].numel() == 28 + 6
     assert "pol_k" in b and b["slots"].shape == (2, 8)
-    wide = tb.batch_from_records(recs, r_cut=5.0, edge_scope="structure")
+    wide = tb.batch_from_records(recs, r_cut=5.0, mode="fragments", edge_scope="structure")
     assert wide["edges"].shape[1] > b["edges"].shape[1]
     assert b["has_energy"].all() and b["has_forces"].all()
 
@@ -76,7 +76,26 @@ def test_prepare_keeps_ion_exemption():
     z, pos = WATER
     cz = np.concatenate([[11], z])
     cpos = np.concatenate([[[0, 0, 0]], _shift(pos, 2.4)])
-    b = tb.batch_from_records([_rec(cz, cpos, charge=1)], r_cut=5.0)
+    b = tb.batch_from_records([_rec(cz, cpos, charge=1)], r_cut=5.0, mode="fragments")
     assert b["atom_frag"].tolist() == [0, 1, 1, 1]
     assert b["monomer_charge"].tolist() == [1.0, 0.0]
     assert b["theory"] == ["x"]
+
+
+def test_continuous_mode_has_no_topology():
+    z, pos = WATER
+    cz = np.concatenate([[11], z, z])
+    cpos = np.concatenate([[[0, 0, 0]], _shift(pos, 2.4), _shift(pos, -3.0)])
+    recs = [_rec(*ETHANE), _rec(cz, cpos, charge=1)]
+    b = tb.batch_from_records(recs, r_cut=5.0, diagnostics=True)
+    assert b["mode"] == "continuous"
+    assert torch.equal(b["monomer"], b["atom_dimer"])          # one unit per structure
+    assert b["monomer_charge"].tolist() == [0.0, 1.0]
+    assert b["ai"].numel() == 28 + 21                          # every pair i < j
+    assert "intra_i" not in b and "charge_rule" not in b
+    src, dst = b["edges"]
+    assert torch.equal(b["atom_dimer"][src], b["atom_dimer"][dst])
+    assert b["edges"].shape[1] > 0 and b["edge_same_frag"].all()
+    assert b["diag_frag_charge"].tolist() == [0, 1, 0, 0]       # diagnostics only
+    plain = tb.batch_from_records(recs, r_cut=5.0)
+    assert "diag_frag" not in plain and "diag_charge_rule" not in plain

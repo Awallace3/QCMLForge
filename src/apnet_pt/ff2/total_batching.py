@@ -19,8 +19,10 @@ infers them and reports how (``charge_rule``).  Energies are in eV and forces
 in eV/Angstrom, exactly as stored; ``energy_ref`` holds the per-element
 reference so ``energy - energy_ref`` is the trainable residual.
 
-Nothing here decides which intramolecular terms the model computes; the batch
-only carries what any such rule needs.
+The default is ``mode="continuous"``: no topology at all (one unit per
+structure, total charge only, structure-wide edges, all pairs), as SO3LR and
+PENNE do, so bonds can break and form.  The fragment layout above is
+``mode="fragments"``, kept for diagnostics and SAPT-style comparison.
 """
 
 from __future__ import annotations
@@ -146,45 +148,76 @@ def topology(z: np.ndarray, pos: np.ndarray, total_charge: int) -> dict:
 
 def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
                        reference=None, dtype: torch.dtype = torch.float64,
-                       device="cpu", edge_scope: str = "monomer") -> dict:
+                       device="cpu", mode: str = "continuous",
+                       edge_scope: str | None = None,
+                       diagnostics: bool = False) -> dict:
     """Molstore records (:class:`~apnet_pt.molstore.store.MolStore`) as one
     FF-2/FF-3 batch, passed through :func:`apnet_pt.ff2.batching.prepare`.
 
-    ``edge_scope="monomer"`` keeps FF-3's trunk graph (edges only inside a
-    covalent fragment); ``"structure"`` connects every atom pair of a
-    structure within ``r_cut``, as SO3LR does.
+    ``mode="continuous"`` (default) builds no topology: each structure is one
+    unit (``monomer == atom_dimer``) carrying only its total charge, trunk
+    edges connect every atom pair of the structure within ``r_cut``, and
+    ``ai``/``aj`` list every pair ``i < j`` of a structure.  Nothing depends on
+    bonds, fragments or molecule identity, so bonds may break and form.
+    ``diagnostics=True`` adds the covalent analysis as ``diag_frag``,
+    ``diag_frag_charge`` and ``diag_charge_rule`` (not model inputs).
+
+    ``mode="fragments"`` is the earlier dimer-style layout: covalent fragments
+    are monomers with inferred charges, ``ai``/``aj`` are cross-fragment pairs
+    and ``intra_*`` the within-fragment pairs with bond-graph hop counts.
+    ``edge_scope`` ("monomer" default here, or "structure") sets its trunk graph.
     """
+    if mode not in ("continuous", "fragments"):
+        raise ValueError(f"mode {mode!r}")
+    if mode == "continuous":
+        if edge_scope not in (None, "structure"):
+            raise ValueError("continuous mode has structure-wide edges only")
+        edge_scope = "structure"
+    edge_scope = edge_scope or "monomer"
     if edge_scope not in ("monomer", "structure"):
         raise ValueError(f"edge_scope {edge_scope!r}")
+    frag_mode = mode == "fragments"
     z_all, R_all, mon, mq, adim = [], [], [], [], []
     ai, aj, pdim, ii, ij, ihop, idim = [], [], [], [], [], [], []
     energy, e_ref, forces, rules, charge = [], [], [], [], []
+    dfrag, dq = [], []
     offset = n_mon = 0
     for s, rec in enumerate(records):
         z = np.asarray(rec["atomic_numbers"], np.int64)
         pos = np.asarray(rec["positions"], np.float64)
         n = len(z)
-        top = topology(z, pos, int(rec.get("charge") or 0))
+        q_tot = int(rec.get("charge") or 0)
+        top = topology(z, pos, q_tot) if (frag_mode or diagnostics) else None
         z_all.append(z)
         R_all.append(pos)
-        mon.append(top["frag"] + n_mon)
-        mq.append(top["frag_charge"])
         adim.append(np.full(n, s))
-        a, b = top["inter"]
+        if frag_mode:
+            mon.append(top["frag"] + n_mon)
+            mq.append(top["frag_charge"])
+            a, b = top["inter"]
+            a2, b2, h = top["intra"]
+            ii.append(a2 + offset), ij.append(b2 + offset), ihop.append(h)
+            idim.append(np.full(len(a2), s))
+            n_units = len(top["frag_charge"])
+        else:
+            mon.append(np.full(n, n_mon))
+            mq.append(np.array([q_tot]))
+            a, b = np.triu_indices(n, k=1)
+            n_units = 1
         ai.append(a + offset), aj.append(b + offset), pdim.append(np.full(len(a), s))
-        a, b, h = top["intra"]
-        ii.append(a + offset), ij.append(b + offset), ihop.append(h)
-        idim.append(np.full(len(a), s))
+        if top is not None:
+            rules.append(top["rule"])
+            dfrag.append(top["frag"] + (len(np.concatenate(dq)) if dq else 0))
+            dq.append(top["frag_charge"])
         e = rec.get("energy")
         energy.append(np.nan if e is None else e)
         e_ref.append(0.0 if reference is None or e is None
                      else reference.record_energy(rec))
         f = rec.get("forces")
         forces.append(np.full((n, 3), np.nan) if f is None else np.asarray(f))
-        rules.append(top["rule"])
-        charge.append(int(rec.get("charge") or 0))
+        charge.append(q_tot)
         offset += n
-        n_mon += len(top["frag_charge"])
+        n_mon += n_units
 
     def t(x, dt=torch.long):
         return torch.as_tensor(np.concatenate(x), dtype=dt, device=device)
@@ -192,31 +225,35 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     R = t(R_all, dtype)
     monomer = t(mon)
     atom_dimer = t(adim)
-    if edge_scope == "monomer":
-        edges = intramonomer_edges(R, monomer, r_cut)
-    else:
-        edges = intramonomer_edges(R, atom_dimer, r_cut)
+    scope = monomer if edge_scope == "monomer" else atom_dimer
+    edges = intramonomer_edges(R, scope, r_cut)
     n_atoms = torch.as_tensor([len(r["atomic_numbers"]) for r in records],
                               device=device)
     batch = {
         "z": t(z_all), "R": R, "edges": edges, "monomer": monomer,
         "monomer_charge": t(mq, torch.float64), "atom_dimer": atom_dimer,
         "ai": t(ai), "aj": t(aj), "pair_dimer": t(pdim), "n": len(records),
-        "intra_i": t(ii), "intra_j": t(ij), "intra_hops": t(ihop),
-        "intra_dimer": t(idim),
         "n_atoms": n_atoms,
         "charge": torch.as_tensor(charge, device=device),
-        "charge_rule": torch.as_tensor(rules, device=device),
         "energy": torch.as_tensor(energy, dtype=torch.float64, device=device),
         "energy_ref": torch.as_tensor(e_ref, dtype=torch.float64, device=device),
         "forces": t(forces, torch.float64),
+        "theory": [str(r.get("theory")) for r in records],
+        "mode": mode,
     }
+    if frag_mode:
+        batch.update({"intra_i": t(ii), "intra_j": t(ij), "intra_hops": t(ihop),
+                      "intra_dimer": t(idim)})
+    if rules:
+        key = "charge_rule" if frag_mode else "diag_charge_rule"
+        batch[key] = torch.as_tensor(rules, device=device)
+    if diagnostics:
+        batch["diag_frag"] = t(dfrag)
+        batch["diag_frag_charge"] = t(dq)
     batch["has_energy"] = ~torch.isnan(batch["energy"])
     batch["has_forces"] = ~torch.isnan(batch["forces"]).any(-1)
-    batch["theory"] = [str(r.get("theory")) for r in records]
-    # Our fragments (with the NONBONDING exemption) are FF-2's fragments too:
-    # setting them here stops ``prepare`` recomputing them with its own rule,
-    # which would merge Na+ with its water for ``fragment_qeq``.
+    # Set FF-2's fragment keys from our units so ``prepare`` does not recompute
+    # them with its covalent rule (which also merges Na+ with its water).
     batch["atom_frag"] = monomer
     batch["n_frag"] = torch.zeros(n_mon, dtype=torch.long, device=device)
     batch["edge_same_frag"] = monomer[edges[0]] == monomer[edges[1]]
