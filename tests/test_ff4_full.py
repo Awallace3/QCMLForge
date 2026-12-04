@@ -1,0 +1,405 @@
+"""Unit tests for FF4-full (monomer-agnostic continuous SAPT + total-energy model)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from apnet_pt.ff1.model import H2KCAL
+from apnet_pt.ff2 import batching as ff2_batching
+from apnet_pt.ff2 import physics
+from apnet_pt.ff2 import total_batching as tb
+from apnet_pt.total_energy import (
+    FF4FullEnergy,
+    LossConfig,
+    TrainConfig,
+    Trainer,
+    continuous_dimer_batch,
+    energy_and_forces,
+    topology_targets_from_batch,
+    zbl_switched_pairs,
+)
+
+WATER = (
+    np.array([8, 1, 1], dtype=np.int64),
+    np.array([[0.0, 0.0, 0.0], [0.957, 0.0, 0.0], [-0.240, 0.927, 0.0]]),
+)
+
+
+def _dimer_record(
+    sep: float = 2.9,
+    seed: int = 0,
+    charge: int = 0,
+    subset: str = "train__toy",
+) -> dict:
+    rng = np.random.default_rng(seed)
+    z = np.concatenate([WATER[0], WATER[0]])
+    r_b = WATER[1] + np.array([sep, 0.15, -0.10])
+    pos = np.concatenate([WATER[1], r_b], axis=0)
+    if seed != 0:
+        pos = pos + 0.02 * rng.standard_normal(pos.shape)
+    return {
+        "atomic_numbers": z,
+        "positions": pos,
+        "charge": charge,
+        "multiplicity": 1,
+        "energy": -0.5 + 0.01 * rng.standard_normal(),
+        "forces": 0.1 * rng.standard_normal(pos.shape),
+        "dipole": rng.standard_normal(3) * 0.5,
+        "source": "toy",
+        "theory": "PBE0+MBD",
+        "subset": subset,
+    }
+
+
+def _ion_water_record(z_ion: int = 11, charge: int = 1, sep: float = 2.4) -> dict:
+    z = np.concatenate([np.array([z_ion], dtype=np.int64), WATER[0]])
+    pos = np.concatenate([np.array([[0.0, 0.0, 0.0]]), WATER[1] + np.array([sep, 0.0, 0.0])])
+    return {
+        "atomic_numbers": z,
+        "positions": pos,
+        "charge": charge,
+        "multiplicity": 1,
+        "energy": -0.2,
+        "forces": np.zeros_like(pos),
+        "source": "toy",
+        "theory": "PBE0+MBD",
+        "subset": "train__toy",
+    }
+
+
+def _make_ff4(
+    groups=("toy|PBE0+MBD",),
+    *,
+    elst_screen: str = "none",
+    use_nlh: bool = False,
+    qeq_prior: str = "so3lr_q",
+    double: bool = True,
+    perturb_zero_heads: bool = False,
+) -> FF4FullEnergy:
+    torch.manual_seed(7)
+    dtype = torch.float64 if double else torch.float32
+    model = FF4FullEnergy.from_preset(
+        "so3lr-tauri-s-2606",
+        groups=list(groups),
+        n_feat=32,
+        n_chan=8,
+        topo_hidden=32,
+        phi_hidden=32,
+        elst_screen=elst_screen,
+        use_nlh=use_nlh,
+        qeq_prior=qeq_prior,
+        trunk_dtype=dtype,
+        physics_dtype=torch.float64,
+    )
+    if perturb_zero_heads:
+        with torch.no_grad():
+            for head in (
+                model.prop_head[-1],
+                model.beta_def_head[-1],
+                model.qeq.chi_mlp[-1],
+                model.qeq.eta_mlp[-1],
+            ):
+                head.weight.normal_(0.0, 0.05)
+                head.bias.normal_(0.0, 0.02)
+            if model.phi is not None:
+                model.phi[-1].weight.normal_(0.0, 0.05)
+                model.phi[-1].bias.normal_(0.0, 0.02)
+    return model
+
+
+def test_o3_invariance_equivariance_and_pair_symmetry():
+    model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    model.eval()
+    rec = _dimer_record(sep=2.8, seed=1)
+    b0 = tb.batch_from_records([rec], r_cut=5.0)
+    out0 = energy_and_forces(model, b0)
+
+    # Random improper rotation (reflection + rotation in O(3)) + translation
+    rng = np.random.default_rng(123)
+    Q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+    Q[:, 0] *= -1.0  # det = -1 to test O(3) parity as well as SO(3)
+    shift = np.array([3.7, -2.1, 5.4])
+    rec_rot = {**rec, "positions": rec["positions"] @ Q.T + shift}
+    b1 = tb.batch_from_records([rec_rot], r_cut=5.0)
+    out1 = energy_and_forces(model, b1)
+
+    Qt = torch.as_tensor(Q, dtype=torch.float64)
+    assert torch.allclose(out0["energy"], out1["energy"], atol=1e-11, rtol=1e-10)
+    assert torch.allclose(out0["components_kcal"], out1["components_kcal"], atol=1e-10, rtol=1e-10)
+    assert torch.allclose(out0["q"], out1["q"], atol=1e-12)
+    assert torch.allclose(out0["forces"] @ Qt.T, out1["forces"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(out0["dipole_eA"] @ Qt.T, out1["dipole_eA"], atol=1e-10, rtol=1e-9)
+    assert torch.allclose(out0["topo_probs_near"], out1["topo_probs_near"], atol=1e-12)
+
+    # Direct i <-> j symmetry check on TopologyHead
+    phys = model.forward_physics(b0)
+    src, dst = b0["ai"][phys["topo_pair_idx"]], b0["aj"][phys["topo_pair_idx"]]
+    l_ij, p_ij = model.topo_head(phys["x"], phys["ev"], b0["R"], src, dst)
+    l_ji, p_ji = model.topo_head(phys["x"], phys["ev"], b0["R"], dst, src)
+    assert torch.allclose(l_ij, l_ji, atol=1e-13)
+    assert torch.allclose(p_ij, p_ji, atol=1e-13)
+
+
+@pytest.mark.parametrize("elst_screen,use_nlh", [("none", False), ("topo", True)])
+def test_exact_finite_difference_forces_and_2nd_order_trunk_grads(elst_screen, use_nlh):
+    model = _make_ff4(elst_screen=elst_screen, use_nlh=use_nlh, perturb_zero_heads=True)
+    # Use a close separation (< 1.5 A on one contact when use_nlh=True) to exercise ZBL/NLH too
+    rec = _dimer_record(sep=2.3, seed=2)
+    if use_nlh:
+        # Bring one H close enough to exercise the NLH window (< 1.5 A)
+        rec["positions"] = rec["positions"].copy()
+        rec["positions"][3] = rec["positions"][1] + np.array([1.15, 0.1, 0.0])
+    b = tb.batch_from_records([rec], r_cut=5.0)
+
+    out = energy_and_forces(model, b, create_graph=True)
+    loss = (out["forces"] ** 2).mean() + (out["energy"] ** 2).mean()
+    loss.backward()
+
+    # Verify gradients reach unfrozen SO3LR trunk, TopologyHead, adapter, QEq, screens, and phi
+    for name, mod in (
+        ("so3lr_trunk", model.so3lr_trunk),
+        ("topo_head", model.topo_head),
+        ("adapter", model.adapter),
+        ("qeq", model.qeq),
+        ("phi", model.phi),
+    ):
+        grads = [p.grad for p in mod.parameters() if p.requires_grad and p.grad is not None]
+        assert grads, f"no gradients reached {name}"
+        assert all(torch.isfinite(g).all() for g in grads), f"non-finite grad in {name}"
+        assert sum(float(g.abs().sum()) for g in grads) > 0.0, f"zero grad in {name}"
+
+    # Finite-difference check of forces (-dE/dR) across multiple atoms/axes
+    model.zero_grad(set_to_none=True)
+    out_eval = energy_and_forces(model, b, create_graph=False)
+    h = 1e-6
+    for atom_idx, axis in ((0, 0), (1, 1), (3, 2), (4, 0)):
+        def eval_e(delta: float) -> float:
+            R_mod = b["R"].detach().clone()
+            R_mod[atom_idx, axis] += delta
+            with torch.no_grad():
+                return float(model({**b, "R": R_mod})["energy"].sum().item())
+
+        fd = -(eval_e(h) - eval_e(-h)) / (2.0 * h)
+        assert out_eval["forces"][atom_idx, axis].item() == pytest.approx(fd, rel=1e-5, abs=1e-7)
+
+
+@pytest.mark.parametrize("qeq_prior", ["so3lr_q", "none"])
+def test_global_qeq_exact_charge_conservation(qeq_prior):
+    model = _make_ff4(qeq_prior=qeq_prior, perturb_zero_heads=True)
+    recs = [
+        _dimer_record(sep=3.0, charge=0),
+        _ion_water_record(z_ion=11, charge=1, sep=2.5),
+        _ion_water_record(z_ion=17, charge=-1, sep=3.2),
+        # Single-atom bare ion (0 pairs edge case)
+        {
+            "atomic_numbers": np.array([11], dtype=np.int64),
+            "positions": np.array([[0.0, 0.0, 0.0]]),
+            "charge": 1,
+            "multiplicity": 1,
+            "energy": 0.0,
+            "forces": np.zeros((1, 3)),
+            "source": "toy",
+            "theory": "PBE0+MBD",
+            "subset": "train__toy",
+        },
+    ]
+    b = tb.batch_from_records(recs, r_cut=5.0)
+    out = model(b)
+    q = out["q"]
+    q_sum = torch.zeros(len(recs), dtype=torch.float64).index_add(0, b["atom_dimer"], q)
+    expected = torch.tensor([0.0, 1.0, -1.0, 1.0], dtype=torch.float64)
+    assert torch.allclose(q_sum, expected, atol=1e-13)
+    assert torch.isfinite(out["energy"]).all()
+
+
+def test_sapt_q9a_split_polarization_matches_manual_three_solves():
+    model = _make_ff4(perturb_zero_heads=True)
+    recs = [_dimer_record(sep=2.9, seed=3), _dimer_record(sep=3.4, seed=4)]
+    b = tb.batch_from_records(recs, r_cut=5.0)
+    atom_is_b = torch.tensor([False, False, False, True, True, True] * 2)
+
+    phys = model.forward_physics(b)
+    sapt = model.sapt_readout_q9a(phys, b, atom_is_b)
+
+    # Manually compute U_ind(AB) - U_ind(A; p_AB) - U_ind(B; p_AB) for each dimer
+    R_b, at = phys["R_b"], phys["atoms"]
+    ai, aj, pdim = b["ai"], b["aj"], b["pair_dimer"]
+    f_pair = phys["pol_field_pair"]
+    for d in range(2):
+        # Extract monomer A and B atom ranges for dimer d
+        a_idx = torch.arange(6 * d, 6 * d + 3)
+        b_idx = torch.arange(6 * d + 3, 6 * d + 6)
+
+        def mono_pol(atom_idx: Tensor) -> float:
+            # Build local single-monomer layout and sum same-monomer permanent field
+            lo, hi = int(atom_idx[0]), int(atom_idx[-1]) + 1
+            in_m = (ai >= lo) & (ai < hi) & (aj >= lo) & (aj < hi)
+            f_loc = torch.zeros((len(atom_idx), 3), dtype=torch.float64)
+            f_loc.index_add_(0, ai[in_m] - lo, f_pair[in_m, 0])
+            f_loc.index_add_(0, aj[in_m] - lo, f_pair[in_m, 1])
+            ad = torch.zeros(len(atom_idx), dtype=torch.long)
+            layout = ff2_batching.dimer_layout(ad, 1)
+            layout["atom_dimer"] = ad
+            e_h, _ = physics.polarization(
+                R_b[atom_idx], at["sqrt_alpha"][atom_idx], at["beta_pol"][atom_idx],
+                f_loc, layout, use_cholesky=True, check_spd=True,
+            )
+            return float(e_h.item()) * H2KCAL
+
+        e_pol_ref = float(phys["pol_kcal"][d].item()) - mono_pol(a_idx) - mono_pol(b_idx)
+        assert sapt["pol"][d].item() == pytest.approx(e_pol_ref, rel=1e-11, abs=1e-12)
+        assert sapt["q_a"][d].item() == pytest.approx(float(phys["q"][a_idx].sum().item()), abs=1e-14)
+
+
+def test_dipole_ift_gradient_matches_finite_difference():
+    model = _make_ff4(perturb_zero_heads=True)
+    b = tb.batch_from_records([_dimer_record(sep=2.7, seed=5)], r_cut=5.0)
+
+    out = model(b, compute_dipole_grad=True)
+    dip_loss = (out["dipole_eA"] ** 2).sum()
+    (g_pol_screen, g_prop) = torch.autograd.grad(
+        dip_loss, (model.screen_pol_logits, model.prop_head[-1].bias)
+    )
+    assert torch.isfinite(g_pol_screen).all()
+    assert torch.isfinite(g_prop).all()
+    assert g_pol_screen.abs().sum().item() > 1e-8
+
+    # Finite-difference check on screen_pol_logits (affects ONLY induced dipoles!)
+    # AND on prop_head[-1].bias[3] (alpha_iso, testing the full d(I+K)w* IFT term!)
+    eps = 1e-6
+    for idx in range(3):
+        with torch.no_grad():
+            orig = model.screen_pol_logits[idx].item()
+            model.screen_pol_logits[idx] = orig + eps
+            lp = float((model(b)["dipole_eA"] ** 2).sum().item())
+            model.screen_pol_logits[idx] = orig - eps
+            lm = float((model(b)["dipole_eA"] ** 2).sum().item())
+            model.screen_pol_logits[idx] = orig
+        fd = (lp - lm) / (2.0 * eps)
+        assert g_pol_screen[idx].item() == pytest.approx(fd, rel=1e-4, abs=1e-7)
+
+    alpha_idx = 3  # SCALAR_HEADS index of "alpha"
+    with torch.no_grad():
+        orig = model.prop_head[-1].bias[alpha_idx].item()
+        model.prop_head[-1].bias[alpha_idx] = orig + eps
+        lp = float((model(b)["dipole_eA"] ** 2).sum().item())
+        model.prop_head[-1].bias[alpha_idx] = orig - eps
+        lm = float((model(b)["dipole_eA"] ** 2).sum().item())
+        model.prop_head[-1].bias[alpha_idx] = orig
+    fd_alpha = (lp - lm) / (2.0 * eps)
+    assert g_prop[alpha_idx].item() == pytest.approx(fd_alpha, rel=1e-4, abs=1e-7)
+
+
+def test_spd_cholesky_guard_handles_non_spd_matrix():
+    # Batch of 2: first SPD, second strongly indefinite (-0.5 on diagonal)
+    A = torch.eye(6, dtype=torch.float64).unsqueeze(0).repeat(2, 1, 1)
+    A[1, 0, 0] = -0.5
+    A[1, 1, 1] = -0.2
+    rhs = torch.ones((2, 6, 1), dtype=torch.float64)
+    w, _, _, n_fb = physics.solve_spd_cholesky(A, rhs)
+    assert n_fb == 1
+    assert torch.isfinite(w).all()
+    assert torch.allclose(w[0], rhs[0], atol=1e-13)
+
+
+def test_boundary_masked_topology_targets_and_diag_guard():
+    # Stretched O-H bond sitting right inside the covalent-cutoff transition band
+    # r_cov(O)=0.66, r_cov(H)=0.31 -> r_bond = 1.25 * 0.97 = 1.2125 A; put H at 1.22 A
+    z = np.array([8, 1, 1], dtype=np.int64)
+    pos = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 1.22, 0.0]])
+    rec = {
+        "atomic_numbers": z, "positions": pos, "charge": 0, "multiplicity": 1,
+        "energy": 0.0, "forces": np.zeros((3, 3)),
+        "source": "toy", "theory": "PBE0+MBD", "subset": "train__toy",
+    }
+    b_diag = tb.batch_from_records([rec], diagnostics=True)
+    model = _make_ff4()
+    with pytest.raises(ValueError, match="diag_"):
+        energy_and_forces(model, b_diag)
+
+    b = {k: v for k, v in b_diag.items() if not k.startswith("diag_")}
+    cls, valid = topology_targets_from_batch(b)
+    # Pairs are (0,1)=O-H_eq (0.96 A, valid 1-2), (0,2)=O-H_stretched (1.22 A, masked!), (1,2)=H-H (masked!)
+    assert cls[0].item() == 0 and bool(valid[0].item()) is True
+    assert bool(valid[1].item()) is False
+    assert bool(valid[2].item()) is False
+
+
+def test_zbl_switched_smooth_and_zero_outside_cutoff():
+    r = torch.tensor([0.5, 0.96, 1.49, 1.50, 2.50], dtype=torch.float64, requires_grad=True)
+    zi = torch.tensor([8, 8, 8, 8, 8], dtype=torch.long)
+    zj = torch.tensor([1, 1, 1, 1, 1], dtype=torch.long)
+    e = zbl_switched_pairs(r, zi, zj, r_cut=1.5)
+    assert e[0].item() > e[1].item() > e[2].item() > 0.0
+    assert e[3].item() == 0.0 and e[4].item() == 0.0
+    (g,) = torch.autograd.grad(e.sum(), r, create_graph=True)
+    assert torch.isfinite(g).all()
+    assert g[0].item() < 0.0
+    assert g[3].item() == 0.0 and g[4].item() == 0.0
+    (g2,) = torch.autograd.grad(g.sum(), r)
+    assert torch.isfinite(g2).all()
+
+
+def test_continuous_dimer_batch_and_sapt_targets():
+    z = torch.tensor([11, 8, 1, 1, 8, 1, 1, 8, 1, 1], dtype=torch.long)
+    R = torch.tensor([
+        [0.0, 0.0, 0.0],
+        [2.4, 0.0, 0.0], [3.36, 0.0, 0.0], [2.16, 0.93, 0.0],
+        [0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0],
+        [2.9, 0.0, 0.0], [3.86, 0.0, 0.0], [2.66, 0.93, 0.0],
+    ], dtype=torch.float64)
+    nat = torch.tensor([[1, 3], [3, 3]], dtype=torch.long)
+    q_ab = torch.tensor([[1.0, 0.0], [0.0, 0.0]], dtype=torch.float64)
+    b, is_b, q_a = continuous_dimer_batch(z, R, nat, q_ab, r_cut=4.5)
+    assert torch.equal(b["monomer"], b["atom_dimer"])
+    assert torch.allclose(b["monomer_charge"], torch.tensor([1.0, 0.0], dtype=torch.float64))
+    assert torch.equal(is_b, torch.tensor([False, True, True, True, False, False, False, True, True, True]))
+    assert torch.allclose(q_a, torch.tensor([1.0, 0.0], dtype=torch.float64))
+    model = _make_ff4(perturb_zero_heads=True)
+    phys = model.forward_physics(b)
+    sapt = model.sapt_readout_q9a(phys, b, is_b)
+    cls, valid = topology_targets_from_batch(b, phys["topo_pair_idx"], atom_is_b=is_b)
+    assert sapt["pred"].shape == (2, 4)
+    assert torch.isfinite(sapt["pred"]).all()
+    assert valid.any()
+    # Cross pairs in Na+...H2O (atom 0 to 1,2,3) must be labeled inter (class 3)
+    near_i = b["ai"][phys["topo_pair_idx"]]
+    near_j = b["aj"][phys["topo_pair_idx"]]
+    cross_near = is_b[near_i] != is_b[near_j]
+    assert (cls[cross_near] == 3).all()
+
+
+def test_trainer_plugin_and_exact_interrupt_resume(tmp_path):
+    train = [_dimer_record(sep=2.8 + 0.1 * (k % 3), seed=10 + k) for k in range(6)]
+    val = [_dimer_record(sep=3.0, seed=100 + k, subset="val__toy") for k in range(2)]
+    cfg = TrainConfig(
+        epochs=2, lr=1e-3, warmup_steps=1, max_atoms=18, max_pairs=None,
+        max_structures=2, r_cut=5.0, seed=0, log_every=1, ckpt_every=2,
+    )
+    lc = LossConfig(w_forces=1.0, w_energy=0.1)
+
+    def make_trainer(out_dir, stop_at=None):
+        m = _make_ff4(double=True)
+        tr = Trainer(m, train, val, None, out_dir, cfg, lc, "cpu")
+        if stop_at is not None:
+            def hook(rec):
+                if rec.get("step") == stop_at:
+                    tr._stop = True
+            tr.log_fn = hook
+        tr.resume(out_dir / "last.pt")
+        return tr
+
+    full = make_trainer(tmp_path / "full")
+    assert full.fit() == "done"
+
+    part = make_trainer(tmp_path / "res", stop_at=full.steps_per_epoch + 1)
+    assert part.fit() == "interrupted"
+    resumed = make_trainer(tmp_path / "res")
+    assert resumed.fit() == "done"
+
+    for (k, v), (_, w) in zip(
+        full.model.state_dict().items(), resumed.model.state_dict().items()
+    ):
+        assert torch.allclose(v, w, atol=1e-11), f"mismatch on {k}"

@@ -25,7 +25,7 @@ __all__ = ["A_POL", "beta_pol", "charge_transfer_pairs", "dispersion_pairs",
            "exchange_pairs", "elst_pairs", "elst_pairs_single",
            "permanent_field", "permanent_field_net", "permanent_field_net_pair",
            "transverse_invariants", "polarization", "polarization_system",
-           "cg_solve", "by_range", "expm_sym"]
+           "solve_spd_cholesky", "cg_solve", "by_range", "expm_sym"]
 
 
 def _dot(a: Tensor, b: Tensor) -> Tensor:
@@ -375,9 +375,67 @@ def polarization_system(sqrt_alpha: Tensor, rhat: Tensor, l33: Tensor, l53: Tens
     return A, rhs_dense.reshape(n, 3 * m, 1)
 
 
+def solve_spd_cholesky(
+    A: Tensor,
+    rhs: Tensor,
+    jitters: tuple[float, ...] = (1e-4, 1e-2, 1e-1),
+) -> tuple[Tensor, Tensor | None, Tensor, int]:
+    """Solve ``A w = rhs`` for a batch of symmetric matrices ``A`` (n, d, d)
+    using Cholesky with an explicit SPD guard on ``cholesky_ex``'s ``info``.
+
+    Under ``torch.compile`` the fast path runs without host synchronization.
+    In eager mode, any matrix with ``info != 0`` retries with escalating
+    diagonal jitter and finally falls back to regularized LU (``linalg.solve``),
+    preventing silent NaN propagation.
+
+    Returns ``(w, L_or_none, A_effective, n_fallback)`` where ``L_or_none`` is
+    a valid Cholesky factor for every batch element when all systems factored
+    cleanly (possibly after jitter), or ``None`` if LU fallback was required.
+    """
+    L, info = torch.linalg.cholesky_ex(A)
+    if torch.compiler.is_compiling():
+        return torch.cholesky_solve(rhs, L), L, A, 0
+    bad = info != 0
+    if not bool(bad.any()):
+        return torch.cholesky_solve(rhs, L), L, A, 0
+
+    n_fb = int(bad.sum().item())
+    A_eff = A.clone()
+    L_eff = L.clone()
+    w = torch.empty_like(rhs)
+    ok = ~bad
+    if bool(ok.any()):
+        w[ok] = torch.cholesky_solve(rhs[ok], L[ok])
+
+    eye = torch.eye(A.shape[-1], dtype=A.dtype, device=A.device)
+    rem = bad.clone()
+    for jit in jitters:
+        if not bool(rem.any()):
+            break
+        A_try = A[rem] + jit * eye
+        L_try, info_try = torch.linalg.cholesky_ex(A_try)
+        fixed = info_try == 0
+        if bool(fixed.any()):
+            rem_idx = torch.nonzero(rem).squeeze(-1)
+            fix_idx = rem_idx[fixed]
+            A_eff[fix_idx] = A_try[fixed]
+            L_eff[fix_idx] = L_try[fixed]
+            w[fix_idx] = torch.cholesky_solve(rhs[fix_idx], L_try[fixed])
+            rem[fix_idx] = False
+
+    if bool(rem.any()):
+        A_lu = A[rem] + jitters[-1] * eye
+        A_eff[rem] = A_lu
+        w[rem] = torch.linalg.solve(A_lu, rhs[rem])
+        return w, None, A_eff, n_fb
+    return w, L_eff, A_eff, n_fb
+
+
 def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
                  b: dict, use_cholesky: bool = True, point_x=None,
-                 mode: str = "exact", cg_iters=None):
+                 mode: str = "exact", cg_iters=None,
+                 check_spd: bool = True, dipole_ift: bool = False,
+                 return_details: bool = False):
     """Variational Gordon1-whitened polarization per dimer (E_h, <= 0).
 
     Solves ``(I + K) w = S F`` per dimer on the dense slot layout
@@ -387,7 +445,13 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
     gradients, FF-1's ``polarization``), so the dense matrix is never
     differentiated.  ``point_x``, ``mode``: see :func:`by_range`.
     ``cg_iters``: solve by :func:`cg_solve` instead of a factorization.
-    Returns ``(energy (n,), induced dipoles p (N, 3))``.
+    ``check_spd``: inspect ``cholesky_ex``'s ``info`` in eager mode and fall
+    back with diagonal jitter / LU on any non-SPD system.
+    ``dipole_ift``: also build ``p_dipole`` with exact first-order implicit
+    function theorem (IFT) gradients w.r.t. permanent field, ``sqrt_alpha``,
+    and ``beta_pol`` (never touching the envelope-theorem ``energy`` graph).
+    Returns ``(energy (n,), induced dipoles p (N, 3))``, or
+    ``(energy, p, details)`` when ``return_details=True``.
     """
     k, l, d = b["pol_k"], b["pol_l"], b["pol_dimer"]
     local, adim = b["atom_local"], b["atom_dimer"]
@@ -398,20 +462,56 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
                    beta_p[k], beta_p[l], r)
     l33, l53 = lam[:, 0], lam[:, 1]
     rhs = _mat_vec(sqrt_alpha, field)                            # (N, 3)
+    L_chol: Tensor | None = None
+    A_eff: Tensor | None = None
+    n_spd_fallback = 0
     with torch.no_grad():
         A, rhs_dense = polarization_system(sqrt_alpha, rhat, l33, l53, rhs, b)
+        A_eff = A
         if cg_iters is not None:
-            w = cg_solve(A, rhs_dense, int(cg_iters))
+            w_dense = cg_solve(A, rhs_dense, int(cg_iters))
         elif use_cholesky:
-            L, _ = torch.linalg.cholesky_ex(A)
-            w = torch.cholesky_solve(rhs_dense, L)
+            if check_spd:
+                w_dense, L_chol, A_eff, n_spd_fallback = solve_spd_cholesky(A, rhs_dense)
+            else:
+                L_chol, _ = torch.linalg.cholesky_ex(A)
+                w_dense = torch.cholesky_solve(rhs_dense, L_chol)
         else:
-            w = torch.linalg.solve(A, rhs_dense)
-        w = w.reshape(n, m, 3)[adim, local]                      # (N, 3)
+            w_dense = torch.linalg.solve(A, rhs_dense)
+        w = w_dense.reshape(n, m, 3)[adim, local]                # (N, 3)
     p = _mat_vec(sqrt_alpha, w)
     per_atom = 0.5 * _dot(w, w) - _dot(p, field)
     pk, pl = p[k], p[l]
     per_pair = l33 * _dot(pk, pl) - 3.0 * l53 * _dot(pk, rhat) * _dot(pl, rhat)
     energy = (R_b.new_zeros(n).index_add(0, adim, per_atom)
               .index_add(0, d, per_pair))
-    return energy, p
+    if not return_details and not dipole_ift:
+        return energy, p
+
+    p_dipole = p
+    if dipole_ift:
+        # Exact IFT derivative of w* solving (I + K) w = rhs:
+        #   dw = A^{-1} d(rhs - K w*_stop)
+        # Value of delta_r is identically zero, so p_dipole == p numerically
+        # while propagating exact first-order gradients into F_perm, g_ij,
+        # alpha, beta_pol, and R without differentiating through Cholesky.
+        tp_k = l33[:, None] * pl - 3.0 * l53[:, None] * _dot(pl, rhat)[:, None] * rhat
+        tp_l = l33[:, None] * pk - 3.0 * l53[:, None] * _dot(pk, rhat)[:, None] * rhat
+        tp = R_b.new_zeros(R_b.shape).index_add(0, k, tp_k).index_add(0, l, tp_l)
+        r_grad = rhs - _mat_vec(sqrt_alpha, tp)
+        delta_r = r_grad - r_grad.detach()
+        delta_dense = (rhs.new_zeros((n, m, 3))
+                       .index_put((adim, local), delta_r)
+                       .reshape(n, 3 * m, 1))
+        if L_chol is not None:
+            dw_dense = torch.cholesky_solve(delta_dense, L_chol)
+        elif cg_iters is not None:
+            dw_dense = cg_solve(A_eff, delta_dense, int(cg_iters))
+        else:
+            dw_dense = torch.linalg.solve(A_eff, delta_dense)
+        dw = dw_dense.reshape(n, m, 3)[adim, local]
+        p_dipole = _mat_vec(sqrt_alpha, w + dw)
+
+    if return_details:
+        return energy, p, {"n_spd_fallback": n_spd_fallback, "p_dipole": p_dipole}
+    return energy, p_dipole
