@@ -141,7 +141,7 @@ def topology(z: np.ndarray, pos: np.ndarray, total_charge: int) -> dict:
     hops = hop_matrix(adj)
     i, j = np.triu_indices(len(z), k=1)
     same = frag[i] == frag[j]
-    return {"frag": frag, "frag_charge": q, "rule": rule,
+    return {"frag": frag, "frag_charge": q, "rule": rule, "hops": hops,
             "intra": (i[same], j[same], hops[i[same], j[same]]),
             "inter": (i[~same], j[~same])}
 
@@ -180,7 +180,7 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     z_all, R_all, mon, mq, adim = [], [], [], [], []
     ai, aj, pdim, ii, ij, ihop, idim = [], [], [], [], [], [], []
     energy, e_ref, forces, rules, charge = [], [], [], [], []
-    dfrag, dq = [], []
+    dfrag, dq, dhops = [], [], []
     offset = n_mon = 0
     for s, rec in enumerate(records):
         z = np.asarray(rec["atomic_numbers"], np.int64)
@@ -205,6 +205,8 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
             a, b = np.triu_indices(n, k=1)
             n_units = 1
         ai.append(a + offset), aj.append(b + offset), pdim.append(np.full(len(a), s))
+        if diagnostics:
+            dhops.append(top["hops"][a, b])
         if top is not None:
             rules.append(top["rule"])
             dfrag.append(top["frag"] + (len(np.concatenate(dq)) if dq else 0))
@@ -256,6 +258,7 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     if diagnostics:
         batch["diag_frag"] = t(dfrag)
         batch["diag_frag_charge"] = t(dq)
+        batch["diag_hops"] = t(dhops)       # bond-graph hops of each ai/aj pair
     # labels for the induction/charge track (NaN + mask when a source lacks them)
     def per_struct(key, width):
         vals = [np.asarray(r[key], np.float64).reshape(width)
@@ -269,8 +272,11 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
         return torch.as_tensor(np.concatenate(vals), device=device)
 
     batch["dipole"] = per_struct("dipole", 3)                 # e*Angstrom
-    batch["has_dipole"] = ~torch.isnan(batch["dipole"]).any(-1)
-    for key in ("hirshfeld_ratios", "mbd_a0"):                # -, Bohr^3
+    # a charged structure's dipole depends on the origin, which the sources do
+    # not state, so it is masked; GEMS dipoles are masked by stage labels
+    batch["has_dipole"] = (~torch.isnan(batch["dipole"]).any(-1)
+                           & (batch["charge"] == 0))
+    for key in ("hirshfeld_ratios", "a0_ratios", "mbd_a0"):   # -, -, Bohr^3
         batch[key] = per_atom(key)
         batch["has_" + key] = ~torch.isnan(batch[key])
     batch["has_energy"] = ~torch.isnan(batch["energy"])

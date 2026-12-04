@@ -100,5 +100,7 @@ def test_continuous_mode_has_no_topology():
     assert torch.equal(b["atom_dimer"][src], b["atom_dimer"][dst])
     assert b["edges"].shape[1] > 0 and b["edge_same_frag"].all()
     assert b["diag_frag_charge"].tolist() == [0, 1, 0, 0]       # diagnostics only
+    assert b["diag_hops"].shape == b["ai"].shape
+    assert b["diag_hops"][:28].min() == 1 and b["diag_hops"][28:].max() == tb.MAX_HOPS
     plain = tb.batch_from_records(recs, r_cut=5.0)
     assert "diag_frag" not in plain and "diag_charge_rule" not in plain
