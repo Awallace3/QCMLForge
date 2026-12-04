@@ -1,0 +1,220 @@
+"""FF-3 batches of whole structures for total-energy and force training.
+
+FF-2/FF-3 batches describe *dimers*: two monomers, intramonomer trunk edges,
+and the intermolecular atom pairs ``ai``/``aj``.  A total-energy structure (a
+molecule, a dimer, an ion-water cluster) is mapped onto the same layout:
+
+* the structure is the "dimer" (``atom_dimer``; ``n`` structures);
+* its covalent connected components are the monomers (``monomer``), so a
+  DES15k dimer gets its two molecules back and an ion-water cluster gets one
+  monomer per ion and per water;
+* ``ai``/``aj``/``pair_dimer`` are every intermolecular (cross-monomer) pair,
+  as before, and ``intra_i``/``intra_j``/``intra_dimer`` every intramolecular
+  pair ``i < j``, with ``intra_hops`` the covalent bond-graph distance capped
+  at ``MAX_HOPS`` (1 = 1-2, 2 = 1-3, 3 = 1-4, 4 = 1-5 or further), which is
+  what exclusion and 1-4 scaling rules need.
+
+Monomer charges are not labels of these data sets; :func:`fragment_charges`
+infers them and reports how (``charge_rule``).  Energies are in eV and forces
+in eV/Angstrom, exactly as stored; ``energy_ref`` holds the per-element
+reference so ``energy - energy_ref`` is the trainable residual.
+
+Nothing here decides which intramolecular terms the model computes; the batch
+only carries what any such rule needs.
+"""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import numpy as np
+import torch
+
+from ..ff1 import elements as ff1_elements
+from ..ff1.batching import intramonomer_edges
+from . import batching as ff2_batching
+
+MAX_HOPS = 4
+BOND_SCALE = 1.25        # same covalent rule as ff2.batching.covalent_fragments
+# Formal charges assumed for isolated (monatomic) ions.
+ION_CHARGE = {3: 1, 11: 1, 19: 1, 37: 1, 55: 1, 4: 2, 12: 2, 20: 2, 38: 2,
+              56: 2, 9: -1, 17: -1, 35: -1, 53: -1}
+# charge_rule codes
+RULE_SINGLE, RULE_IONS, RULE_NEUTRAL, RULE_AMBIGUOUS = 0, 1, 2, 3
+RULE_NAMES = ("single_fragment", "ion_rule", "assumed_neutral", "ambiguous")
+# Alkali and alkaline-earth metals never bond covalently here.  The plain
+# radius rule bonds Na+ to a coordinating water O at 2.4 A (cut 2.77 A), which
+# would merge every ion-water cluster into one fragment.  FF-2's own
+# ``batching.covalent_fragments`` has no such exception.
+NONBONDING = frozenset({3, 4, 11, 12, 19, 20, 37, 38, 55, 56})
+
+_R_COV = np.asarray(ff1_elements.table("r_cov"))
+
+
+def bond_graph(z: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    """(N, N) bool covalent adjacency: ``r < 1.25 (r_cov,i + r_cov,j)``,
+    never for a :data:`NONBONDING` metal."""
+    d = np.linalg.norm(pos[:, None] - pos[None], axis=-1)
+    cut = BOND_SCALE * (_R_COV[z][:, None] + _R_COV[z][None, :])
+    metal = np.isin(z, list(NONBONDING))
+    adj = (d < cut) & ~metal[:, None] & ~metal[None, :]
+    np.fill_diagonal(adj, False)
+    return adj
+
+
+def hop_matrix(adj: np.ndarray, max_hops: int = MAX_HOPS) -> np.ndarray:
+    """Bond-graph distance, capped at ``max_hops`` (also for disconnected)."""
+    n = len(adj)
+    hops = np.full((n, n), max_hops, np.int64)
+    np.fill_diagonal(hops, 0)
+    reach = np.eye(n, dtype=bool)
+    frontier = np.eye(n, dtype=bool)
+    a = adj.astype(np.int64)
+    for k in range(1, max_hops):
+        frontier = ((frontier.astype(np.int64) @ a) > 0) & ~reach
+        hops[frontier] = k
+        reach |= frontier
+    return hops
+
+
+def components(adj: np.ndarray) -> np.ndarray:
+    """Connected-component label per atom, numbered by first atom."""
+    n = len(adj)
+    label = np.full(n, -1, np.int64)
+    c = 0
+    for s in range(n):
+        if label[s] >= 0:
+            continue
+        stack = [s]
+        label[s] = c
+        while stack:
+            i = stack.pop()
+            for j in np.nonzero(adj[i])[0]:
+                if label[j] < 0:
+                    label[j] = c
+                    stack.append(j)
+        c += 1
+    return label
+
+
+def fragment_charges(z: np.ndarray, frag: np.ndarray, total: int):
+    """Integer charge per fragment and the rule that produced it.
+
+    One fragment takes the total.  Otherwise monatomic fragments of
+    :data:`ION_CHARGE` elements take their formal charge; if exactly one
+    other fragment remains it takes what is left, and if the rest is zero all
+    other fragments are taken as neutral (an assumption: a zwitterion pair
+    would also sum to zero).  Anything else is ambiguous and the remainder is
+    put on the largest fragment.
+    """
+    nf = int(frag.max()) + 1
+    if nf == 1:
+        return np.array([total]), RULE_SINGLE
+    q = np.zeros(nf, np.int64)
+    sizes = np.bincount(frag, minlength=nf)
+    is_ion = np.zeros(nf, bool)
+    for f in range(nf):
+        if sizes[f] == 1:
+            zi = int(z[frag == f][0])
+            if zi in ION_CHARGE:
+                q[f], is_ion[f] = ION_CHARGE[zi], True
+    rest = total - int(q.sum())
+    others = np.nonzero(~is_ion)[0]
+    if len(others) == 0:
+        return q, RULE_IONS if rest == 0 else RULE_AMBIGUOUS
+    if len(others) == 1:
+        q[others[0]] = rest
+        return q, RULE_IONS if is_ion.any() else RULE_SINGLE
+    if rest == 0:
+        return q, RULE_IONS if is_ion.any() else RULE_NEUTRAL
+    q[others[np.argmax(sizes[others])]] = rest
+    return q, RULE_AMBIGUOUS
+
+
+def topology(z: np.ndarray, pos: np.ndarray, total_charge: int) -> dict:
+    """Per-structure fragments, fragment charges and intramolecular pairs."""
+    adj = bond_graph(z, pos)
+    frag = components(adj)
+    q, rule = fragment_charges(z, frag, int(total_charge))
+    hops = hop_matrix(adj)
+    i, j = np.triu_indices(len(z), k=1)
+    same = frag[i] == frag[j]
+    return {"frag": frag, "frag_charge": q, "rule": rule,
+            "intra": (i[same], j[same], hops[i[same], j[same]]),
+            "inter": (i[~same], j[~same])}
+
+
+def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
+                       reference=None, dtype: torch.dtype = torch.float64,
+                       device="cpu", edge_scope: str = "monomer") -> dict:
+    """Molstore records (:class:`~apnet_pt.molstore.store.MolStore`) as one
+    FF-2/FF-3 batch, passed through :func:`apnet_pt.ff2.batching.prepare`.
+
+    ``edge_scope="monomer"`` keeps FF-3's trunk graph (edges only inside a
+    covalent fragment); ``"structure"`` connects every atom pair of a
+    structure within ``r_cut``, as SO3LR does.
+    """
+    if edge_scope not in ("monomer", "structure"):
+        raise ValueError(f"edge_scope {edge_scope!r}")
+    z_all, R_all, mon, mq, adim = [], [], [], [], []
+    ai, aj, pdim, ii, ij, ihop, idim = [], [], [], [], [], [], []
+    energy, e_ref, forces, rules, charge = [], [], [], [], []
+    offset = n_mon = 0
+    for s, rec in enumerate(records):
+        z = np.asarray(rec["atomic_numbers"], np.int64)
+        pos = np.asarray(rec["positions"], np.float64)
+        n = len(z)
+        top = topology(z, pos, int(rec.get("charge") or 0))
+        z_all.append(z)
+        R_all.append(pos)
+        mon.append(top["frag"] + n_mon)
+        mq.append(top["frag_charge"])
+        adim.append(np.full(n, s))
+        a, b = top["inter"]
+        ai.append(a + offset), aj.append(b + offset), pdim.append(np.full(len(a), s))
+        a, b, h = top["intra"]
+        ii.append(a + offset), ij.append(b + offset), ihop.append(h)
+        idim.append(np.full(len(a), s))
+        e = rec.get("energy")
+        energy.append(np.nan if e is None else e)
+        e_ref.append(0.0 if reference is None or e is None
+                     else reference.record_energy(rec))
+        f = rec.get("forces")
+        forces.append(np.full((n, 3), np.nan) if f is None else np.asarray(f))
+        rules.append(top["rule"])
+        charge.append(int(rec.get("charge") or 0))
+        offset += n
+        n_mon += len(top["frag_charge"])
+
+    def t(x, dt=torch.long):
+        return torch.as_tensor(np.concatenate(x), dtype=dt, device=device)
+
+    R = t(R_all, dtype)
+    monomer = t(mon)
+    atom_dimer = t(adim)
+    if edge_scope == "monomer":
+        edges = intramonomer_edges(R, monomer, r_cut)
+    else:
+        edges = intramonomer_edges(R, atom_dimer, r_cut)
+    n_atoms = torch.as_tensor([len(r["atomic_numbers"]) for r in records],
+                              device=device)
+    batch = {
+        "z": t(z_all), "R": R, "edges": edges, "monomer": monomer,
+        "monomer_charge": t(mq, torch.float64), "atom_dimer": atom_dimer,
+        "ai": t(ai), "aj": t(aj), "pair_dimer": t(pdim), "n": len(records),
+        "intra_i": t(ii), "intra_j": t(ij), "intra_hops": t(ihop),
+        "intra_dimer": t(idim),
+        "n_atoms": n_atoms,
+        "charge": torch.as_tensor(charge, device=device),
+        "charge_rule": torch.as_tensor(rules, device=device),
+        "energy": torch.as_tensor(energy, dtype=torch.float64, device=device),
+        "energy_ref": torch.as_tensor(e_ref, dtype=torch.float64, device=device),
+        "forces": t(forces, torch.float64),
+    }
+    batch["has_energy"] = ~torch.isnan(batch["energy"])
+    batch["has_forces"] = ~torch.isnan(batch["forces"]).any(-1)
+    return ff2_batching.prepare(batch)
+
+
+__all__ = ["batch_from_records", "topology", "fragment_charges", "bond_graph",
+           "hop_matrix", "RULE_NAMES", "MAX_HOPS"]
