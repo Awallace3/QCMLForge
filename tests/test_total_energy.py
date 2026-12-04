@@ -96,6 +96,7 @@ def test_training_reduces_loss_and_resumes_identically(tmp_path):
 
     full = trainer(tmp_path / "a")
     assert full.fit() == "done"
+    assert full.state["step"] == full.total_steps == sum(full.epoch_steps)
     hist = [h["loss"] for h in full.state["history"]]
     assert hist[-1] < hist[0]
     # interrupted mid-epoch, then resumed by a fresh trainer: same weights

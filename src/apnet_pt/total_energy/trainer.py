@@ -185,8 +185,11 @@ class Trainer:
             raise ValueError("model has no trainable parameters")
         self.n_trainable = sum(p.numel() for p in params)
         self.opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
-        self.steps_per_epoch = len(self._epoch_chunks(0))
-        self.total_steps = cfg.epochs * self.steps_per_epoch
+        # packing depends on the shuffle, so epochs differ by a few batches;
+        # the schedule spans the exact total (packing is cheap)
+        self.epoch_steps = [len(self._epoch_chunks(e)) for e in range(cfg.epochs)]
+        self.steps_per_epoch = self.epoch_steps[0]
+        self.total_steps = sum(self.epoch_steps)
         self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt, self._lr_factor)
         # validation batches collated once, kept on the CPU
         self.val_batches = [self._collate(c, "cpu") for c in pack_records(
