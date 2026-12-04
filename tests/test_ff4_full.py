@@ -292,6 +292,51 @@ def test_dipole_ift_gradient_matches_finite_difference():
     assert g_prop[alpha_idx].item() == pytest.approx(fd_alpha, rel=1e-4, abs=1e-7)
 
 
+def test_exact_2nd_order_polarization_force_loss_gradients():
+    """Verify exact analytic IFT 2nd-order force-loss backprop d(loss_F)/dtheta
+    through mutual polarization (g_pol, a_pol_field, alpha_iso) against FD."""
+    model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    b = tb.batch_from_records([_dimer_record(sep=2.85, seed=6)], r_cut=4.5)
+
+    out = energy_and_forces(model, b, create_graph=True)
+    loss_f = (out["forces"] ** 2).mean()
+    loss_f.backward()
+
+    def eval_loss_f() -> float:
+        o = energy_and_forces(model, b, create_graph=False)
+        return float((o["forces"] ** 2).mean().item())
+
+    eps = 1e-6
+    for param, idx in (
+        (model.screen_pol_logits, 0),
+        (model.screen_pol_logits, 2),
+        (model.a_pol_field_raw, None),
+        (model.prop_head[-1].bias, 3),  # alpha_iso
+        (model.disp_raw, 0),
+    ):
+        an = float(param.grad[idx].item() if idx is not None else param.grad.item())
+        with torch.no_grad():
+            orig = float(param[idx].item() if idx is not None else param.item())
+            if idx is not None:
+                param[idx] = orig + eps
+            else:
+                param.fill_(orig + eps)
+        lp = eval_loss_f()
+        with torch.no_grad():
+            if idx is not None:
+                param[idx] = orig - eps
+            else:
+                param.fill_(orig - eps)
+        lm = eval_loss_f()
+        with torch.no_grad():
+            if idx is not None:
+                param[idx] = orig
+            else:
+                param.fill_(orig)
+        fd = (lp - lm) / (2.0 * eps)
+        assert an == pytest.approx(fd, rel=1e-4, abs=1e-7)
+
+
 def test_spd_cholesky_guard_handles_non_spd_matrix():
     # Batch of 2: first SPD, second strongly indefinite (-0.5 on diagonal)
     A = torch.eye(6, dtype=torch.float64).unsqueeze(0).repeat(2, 1, 1)

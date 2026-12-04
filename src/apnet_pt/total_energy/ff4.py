@@ -1049,11 +1049,14 @@ class FF4FullEnergy(nn.Module):
                     .index_add(0, i, f_pair[:, 0])
                     .index_add(0, j, f_pair[:, 1])
                 )
+                # Enable exact analytic 2nd-order IFT backprop whenever coordinates
+                # require grad (force training) so d(-dU_pol/dR)/dtheta is exact.
+                need_2nd = bool(R.requires_grad and torch.is_grad_enabled())
                 e_pol_h, p_ind, pol_det = physics.polarization(
                     R_b, at["sqrt_alpha"], at["beta_pol"], field, batch,
                     use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
                     check_spd=True, dipole_ift=compute_dipole_grad,
-                    return_details=True,
+                    exact_2nd_order=need_2nd, return_details=True,
                 )
                 n_spd_fb = pol_det["n_spd_fallback"]
                 p_for_dip = pol_det["p_dipole"]

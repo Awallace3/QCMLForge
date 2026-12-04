@@ -435,6 +435,7 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
                  b: dict, use_cholesky: bool = True, point_x=None,
                  mode: str = "exact", cg_iters=None,
                  check_spd: bool = True, dipole_ift: bool = False,
+                 exact_2nd_order: bool = False,
                  return_details: bool = False):
     """Variational Gordon1-whitened polarization per dimer (E_h, <= 0).
 
@@ -449,7 +450,12 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
     back with diagonal jitter / LU on any non-SPD system.
     ``dipole_ift``: also build ``p_dipole`` with exact first-order implicit
     function theorem (IFT) gradients w.r.t. permanent field, ``sqrt_alpha``,
-    and ``beta_pol`` (never touching the envelope-theorem ``energy`` graph).
+    and ``beta_pol`` (never touching the envelope-theorem ``energy`` graph
+    unless ``exact_2nd_order=True``).
+    ``exact_2nd_order``: substitute the IFT-exact ``w_ift`` into ``U`` so
+    both 1st-order forces ``-dU/dR`` AND 2nd-order mixed force-loss gradients
+    ``d(-dU/dR)/dtheta`` are exact to machine precision without ever
+    differentiating through ``cholesky_ex``.
     Returns ``(energy (n,), induced dipoles p (N, 3))``, or
     ``(energy, p, details)`` when ``return_details=True``.
     """
@@ -478,25 +484,20 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
                 w_dense = torch.cholesky_solve(rhs_dense, L_chol)
         else:
             w_dense = torch.linalg.solve(A, rhs_dense)
-        w = w_dense.reshape(n, m, 3)[adim, local]                # (N, 3)
-    p = _mat_vec(sqrt_alpha, w)
-    per_atom = 0.5 * _dot(w, w) - _dot(p, field)
-    pk, pl = p[k], p[l]
-    per_pair = l33 * _dot(pk, pl) - 3.0 * l53 * _dot(pk, rhat) * _dot(pl, rhat)
-    energy = (R_b.new_zeros(n).index_add(0, adim, per_atom)
-              .index_add(0, d, per_pair))
-    if not return_details and not dipole_ift:
-        return energy, p
+        w_star = w_dense.reshape(n, m, 3)[adim, local]           # (N, 3)
 
-    p_dipole = p
-    if dipole_ift:
-        # Exact IFT derivative of w* solving (I + K) w = rhs:
-        #   dw = A^{-1} d(rhs - K w*_stop)
-        # Value of delta_r is identically zero, so p_dipole == p numerically
-        # while propagating exact first-order gradients into F_perm, g_ij,
-        # alpha, beta_pol, and R without differentiating through Cholesky.
-        tp_k = l33[:, None] * pl - 3.0 * l53[:, None] * _dot(pl, rhat)[:, None] * rhat
-        tp_l = l33[:, None] * pk - 3.0 * l53[:, None] * _dot(pk, rhat)[:, None] * rhat
+    need_ift = bool(dipole_ift or exact_2nd_order)
+    if need_ift:
+        # Exact IFT surrogate w_ift = w* + A^{-1} d(rhs - K w*_stop):
+        #   - value == w* identically;
+        #   - 1st derivative dw_ift/d(R, theta) == dw*/d(R, theta) exactly;
+        #   - since dU/dw(w*) = 0 and d/dtheta[dU/dw(w_ift)] = 0 identically,
+        #     U(w_ift) yields exact 1st-order forces AND exact 2nd-order
+        #     d(-dU/dR)/dtheta without differentiating through Cholesky.
+        p_star = _mat_vec(sqrt_alpha, w_star)
+        pk0, pl0 = p_star[k], p_star[l]
+        tp_k = l33[:, None] * pl0 - 3.0 * l53[:, None] * _dot(pl0, rhat)[:, None] * rhat
+        tp_l = l33[:, None] * pk0 - 3.0 * l53[:, None] * _dot(pk0, rhat)[:, None] * rhat
         tp = R_b.new_zeros(R_b.shape).index_add(0, k, tp_k).index_add(0, l, tp_l)
         r_grad = rhs - _mat_vec(sqrt_alpha, tp)
         delta_r = r_grad - r_grad.detach()
@@ -510,8 +511,24 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
         else:
             dw_dense = torch.linalg.solve(A_eff, delta_dense)
         dw = dw_dense.reshape(n, m, 3)[adim, local]
-        p_dipole = _mat_vec(sqrt_alpha, w + dw)
+        w_ift = w_star + dw
+        p_dipole = _mat_vec(sqrt_alpha, w_ift)
+    else:
+        w_ift = w_star
+        p_dipole = None
 
+    w_e = w_ift if exact_2nd_order else w_star
+    p = p_dipole if (exact_2nd_order and p_dipole is not None) else _mat_vec(sqrt_alpha, w_e)
+    per_atom = 0.5 * _dot(w_e, w_e) - _dot(p, field)
+    pk, pl = p[k], p[l]
+    per_pair = l33 * _dot(pk, pl) - 3.0 * l53 * _dot(pk, rhat) * _dot(pl, rhat)
+    energy = (R_b.new_zeros(n).index_add(0, adim, per_atom)
+              .index_add(0, d, per_pair))
+
+    if p_dipole is None:
+        p_dipole = p
     if return_details:
         return energy, p, {"n_spd_fallback": n_spd_fallback, "p_dipole": p_dipole}
-    return energy, p_dipole
+    if dipole_ift:
+        return energy, p_dipole
+    return energy, p
