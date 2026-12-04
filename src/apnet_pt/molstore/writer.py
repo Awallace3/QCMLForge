@@ -42,7 +42,9 @@ def register_source(root: str | os.PathLike, info: SourceInfo) -> None:
     path = root / "sources.json"
     data = json.loads(path.read_text()) if path.exists() else {}
     data[info.name] = info.to_dict()
-    tmp = path.with_suffix(".json.tmp")
+    # unique per process: SLURM array tasks of one store register concurrently
+    # (an entry can still be lost to that race; re-register serially after)
+    tmp = path.with_name(f".sources.{os.uname().nodename}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
     os.replace(tmp, path)
 
