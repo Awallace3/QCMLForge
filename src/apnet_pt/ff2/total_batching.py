@@ -256,6 +256,23 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     if diagnostics:
         batch["diag_frag"] = t(dfrag)
         batch["diag_frag_charge"] = t(dq)
+    # labels for the induction/charge track (NaN + mask when a source lacks them)
+    def per_struct(key, width):
+        vals = [np.asarray(r[key], np.float64).reshape(width)
+                if r.get(key) is not None else np.full(width, np.nan) for r in records]
+        return torch.as_tensor(np.stack(vals), device=device)
+
+    def per_atom(key):
+        vals = [np.asarray(r[key], np.float64).reshape(-1)
+                if r.get(key) is not None
+                else np.full(len(r["atomic_numbers"]), np.nan) for r in records]
+        return torch.as_tensor(np.concatenate(vals), device=device)
+
+    batch["dipole"] = per_struct("dipole", 3)                 # e*Angstrom
+    batch["has_dipole"] = ~torch.isnan(batch["dipole"]).any(-1)
+    for key in ("hirshfeld_ratios", "mbd_a0"):                # -, Bohr^3
+        batch[key] = per_atom(key)
+        batch["has_" + key] = ~torch.isnan(batch[key])
     batch["has_energy"] = ~torch.isnan(batch["energy"])
     batch["has_forces"] = ~torch.isnan(batch["forces"]).any(-1)
     # Set FF-2's fragment keys from our units so ``prepare`` does not recompute

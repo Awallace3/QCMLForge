@@ -92,6 +92,8 @@ def test_continuous_mode_has_no_topology():
     assert torch.equal(b["monomer"], b["atom_dimer"])          # one unit per structure
     assert b["monomer_charge"].tolist() == [0.0, 1.0]
     assert b["num_unpaired_electrons"].tolist() == [0, 0]
+    assert b["dipole"].shape == (2, 3) and not b["has_dipole"].any()
+    assert b["mbd_a0"].shape == (15,) and not b["has_mbd_a0"].any()
     assert b["ai"].numel() == 28 + 21                          # every pair i < j
     assert "intra_i" not in b and "charge_rule" not in b
     src, dst = b["edges"]
