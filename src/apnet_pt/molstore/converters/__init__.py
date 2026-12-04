@@ -1,0 +1,69 @@
+"""Raw-dataset converters into the canonical molstore.
+
+A converter knows one raw layout.  It lists independent *units* (files or
+slices) and yields ``(subset, row)`` pairs for one unit; :func:`convert`
+writes each unit through :class:`~apnet_pt.molstore.writer.UnitWriter` and
+skips units that already finished, so conversion is restartable and can be
+split across SLURM array tasks.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Iterator, Protocol
+
+from ..schema import SourceInfo
+from ..writer import UnitWriter, register_source, unit_done
+
+
+class Converter(Protocol):
+    source: str
+
+    def info(self) -> SourceInfo: ...
+
+    def units(self) -> list[str]: ...
+
+    def rows(self, unit: str) -> Iterator[tuple[str, dict]]: ...
+
+
+def get_converter(name: str, raw: str, **kwargs) -> Converter:
+    """Converter instance by source name."""
+    if name == "omol25":
+        from .colabfit import OMol25ColabFit
+        return OMol25ColabFit(raw, **kwargs)
+    if name == "qcell":
+        from .qcell import QCell
+        return QCell(raw, **kwargs)
+    if name == "qcml":
+        from .qcml import QCML
+        return QCML(raw, **kwargs)
+    if name == "qm7x":
+        from .qm7x import QM7X
+        return QM7X(raw, **kwargs)
+    if name == "aqm":
+        from .qm7x import AQM
+        return AQM(raw, **kwargs)
+    if name == "so3lr":
+        from .so3lr import SO3LRTrain
+        return SO3LRTrain(raw, **kwargs)
+    raise ValueError(f"unknown source {name!r}")
+
+
+def convert(conv: Converter, out: str, task: int = 0, n_tasks: int = 1,
+            log=print) -> dict:
+    """Convert this task's share of units (round robin); returns row counts."""
+    register_source(out, conv.info())
+    done = {}
+    for i, unit in enumerate(conv.units()):
+        if i % n_tasks != task:
+            continue
+        if unit_done(out, conv.source, unit):
+            log(f"skip {conv.source}/{unit} (done)")
+            continue
+        t0 = time.time()
+        with UnitWriter(out, conv.source, unit) as writer:
+            writer.extend(conv.rows(unit))
+        done[unit] = writer.rows
+        log(f"done {conv.source}/{unit}: {writer.rows} rows "
+            f"in {time.time() - t0:.0f} s")
+    return done
