@@ -73,12 +73,28 @@ class SubsetSpec:
         return cls(quotas=quotas, **d)
 
 
-def group_of(source: str, key: str, depth: dict | None = None) -> str:
-    """Molecule identity of a row: ``source`` plus the key's leading parts."""
-    k = (depth or GROUP_DEPTH).get(source)
-    if k is None:
-        return f"{source}/{key}"
-    return f"{source}/" + "/".join(key.split("/")[:k])
+def group_of(source: str, key: str, depth: dict | None = None,
+             composition: tuple | None = None) -> str:
+    """Molecule identity of a row.
+
+    Sources in ``depth`` (QM7-X, AQM) name the molecule in the key's leading
+    parts.  Others carry no molecule id, so rows are grouped by composition
+    (element set and atom count, ``composition = (z_lo, z_hi, n_atoms)``):
+    every conformer of one molecule shares it, so splits by group cannot leak
+    conformers, at the cost of also merging isomers.  Without a composition
+    the full key is the group.
+    """
+    k = (depth if depth is not None else GROUP_DEPTH).get(source)
+    if k is not None:
+        return f"{source}/" + "/".join(key.split("/")[:k])
+    if composition is not None:
+        lo, hi, n = composition
+        return f"{source}/comp:{int(lo):x}-{int(hi):x}-{int(n)}"
+    return f"{source}/{key}"
+
+
+def _comp(rec: dict) -> tuple:
+    return (rec["z_lo"], rec["z_hi"], rec["n_atoms"])
 
 
 def _h(seed: int, text: str) -> float:
@@ -128,7 +144,11 @@ def rank_candidates(index: pa.Table, mask: np.ndarray, seed: int,
     src = pc.cast(index["source"], pa.string()).to_numpy(zero_copy_only=False)[rows]
     keys = index["key"].to_numpy(zero_copy_only=False)[rows]
     hashes = index["hash64"].to_numpy()[rows]
-    groups = np.array([group_of(s, k, depth) for s, k in zip(src, keys)])
+    lo = index["z_lo"].to_numpy()[rows]
+    hi = index["z_hi"].to_numpy()[rows]
+    na = index["n_atoms"].to_numpy()[rows]
+    groups = np.array([group_of(s, k, depth, (a, b, c))
+                       for s, k, a, b, c in zip(src, keys, lo, hi, na)])
     row_p = np.array([_h(seed, str(h)) for h in hashes])
     uniq, inv = np.unique(groups, return_inverse=True)
     group_p = np.array([_h(seed + 7, g) for g in uniq])[inv]
@@ -201,13 +221,14 @@ def draw(store: MolStore, spec: SubsetSpec, log=print) -> tuple[list, dict]:
                 kept.append((int(r), recs[r]))
         for r, rec in kept:
             taken.add(r)
-            group = group_of(rec["source"], rec["key"], spec.group_depth)
+            group = group_of(rec["source"], rec["key"], spec.group_depth, _comp(rec))
             split = split_of(group, spec.seed, spec.val_fraction, spec.test_fraction)
             chosen.append((q.name, split, group, rec))
         report["quotas"][q.name] = {
             "requested": q.n, "kept": len(kept), "eligible": int(mask.sum()),
             "examined": int(at), "rejected": dict(rejects),
-            "groups": len({group_of(rec["source"], rec["key"], spec.group_depth)
+            "groups": len({group_of(rec["source"], rec["key"], spec.group_depth,
+                                    _comp(rec))
                            for _, rec in kept}),
             "seconds": round(time.time() - t0, 1)}
         log(f"{q.name}: kept {len(kept)}/{q.n} of {int(mask.sum())} eligible, "

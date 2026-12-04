@@ -213,6 +213,14 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     }
     batch["has_energy"] = ~torch.isnan(batch["energy"])
     batch["has_forces"] = ~torch.isnan(batch["forces"]).any(-1)
+    batch["theory"] = [str(r.get("theory")) for r in records]
+    # Our fragments (with the NONBONDING exemption) are FF-2's fragments too:
+    # setting them here stops ``prepare`` recomputing them with its own rule,
+    # which would merge Na+ with its water for ``fragment_qeq``.
+    batch["atom_frag"] = monomer
+    batch["n_frag"] = torch.zeros(n_mon, dtype=torch.long, device=device)
+    batch["edge_same_frag"] = monomer[edges[0]] == monomer[edges[1]]
+    batch.update(ff2_batching.dimer_layout(atom_dimer, len(records)))
     return ff2_batching.prepare(batch)
 
 

@@ -70,3 +70,13 @@ def test_batch_layout_is_ff2_compatible():
     wide = tb.batch_from_records(recs, r_cut=5.0, edge_scope="structure")
     assert wide["edges"].shape[1] > b["edges"].shape[1]
     assert b["has_energy"].all() and b["has_forces"].all()
+
+
+def test_prepare_keeps_ion_exemption():
+    z, pos = WATER
+    cz = np.concatenate([[11], z])
+    cpos = np.concatenate([[[0, 0, 0]], _shift(pos, 2.4)])
+    b = tb.batch_from_records([_rec(cz, cpos, charge=1)], r_cut=5.0)
+    assert b["atom_frag"].tolist() == [0, 1, 1, 1]
+    assert b["monomer_charge"].tolist() == [1.0, 0.0]
+    assert b["theory"] == ["x"]

@@ -57,6 +57,9 @@ def test_materialize(tmp_path):
     q = rep["quotas"]["w"]
     assert q["kept"] == 30 and q["groups"] == 20      # every molecule before repeats
     assert set(rep["group_overlap"].values()) == {0}
+    from apnet_pt.molstore.subset import group_of
+    assert group_of("so3lr", "train/0000001", composition=(2, 0, 3)) == \
+        group_of("so3lr", "train/0009999", composition=(2, 0, 3))
     out = MolStore(tmp_path / "out")
     assert out.index.num_rows == 30
     subsets = set(map(str, out.index["subset"].to_pylist()))
