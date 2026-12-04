@@ -245,6 +245,10 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
         "energy_ref": torch.as_tensor(e_ref, dtype=torch.float64, device=device),
         "forces": t(forces, torch.float64),
         "theory": [str(r.get("theory")) for r in records],
+        "source": [str(r.get("source")) for r in records],
+        # reference group of each structure (ElementReference key "source_theory")
+        "group": [f"{r.get('source')}|{r.get('theory')}" for r in records],
+        "subset": [str(r.get("subset")) for r in records],
         "mode": mode,
     }
     if batch["num_unpaired_electrons"] is None:
