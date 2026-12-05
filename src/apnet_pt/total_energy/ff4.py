@@ -1795,15 +1795,15 @@ def _wrap_dynamic_block(
     """Compile a modular block with only batch/atom/edge/pair dimensions marked
     dynamic, keeping fixed geometric/channel dimensions (3, 2, 5, 6, F) static
     for faster Inductor codegen and zero unbind errors."""
-    opts = {"fullgraph": True, "dynamic": False, **options}
+    opts = {"fullgraph": True, "dynamic": None, **options}
     compiled = torch.compile(fn, **opts)
 
     def _call(*args):
         for idx, arg in enumerate(args):
             if torch.is_tensor(arg):
-                if idx not in dim0_skip:
+                if idx not in dim0_skip and arg.ndim > 0 and arg.shape[0] > 1:
                     torch._dynamo.maybe_mark_dynamic(arg, 0)
-                if idx in dim1_args:
+                if idx in dim1_args and arg.ndim > 1 and arg.shape[1] > 1:
                     torch._dynamo.maybe_mark_dynamic(arg, 1)
         return compiled(*args)
 
@@ -1882,8 +1882,9 @@ class CompiledFF4(nn.Module):
                 compute_dipole_grad=compute_dipole_grad,
                 exact_2nd_order=True,
             )
-        with fx_config.patch(use_duck_shape=False, backed_size_oblivious=True), \
+        with fx_config.patch(use_duck_shape=False), \
                 torch._dynamo.config.patch(specialize_float=True), \
+                torch._functorch.config.patch(enable_autograd_cache=False), \
                 torch.backends.opt_einsum.flags(enabled=False):
             return self.model(
                 batch,
@@ -1903,8 +1904,9 @@ class CompiledFF4(nn.Module):
 
         check_model_inputs(batch)
         ml = sapt_monomer_layout(batch, atom_is_b) if mon_layout is None else mon_layout
-        with fx_config.patch(use_duck_shape=False, backed_size_oblivious=True), \
+        with fx_config.patch(use_duck_shape=False), \
                 torch._dynamo.config.patch(specialize_float=True), \
+                torch._functorch.config.patch(enable_autograd_cache=False), \
                 torch.backends.opt_einsum.flags(enabled=False):
             phys = self.model.forward_physics(
                 batch,

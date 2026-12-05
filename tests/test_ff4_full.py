@@ -682,12 +682,12 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
         assert torch.allclose(cmodel(b_ion)["energy"], model(b_ion)["energy"], atol=1e-13)
     assert counters["stats"]["unique_graphs"] == n_graphs_1
 
-    # 4. Q9(A) SAPT forward + 1st-order parameter backward across two dimer shapes (0 recompiles on bs2)
-    z = torch.tensor([8, 1, 1] * 6, dtype=torch.long)
+    # 4. Q9(A) SAPT forward + 1st-order parameter backward across varying dimer shapes (0 recompiles on bs2)
+    z = torch.tensor([8, 1, 1] * 8, dtype=torch.long)
     rng = np.random.default_rng(9)
-    R = torch.as_tensor(rng.standard_normal((18, 3)) * 1.8, dtype=torch.float64)
-    bs1, isb1, _ = continuous_dimer_batch(z[:6], R[:6], torch.tensor([[3, 3]]), torch.zeros(1, 2), r_cut=4.5)
-    bs2, isb2, _ = continuous_dimer_batch(z, R, torch.tensor([[3, 3], [6, 6]]), torch.zeros(2, 2), r_cut=4.5)
+    R = torch.as_tensor(rng.standard_normal((24, 3)) * 1.8, dtype=torch.float64)
+    bs1, isb1, _ = continuous_dimer_batch(z[:15], R[:15], torch.tensor([[3, 3], [3, 6]]), torch.zeros(2, 2), r_cut=4.5)
+    bs2, isb2, _ = continuous_dimer_batch(z, R, torch.tensor([[3, 3], [3, 6], [3, 6]]), torch.zeros(3, 2), r_cut=4.5)
     for idx, (bs, isb) in enumerate(((bs1, isb1), (bs2, isb2))):
         ml = sapt_monomer_layout(bs, isb)
         model.zero_grad(set_to_none=True)
