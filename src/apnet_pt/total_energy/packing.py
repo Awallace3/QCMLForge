@@ -9,7 +9,9 @@ as the next record would exceed any budget, so every batch fits.
 
 from __future__ import annotations
 
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Sequence
+
+import numpy as np
 
 
 def pair_count(n_atoms: int) -> int:
@@ -39,3 +41,45 @@ def pack_records(records: Iterable[dict], max_atoms: int | None = None,
         pairs += p
     if batch:
         yield batch
+
+
+def pack_records_bucketed(
+    records: Sequence[dict],
+    max_atoms: int | None = None,
+    max_pairs: int | None = None,
+    max_structures: int | None = None,
+    *,
+    rng: np.random.Generator | None = None,
+    size_jitter: float = 0.15,
+    shuffle_batches: bool = True,
+) -> list[list[dict]]:
+    """Length-bucketed packing that minimizes dense slot padding ``O(n * m_max^3)``
+    while varying batch membership across epochs via multiplicative ``size_jitter``
+    and shuffling the resulting batch order."""
+    n_rec = len(records)
+    if n_rec == 0:
+        return []
+    sizes = np.fromiter(
+        (len(r["atomic_numbers"]) for r in records), dtype=np.float64, count=n_rec
+    )
+    if rng is not None:
+        # Random tie-breaking + mild multiplicative jitter so partners vary each epoch
+        if size_jitter > 0.0:
+            keys = sizes * (1.0 + rng.uniform(-size_jitter, size_jitter, size=n_rec))
+        else:
+            keys = sizes + rng.uniform(0.0, 1e-4, size=n_rec)
+        order = np.argsort(keys, kind="mergesort")
+    else:
+        order = np.argsort(sizes, kind="mergesort")
+    chunks = list(
+        pack_records(
+            (records[int(i)] for i in order),
+            max_atoms=max_atoms,
+            max_pairs=max_pairs,
+            max_structures=max_structures,
+        )
+    )
+    if shuffle_batches and rng is not None and len(chunks) > 1:
+        perm = rng.permutation(len(chunks))
+        chunks = [chunks[int(i)] for i in perm]
+    return chunks

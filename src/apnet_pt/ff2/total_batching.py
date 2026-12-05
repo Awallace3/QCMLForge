@@ -227,14 +227,32 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
     R = t(R_all, dtype)
     monomer = t(mon)
     atom_dimer = t(adim)
-    scope = monomer if edge_scope == "monomer" else atom_dimer
-    edges = intramonomer_edges(R, scope, r_cut)
+    ai_t, aj_t, pdim_t = t(ai), t(aj), t(pdim)
+    if mode == "continuous":
+        # Build structure-wide directed edges directly from within-structure pairs
+        # (O(sum n_s^2) instead of O(N_batch^2) cdist) in symmetric half-edge order
+        # [ai[near], aj[near]] + [aj[near], ai[near]] so callers can share
+        # short-range pair features with directed edges without a host-sync nonzero.
+        if ai_t.numel() > 0:
+            d_pair = (R[aj_t].detach() - R[ai_t].detach()).norm(dim=-1)
+            pair_near_idx = torch.nonzero(d_pair < r_cut).squeeze(-1)
+            src_n, dst_n = ai_t[pair_near_idx], aj_t[pair_near_idx]
+            edges = torch.stack(
+                [torch.cat([src_n, dst_n]), torch.cat([dst_n, src_n])], dim=0
+            )
+        else:
+            pair_near_idx = torch.empty((0,), dtype=torch.long, device=device)
+            edges = torch.empty((2, 0), dtype=torch.long, device=device)
+    else:
+        pair_near_idx = None
+        scope = monomer if edge_scope == "monomer" else atom_dimer
+        edges = intramonomer_edges(R, scope, r_cut)
     n_atoms = torch.as_tensor([len(r["atomic_numbers"]) for r in records],
                               device=device)
     batch = {
         "z": t(z_all), "R": R, "edges": edges, "monomer": monomer,
         "monomer_charge": t(mq, torch.float64), "atom_dimer": atom_dimer,
-        "ai": t(ai), "aj": t(aj), "pair_dimer": t(pdim), "n": len(records),
+        "ai": ai_t, "aj": aj_t, "pair_dimer": pdim_t, "n": len(records),
         "n_atoms": n_atoms,
         "charge": torch.as_tensor(charge, device=device),
         # read by the SO3LR trunk's charge/spin embedding (one value per unit)
@@ -251,6 +269,9 @@ def batch_from_records(records: Sequence[dict], r_cut: float = 5.0,
         "subset": [str(r.get("subset")) for r in records],
         "mode": mode,
     }
+    if pair_near_idx is not None:
+        batch["pair_near_idx"] = pair_near_idx
+        batch["edges_r_cut"] = float(r_cut)
     if batch["num_unpaired_electrons"] is None:
         del batch["num_unpaired_electrons"]
     if frag_mode:

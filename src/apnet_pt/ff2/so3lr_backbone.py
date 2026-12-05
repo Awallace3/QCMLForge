@@ -151,11 +151,19 @@ class SO3LRFeatureTrunk(nn.Module):
 
     edge_geometry = staticmethod(FF1MonomerTrunk.edge_geometry)
 
-    def project(self, x: Tensor, ev: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def project(
+        self,
+        x: Tensor,
+        ev: Tensor,
+        *,
+        U: Tensor | None = None,
+        T: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
         """Arm C's ``(h, u, Q)`` from the cached features."""
         n, C = x.shape[0], self.n_chan
         h = self.h_map(torch.cat([x, ev_invariants(ev, self.degrees)], 1))
-        U, T = ev_cartesian(ev, self.degrees)
+        if U is None or T is None:
+            U, T = ev_cartesian(ev, self.degrees)
         gu = self.u_gate(x).view(n, C, self.k1)
         gq = self.q_gate(x).view(n, C, self.k2)
         u = torch.einsum("nak,nck->nac", U, gu)

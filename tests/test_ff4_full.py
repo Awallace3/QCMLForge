@@ -15,11 +15,16 @@ from apnet_pt.total_energy import (
     LossConfig,
     TrainConfig,
     Trainer,
+    compile_ff4,
     continuous_dimer_batch,
     energy_and_forces,
+    pack_records,
+    pack_records_bucketed,
+    sapt_monomer_layout,
     topology_targets_from_batch,
     zbl_switched_pairs,
 )
+from apnet_pt.total_energy.ff4 import _topology_targets_numpy
 
 WATER = (
     np.array([8, 1, 1], dtype=np.int64),
@@ -478,3 +483,177 @@ def test_trainer_plugin_and_exact_interrupt_resume(tmp_path):
         full.model.state_dict().items(), resumed.model.state_dict().items()
     ):
         assert torch.allclose(v, w, atol=1e-11), f"mismatch on {k}"
+
+
+def test_vectorized_topology_targets_matches_numpy_reference():
+    """Batched tensor hop-matrix must match the reference CPU NumPy solver
+    bit-for-bit across neutral, ionic, stretched-bond, and SAPT dimer batches."""
+    ethane_z = np.array([6, 6, 1, 1, 1, 1, 1, 1], dtype=np.int64)
+    ethane_R = np.array([
+        [0.0, 0.0, 0.0], [1.53, 0.0, 0.0],
+        [-0.39, 1.03, 0.0], [-0.39, -0.51, 0.89], [-0.39, -0.51, -0.89],
+        [1.92, -1.03, 0.0], [1.92, 0.51, 0.89], [1.92, 0.51, -0.89],
+    ])
+    stretched_R = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 1.22, 0.0]])
+    recs = [
+        _dimer_record(sep=2.8, seed=1),
+        _ion_water_record(z_ion=11, charge=1, sep=2.4),
+        {"atomic_numbers": ethane_z, "positions": ethane_R, "charge": 0, "multiplicity": 1,
+         "energy": 0.0, "forces": np.zeros_like(ethane_R), "source": "toy", "theory": "PBE0+MBD", "subset": "train__toy"},
+        {"atomic_numbers": WATER[0], "positions": stretched_R, "charge": 0, "multiplicity": 1,
+         "energy": 0.0, "forces": np.zeros_like(stretched_R), "source": "toy", "theory": "PBE0+MBD", "subset": "train__toy"},
+    ]
+    b = tb.batch_from_records(recs, r_cut=4.5)
+    for pair_idx in (None, b["pair_near_idx"]):
+        cls_t, val_t = topology_targets_from_batch(b, pair_idx)
+        cls_np, val_np = _topology_targets_numpy(b, pair_idx, None, (0.90, 1.15))
+        assert torch.equal(cls_t, cls_np)
+        assert torch.equal(val_t, val_np)
+
+    # Also test SAPT dimer mode with both normal separation and a colliding cross-pair
+    z = torch.tensor([11, 8, 1, 1, 8, 1, 1, 8, 1, 1], dtype=torch.long)
+    R = torch.tensor([
+        [0.0, 0.0, 0.0],
+        [2.4, 0.0, 0.0], [3.36, 0.0, 0.0], [2.16, 0.93, 0.0],
+        [0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0],
+        [1.30, 0.0, 0.0], [2.26, 0.0, 0.0], [1.06, 0.93, 0.0],  # close O...O collision
+    ], dtype=torch.float64)
+    bd, is_b, _ = continuous_dimer_batch(
+        z, R, torch.tensor([[1, 3], [3, 3]]), torch.tensor([[1.0, 0.0], [0.0, 0.0]]), r_cut=4.5
+    )
+    for pair_idx in (None, bd["pair_near_idx"]):
+        cls_t, val_t = topology_targets_from_batch(bd, pair_idx, atom_is_b=is_b)
+        cls_np, val_np = _topology_targets_numpy(bd, pair_idx, is_b, (0.90, 1.15))
+        assert torch.equal(cls_t, cls_np)
+        assert torch.equal(val_t, val_np)
+
+
+def test_deduplicated_fast_near_and_mon_layout_match_fallback_exact():
+    """Fast deduplicated TopologyHead path (pair_near_idx + edges_r_cut) and
+    precomputed sapt_monomer_layout must match fallback paths to machine precision."""
+    model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    recs = [_dimer_record(sep=2.8, seed=11), _ion_water_record(z_ion=11, charge=1, sep=2.5)]
+    b_fast = tb.batch_from_records(recs, r_cut=4.5)
+    b_slow = {k: v for k, v in b_fast.items() if k not in ("pair_near_idx", "edges_r_cut")}
+
+    out_fast = energy_and_forces(model, b_fast, create_graph=True)
+    loss_fast = (out_fast["forces"] ** 2).mean() + (out_fast["energy"] ** 2).mean()
+    loss_fast.backward()
+    grads_fast = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    out_slow = energy_and_forces(model, b_slow, create_graph=True)
+    loss_slow = (out_slow["forces"] ** 2).mean() + (out_slow["energy"] ** 2).mean()
+    loss_slow.backward()
+    grads_slow = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    assert torch.allclose(out_fast["energy"], out_slow["energy"], atol=1e-12, rtol=1e-12)
+    assert torch.allclose(out_fast["forces"], out_slow["forces"], atol=1e-11, rtol=1e-11)
+    assert torch.allclose(out_fast["dipole_eA"], out_slow["dipole_eA"], atol=1e-12)
+    assert torch.allclose(out_fast["topo_logits_near"], out_slow["topo_logits_near"], atol=1e-12)
+    for k in grads_slow:
+        assert torch.allclose(grads_fast[k], grads_slow[k], atol=1e-10, rtol=1e-10), f"grad mismatch {k}"
+
+    # Verify precomputed sapt_monomer_layout matches inline sapt_readout_q9a
+    b_d = tb.batch_from_records([_dimer_record(sep=2.9, seed=3)], r_cut=4.5)
+    is_b = torch.tensor([False, False, False, True, True, True])
+    with torch.no_grad():
+        phys = model.forward_physics(b_d)
+        s_inline = model.sapt_readout_q9a(phys, b_d, is_b)
+        ml = sapt_monomer_layout(b_d, is_b)
+        s_pre = model.sapt_readout_q9a(phys, b_d, is_b, mon_layout=ml)
+    assert torch.allclose(s_inline["pred"], s_pre["pred"], atol=1e-13)
+    assert torch.allclose(s_inline["q_a"], s_pre["q_a"], atol=1e-14)
+
+
+def test_table2d_forces_sapt_and_2nd_order_grads_match_exact():
+    """kernel_mode='table2d' must match 'exact' on energies, forces, SAPT,
+    and 2nd-order force-loss parameter gradients."""
+    m_ex = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    m_2d = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    m_2d.kernel_mode = "table2d"
+
+    b = tb.batch_from_records([_dimer_record(sep=2.85, seed=6)], r_cut=4.5)
+    is_b = torch.tensor([False, False, False, True, True, True])
+
+    o_ex = energy_and_forces(m_ex, b, create_graph=True)
+    ((o_ex["forces"] ** 2).mean() + (o_ex["energy"] ** 2).mean()).backward()
+    o_2d = energy_and_forces(m_2d, b, create_graph=True)
+    ((o_2d["forces"] ** 2).mean() + (o_2d["energy"] ** 2).mean()).backward()
+
+    assert torch.allclose(o_2d["energy"], o_ex["energy"], atol=1e-7, rtol=1e-7)
+    assert torch.allclose(o_2d["forces"], o_ex["forces"], atol=1e-6, rtol=1e-6)
+    for (k, p_ex), (_, p_2d) in zip(m_ex.named_parameters(), m_2d.named_parameters()):
+        if p_ex.grad is not None and p_ex.grad.norm().item() > 1e-6:
+            rel = (p_2d.grad - p_ex.grad).norm().item() / p_ex.grad.norm().item()
+            assert rel < 1e-4, f"table2d 2nd-order grad rel diff {rel:.2e} on {k}"
+
+    with torch.no_grad():
+        s_ex = m_ex.sapt_readout_q9a(m_ex.forward_physics(b), b, is_b)["pred"]
+        s_2d = m_2d.sapt_readout_q9a(m_2d.forward_physics(b), b, is_b)["pred"]
+    assert torch.allclose(s_2d, s_ex, atol=1e-6, rtol=1e-6)
+
+
+def test_pack_records_bucketed_reduces_slot_padding_and_preserves_records():
+    rng_data = np.random.default_rng(0)
+    sizes = [3] * 30 + [12] * 20 + [40] * 10
+    recs = [{"atomic_numbers": np.ones(n, dtype=np.int64), "id": i}
+            for i, n in enumerate(rng_data.permutation(sizes))]
+
+    c_rand = list(pack_records(recs, max_atoms=60, max_pairs=2000, max_structures=12))
+    c_b0 = pack_records_bucketed(recs, max_atoms=60, max_pairs=2000, max_structures=12,
+                                 rng=np.random.default_rng(42), size_jitter=0.15)
+    c_b0_rep = pack_records_bucketed(recs, max_atoms=60, max_pairs=2000, max_structures=12,
+                                     rng=np.random.default_rng(42), size_jitter=0.15)
+    c_b1 = pack_records_bucketed(recs, max_atoms=60, max_pairs=2000, max_structures=12,
+                                 rng=np.random.default_rng(43), size_jitter=0.15)
+
+    # Exact record conservation & determinism
+    assert sorted(r["id"] for c in c_b0 for r in c) == list(range(len(recs)))
+    assert [[r["id"] for r in c] for c in c_b0] == [[r["id"] for r in c] for c in c_b0_rep]
+    assert [[r["id"] for r in c] for c in c_b0] != [[r["id"] for r in c] for c in c_b1]
+
+    # Strict reduction in dense slot cost sum(len(c) * m_max^3)
+    slot_cost = lambda chunks: sum(len(c) * max(len(r["atomic_numbers"]) for r in c) ** 3 for c in chunks)
+    assert slot_cost(c_b0) < 0.5 * slot_cost(c_rand)
+
+
+def test_compiled_ff4_fullgraph_dynamic_shapes_match_eager():
+    """CompiledFF4 must trace both TE forward (+ 2nd-order forces) and Q9(A)
+    SAPT readout as full dynamic graphs matching eager to machine precision."""
+    from torch._dynamo.utils import counters
+
+    model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    model.kernel_mode = "table2d"
+
+    b1 = tb.batch_from_records([_dimer_record(sep=2.8, seed=1), _dimer_record(sep=3.1, seed=2)], r_cut=4.5)
+    b2 = tb.batch_from_records([_dimer_record(sep=2.9, seed=3), _ion_water_record(z_ion=11, charge=1, sep=2.5), _dimer_record(sep=3.2, seed=4)], r_cut=4.5)
+    # Warm 2D tables in eager before compiling
+    with torch.no_grad():
+        model(b1)
+
+    torch._dynamo.reset()
+    counters.clear()
+    cmodel = compile_ff4(model, backend="eager")
+
+    for bb in (b1, b2):
+        o_e = energy_and_forces(model, bb, create_graph=False)
+        o_c = energy_and_forces(cmodel, bb, create_graph=False)
+        assert torch.allclose(o_c["energy"], o_e["energy"], atol=1e-12, rtol=1e-12)
+        assert torch.allclose(o_c["forces"], o_e["forces"], atol=1e-11, rtol=1e-11)
+        assert torch.allclose(o_c["dipole_eA"], o_e["dipole_eA"], atol=1e-12)
+    assert counters["stats"]["unique_graphs"] == 1
+
+    # Also test Q9(A) SAPT path across two different dimer counts
+    z = torch.tensor([8, 1, 1] * 6, dtype=torch.long)
+    rng = np.random.default_rng(9)
+    R = torch.as_tensor(rng.standard_normal((18, 3)) * 1.8, dtype=torch.float64)
+    bs1, isb1, _ = continuous_dimer_batch(z[:6], R[:6], torch.tensor([[3, 3]]), torch.zeros(1, 2), r_cut=4.5)
+    bs2, isb2, _ = continuous_dimer_batch(z, R, torch.tensor([[3, 3], [6, 6]]), torch.zeros(2, 2), r_cut=4.5)
+    for bs, isb in ((bs1, isb1), (bs2, isb2)):
+        ml = sapt_monomer_layout(bs, isb)
+        with torch.no_grad():
+            s_e = model.sapt_readout_q9a(model.forward_physics(bs), bs, isb, mon_layout=ml)
+            s_c = cmodel.forward_sapt(bs, isb, mon_layout=ml)
+        assert torch.allclose(s_c["pred"], s_e["pred"], atol=1e-12, rtol=1e-12)
+        assert torch.allclose(s_c["q_a"], s_e["q_a"], atol=1e-13)

@@ -32,6 +32,9 @@ def check_model_inputs(batch: dict) -> None:
 
 def group_index(batch: dict, groups: list[str]) -> Tensor:
     """Index of each structure's reference group in ``groups``."""
+    pre = batch.get("group_idx")
+    if pre is not None:
+        return pre.to(device=batch["z"].device, dtype=torch.long)
     lookup = {g: i for i, g in enumerate(groups)}
     try:
         idx = [lookup[g] for g in batch["group"]]
@@ -43,7 +46,8 @@ def group_index(batch: dict, groups: list[str]) -> Tensor:
 
 def per_structure(batch: dict, per_atom: Tensor) -> Tensor:
     """Sum a per-atom quantity over each structure (float64)."""
-    out = per_atom.new_zeros(int(batch["n"]), dtype=torch.float64)
+    n_struct = batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
+    out = per_atom.new_zeros(n_struct, dtype=torch.float64)
     return out.index_add(0, batch["atom_dimer"], per_atom.to(torch.float64))
 
 

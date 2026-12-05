@@ -78,6 +78,22 @@ DEFAULT_SCREEN_ELST = (0.005, 0.02, 0.50)
 DEFAULT_MSG_WEIGHTS = (0.95, 0.15, 0.02)
 
 _R_COV_NP = np.asarray(elements.table("r_cov"), dtype=np.float64)
+_NONBONDING_NP = np.zeros(len(_R_COV_NP), dtype=bool)
+for _z_nb in tb.NONBONDING:
+    if _z_nb < len(_NONBONDING_NP):
+        _NONBONDING_NP[_z_nb] = True
+_TOPO_TABLES_CACHE: dict[torch.device, tuple[Tensor, Tensor]] = {}
+
+
+def _topo_tables(device: torch.device) -> tuple[Tensor, Tensor]:
+    cached = _TOPO_TABLES_CACHE.get(device)
+    if cached is None:
+        cached = (
+            torch.as_tensor(_R_COV_NP, dtype=torch.float64, device=device),
+            torch.as_tensor(_NONBONDING_NP, dtype=torch.bool, device=device),
+        )
+        _TOPO_TABLES_CACHE[device] = cached
+    return cached
 
 
 def _logit(p: float) -> float:
@@ -148,30 +164,14 @@ def _hop_classes_from_adj(adj: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.n
     return cls
 
 
-@torch.no_grad()
-def topology_targets_from_batch(
+def _topology_targets_numpy(
     batch: dict,
-    pair_idx: Tensor | None = None,
-    *,
-    atom_is_b: Tensor | None = None,
-    band: tuple[float, float] = (0.90, 1.15),
+    pair_idx: Tensor | None,
+    atom_is_b: Tensor | None,
+    band: tuple[float, float],
 ) -> tuple[Tensor, Tensor]:
-    """Compute boundary-masked 4-class covalent hop targets for trainer loss.
-
-    Never called by the model itself (keeps topology strictly out of model inputs).
-    For each structure in ``batch``, evaluates the covalent graph at nominal
-    ``BOND_SCALE = 1.25`` as well as tight ``1.25 * band[0]`` and loose
-    ``1.25 * band[1]`` thresholds; any pair whose class changes between tight
-    and loose graphs is masked out (``valid = False``), preventing discontinuous
-    label cliffs across stretched bonds and transition states (Q13A).
-
-    When ``atom_is_b`` is provided (SAPT dimer batches), cross-monomer pairs are
-    labeled class 3 (``1-5+/inter``) unless their distance falls inside the
-    loose covalent threshold (where they are masked out).
-
-    Returns ``(target_cls, valid_mask)`` on ``batch["ai"].device`` matching
-    ``pair_idx`` (or all ``batch["ai"]`` pairs when ``pair_idx is None``).
-    """
+    """Reference CPU NumPy hop-matrix implementation (fallback when ``slots``
+    is absent from ``batch``)."""
     dev = batch["ai"].device
     z_all = batch["z"].detach().cpu().numpy().astype(np.int64)
     R_all = batch["R"].detach().cpu().numpy().astype(np.float64)
@@ -196,7 +196,6 @@ def topology_targets_from_batch(
                 torch.empty((0,), dtype=torch.bool, device=dev))
 
     n_struct = int(batch["n"])
-    # Atom index offsets per structure (batch_from_records packs structures contiguously)
     counts = np.bincount(adim, minlength=n_struct)
     offsets = np.cumsum(counts) - counts
 
@@ -220,7 +219,6 @@ def topology_targets_from_batch(
         adj_hi = _bond_graph_scaled(zs, Rs, hi_scale)
 
         if is_b_np is not None:
-            # Restrict covalent adjacency within each known monomer for dimer targets
             bs = is_b_np[o : o + ns]
             same_mon = bs[:, None] == bs[None, :]
             c_nom = _hop_classes_from_adj(adj_nom & same_mon, li, lj)
@@ -228,7 +226,6 @@ def topology_targets_from_batch(
             c_hi = _hop_classes_from_adj(adj_hi & same_mon, li, lj)
             cross = bs[li] != bs[lj]
             c_nom = np.where(cross, 3, c_nom)
-            # Cross-monomer pair is valid unless inside loose covalent collision zone
             valid_s = np.where(cross, ~adj_hi[li, lj], c_lo == c_hi)
         else:
             c_nom = _hop_classes_from_adj(adj_nom, li, lj)
@@ -241,6 +238,133 @@ def topology_targets_from_batch(
 
     return (torch.as_tensor(cls_out, dtype=torch.long, device=dev),
             torch.as_tensor(valid_out, dtype=torch.bool, device=dev))
+
+
+@torch.no_grad()
+def topology_targets_from_batch(
+    batch: dict,
+    pair_idx: Tensor | None = None,
+    *,
+    atom_is_b: Tensor | None = None,
+    band: tuple[float, float] = (0.90, 1.15),
+) -> tuple[Tensor, Tensor]:
+    """Compute boundary-masked 4-class covalent hop targets for trainer loss.
+
+    Never called by the model itself (keeps topology strictly out of model inputs).
+    For each structure in ``batch``, evaluates the covalent graph at nominal
+    ``BOND_SCALE = 1.25`` as well as tight ``1.25 * band[0]`` and loose
+    ``1.25 * band[1]`` thresholds; any pair whose class changes between tight
+    and loose graphs is masked out (``valid = False``), preventing discontinuous
+    label cliffs across stretched bonds and transition states (Q13A).
+
+    When ``atom_is_b`` is provided (SAPT dimer batches), cross-monomer pairs are
+    labeled class 3 (``1-5+/inter``) unless their distance falls inside the
+    loose covalent threshold (where they are masked out).
+
+    Uses batched dense tensor matrix multiplications on ``batch["slots"]`` so
+    it executes purely on ``batch["ai"].device`` with zero host synchronization.
+
+    Returns ``(target_cls, valid_mask)`` on ``batch["ai"].device`` matching
+    ``pair_idx`` (or all ``batch["ai"]`` pairs when ``pair_idx is None``).
+    """
+    dev = batch["ai"].device
+    if pair_idx is not None:
+        n_pairs = int(pair_idx.shape[0])
+    else:
+        n_pairs = int(batch["ai"].shape[0])
+    if n_pairs == 0:
+        return (torch.empty((0,), dtype=torch.long, device=dev),
+                torch.empty((0,), dtype=torch.bool, device=dev))
+
+    if "slots" not in batch or "atom_local" not in batch:
+        return _topology_targets_numpy(batch, pair_idx, atom_is_b, band)
+
+    slots = batch["slots"].to(device=dev, dtype=torch.bool)
+    n, m = slots.shape
+    adim = batch["atom_dimer"].to(device=dev, dtype=torch.long)
+    local = batch["atom_local"].to(device=dev, dtype=torch.long)
+    z = batch["z"].to(device=dev, dtype=torch.long)
+    R = batch["R"].detach().to(device=dev, dtype=torch.float64)
+
+    r_cov_t, nonbond_t = _topo_tables(dev)
+    z_s = torch.zeros((n, m), dtype=torch.long, device=dev)
+    z_s[adim, local] = z
+    R_s = torch.zeros((n, m, 3), dtype=torch.float64, device=dev)
+    R_s[adim, local] = R
+
+    # Exact Euclidean distances without mm-cancellation so boundary checks match NumPy
+    d = torch.cdist(R_s, R_s, compute_mode="donot_use_mm_for_euclid_dist")
+    r_cov_s = r_cov_t[z_s]
+    cut1 = r_cov_s[:, :, None] + r_cov_s[:, None, :]
+    nonbond_s = nonbond_t[z_s]
+    eye = torch.eye(m, dtype=torch.bool, device=dev).unsqueeze(0)
+    valid_edge = (
+        slots[:, :, None]
+        & slots[:, None, :]
+        & (~nonbond_s[:, :, None])
+        & (~nonbond_s[:, None, :])
+        & (~eye)
+    )
+
+    nom_scale = tb.BOND_SCALE
+    lo_scale = tb.BOND_SCALE * float(band[0])
+    hi_scale = tb.BOND_SCALE * float(band[1])
+
+    if atom_is_b is not None:
+        is_b = atom_is_b.to(device=dev, dtype=torch.bool)
+        is_b_s = torch.zeros((n, m), dtype=torch.bool, device=dev)
+        is_b_s[adim, local] = is_b
+        same_mon = is_b_s[:, :, None] == is_b_s[:, None, :]
+        adj_hi_raw = (d < hi_scale * cut1) & valid_edge
+        bond_mask = valid_edge & same_mon
+    else:
+        is_b = None
+        adj_hi_raw = None
+        bond_mask = valid_edge
+
+    # Stack (nom, lo, hi) adjacencies into (3*n, m, m) and compute 1/2/3-hop classes
+    # in two batched float32 matmuls (note: any path of length <= 3 implies same component).
+    a1 = torch.cat(
+        [
+            (d < nom_scale * cut1) & bond_mask,
+            (d < lo_scale * cut1) & bond_mask,
+            (d < hi_scale * cut1) & bond_mask,
+        ],
+        dim=0,
+    )
+    a1_f = a1.to(torch.float32)
+    a2 = (torch.bmm(a1_f, a1_f) > 0.5) & (~a1) & (~eye)
+    a3 = (torch.bmm(a2.to(torch.float32), a1_f) > 0.5) & (~a1) & (~a2) & (~eye)
+
+    cls3 = torch.full((3 * n, m, m), 3, dtype=torch.long, device=dev)
+    cls3 = torch.where(a3, 2, cls3)
+    cls3 = torch.where(a2, 1, cls3)
+    cls3 = torch.where(a1, 0, cls3)
+    cls_nom, cls_lo, cls_hi = cls3.chunk(3, dim=0)
+
+    if pair_idx is not None:
+        ai_s = batch["ai"][pair_idx]
+        aj_s = batch["aj"][pair_idx]
+        pdim_s = batch["pair_dimer"][pair_idx]
+    else:
+        ai_s = batch["ai"]
+        aj_s = batch["aj"]
+        pdim_s = batch["pair_dimer"]
+    lk_s = local[ai_s]
+    ll_s = local[aj_s]
+
+    c_nom = cls_nom[pdim_s, lk_s, ll_s]
+    c_lo = cls_lo[pdim_s, lk_s, ll_s]
+    c_hi = cls_hi[pdim_s, lk_s, ll_s]
+
+    if is_b is not None:
+        assert adj_hi_raw is not None
+        cross = is_b[ai_s] != is_b[aj_s]
+        c_nom = torch.where(cross, torch.full_like(c_nom, 3), c_nom)
+        valid = torch.where(cross, ~adj_hi_raw[pdim_s, lk_s, ll_s], c_lo == c_hi)
+    else:
+        valid = c_lo == c_hi
+    return c_nom, valid
 
 
 class TopologyHead(nn.Module):
@@ -277,16 +401,25 @@ class TopologyHead(nn.Module):
         R: Tensor,
         src: Tensor,
         dst: Tensor,
+        *,
+        U: Tensor | None = None,
+        T: Tensor | None = None,
+        rt_len: Tensor | None = None,
+        rt: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Return ``(logits (E, 4), probs (E, 4))`` for pairs ``(src, dst)``."""
         dt = x.dtype
-        if src.numel() == 0:
+        if not torch.compiler.is_compiling() and src.numel() == 0:
             empty = x.new_zeros((0, len(TOPO_CLASSES)))
             return empty, empty
-        d = R.to(dt)[dst] - R.to(dt)[src]
-        r2 = (d * d).sum(-1)
-        rt_len = torch.sqrt(r2 + EPS_R**2)
-        rt = d / rt_len[:, None]
+        if rt_len is None or rt is None:
+            d = R.to(dt)[dst] - R.to(dt)[src]
+            r2 = (d * d).sum(-1)
+            rt_len = torch.sqrt(r2 + EPS_R**2)
+            rt = d / rt_len[:, None]
+        else:
+            rt_len = rt_len.to(dt)
+            rt = rt.to(dt)
         rbf = self.rbf(rt_len)
 
         ev_t = ev.to(dt)
@@ -297,14 +430,17 @@ class TopologyHead(nn.Module):
             )[:, None]
             for _, a, b in self.blocks
         ]
-        U, T = ev_cartesian(ev_t, self.degrees)
+        if U is None or T is None:
+            U, T = ev_cartesian(ev_t, self.degrees)
+        else:
+            U, T = U.to(dt), T.to(dt)
         ui, uj = U[src], U[dst]
         u_diff_r = ((ui - uj) * rt[:, :, None]).sum(1)
         u_prod_r = ((ui * rt[:, :, None]).sum(1)) * ((uj * rt[:, :, None]).sum(1))
         ang_parts.append(torch.tanh(u_diff_r / 4.0))
         ang_parts.append(torch.tanh(u_prod_r / 4.0))
         t_sum = T[src] + T[dst]
-        t_rr = torch.einsum("ea,eabc,eb->ec", rt, t_sum, rt)
+        t_rr = ((t_sum * rt[:, :, None, None]).sum(1) * rt[:, :, None]).sum(1)
         ang_parts.append(torch.tanh(t_rr / 4.0))
 
         feat = torch.cat(
@@ -415,6 +551,9 @@ class FF4FullEnergy(nn.Module):
         use_shift: bool = True,
         trunk_dtype: torch.dtype = torch.float32,
         physics_dtype: torch.dtype = torch.float64,
+        kernel_mode: str = "exact",
+        point_x: float | None = None,
+        check_spd: bool = True,
         element_init: dict | None = None,
     ):
         super().__init__()
@@ -424,6 +563,8 @@ class FF4FullEnergy(nn.Module):
             raise ValueError(f"msg_gate_mode {msg_gate_mode!r} not in {MSG_GATE_MODES}")
         if pol_field not in ("net_multipole", "charge_penetration"):
             raise ValueError(f"unsupported pol_field {pol_field!r}")
+        if kernel_mode not in physics.MODES:
+            raise ValueError(f"kernel_mode {kernel_mode!r} not in {physics.MODES}")
 
         self.groups = list(groups)
         self.n_feat = int(n_feat)
@@ -450,8 +591,9 @@ class FF4FullEnergy(nn.Module):
         self.use_shift = bool(use_shift)
         self.trunk_dtype = trunk_dtype
         self.physics_dtype = physics_dtype
-        self.point_x: float | None = None
-        self.kernel_mode: str = "exact"
+        self.point_x: float | None = None if point_x is None else float(point_x)
+        self.kernel_mode: str = str(kernel_mode)
+        self.check_spd: bool = bool(check_spd)
 
         # 1. Structure-wide SO3LR trunk (T-M default: 4.5 A, F=128, l=1..4)
         self.so3lr_trunk = so3lr_trunk.to(trunk_dtype)
@@ -829,7 +971,7 @@ class FF4FullEnergy(nn.Module):
         n_pairs: int,
         dtype: torch.dtype,
     ) -> Tensor:
-        if near_idx.numel() == 0:
+        if not torch.compiler.is_compiling() and near_idx.numel() == 0:
             return torch.ones(n_pairs, dtype=dtype, device=logits.device)
         w = self._screen_weights_vec(logits, dtype)
         s_near = 1.0 + fsw_near * ((p_near.to(dtype) * w[None, :]).sum(-1) - 1.0)
@@ -858,8 +1000,13 @@ class FF4FullEnergy(nn.Module):
         mon = batch["monomer"]
         q_mon = batch["monomer_charge"]
         adim = batch["atom_dimer"]
-        n_struct = int(batch["n"])
+        n_struct = (
+            batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
+        )
         N = z.shape[0]
+        i, j = batch["ai"], batch["aj"]
+        pdim = batch["pair_dimer"]
+        n_pairs = i.shape[0]
 
         R_td = R.to(td)
         num_unpaired = batch.get("num_unpaired_electrons")
@@ -878,22 +1025,55 @@ class FF4FullEnergy(nn.Module):
             z, R_td, edges, mon, q_trunk, num_unpaired
         )
 
-        # Edge-gated FF1Layer physics adapter on structure-wide edges within r_cut_topo
+        # Compute Cartesian l=1,2 representations once and share between TopologyHead & adapter
+        U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
         src, dst = edges
-        r_e, rt_len_e, rt_e = self.adapter.edge_geometry(R_td, edges)
-        fc_e = f_cut(r_e, self.r_cut_topo)
-        rbf_e = self.adapter.rbf(rt_len_e)
-        e_near = torch.nonzero(r_e < self.r_cut_topo).squeeze(-1)
-        if e_near.numel() > 0:
-            _, p_e_near = self.topo_head(x, ev, R_td, src[e_near], dst[e_near])
-            w_msg_vec = self._msg_weights_vec(td)
-            w_e_near = (p_e_near * w_msg_vec[None, :]).sum(-1)
-            w_e = fc_e.new_zeros(fc_e.shape).index_put((e_near,), w_e_near)
-        else:
-            w_e = fc_e.new_zeros(fc_e.shape)
-        edge_weight = fc_e * w_e
+        fast_near = (
+            "pair_near_idx" in batch
+            and abs(float(batch.get("edges_r_cut", -1.0)) - self.r_cut_topo) < 1e-9
+        )
 
-        h, u, Q_ten = self.adapter.project(x, ev)
+        # Edge-gated FF1Layer physics adapter on structure-wide edges within r_cut_topo
+        w_msg_vec = self._msg_weights_vec(td)
+        if fast_near:
+            # Fast deduplicated path: edges == [ai[near], aj[near]] + [aj[near], ai[near]].
+            # Evaluate edge geometry, RBF, cutoff, and symmetric TopologyHead ONCE on
+            # undirected near pairs (1/3 FLOPs, zero host-sync torch.nonzero).
+            near_idx = batch["pair_near_idx"]
+            i_n, j_n = i[near_idx], j[near_idx]
+            d_u = R_td[j_n] - R_td[i_n]
+            r2_u = (d_u * d_u).sum(-1)
+            r_u = torch.sqrt(r2_u + 1e-30)
+            rt_len_u = torch.sqrt(r2_u + EPS_R**2)
+            rt_u = d_u / rt_len_u[:, None]
+            topo_logits_near, topo_probs_near = self.topo_head(
+                x, ev, R_td, i_n, j_n, U=U_ev, T=T_ev, rt_len=rt_len_u, rt=rt_u
+            )
+            fc_u = f_cut(r_u, self.r_cut_topo)
+            rbf_u = self.adapter.rbf(rt_len_u)
+            ew_u = fc_u * (topo_probs_near * w_msg_vec[None, :]).sum(-1)
+            edge_weight = torch.cat([ew_u, ew_u], dim=0)
+            rbf_e = torch.cat([rbf_u, rbf_u], dim=0)
+            rt_e = torch.cat([rt_u, -rt_u], dim=0)
+        else:
+            near_idx = None
+            topo_logits_near = None
+            topo_probs_near = None
+            r_e, rt_len_e, rt_e = self.adapter.edge_geometry(R_td, edges)
+            fc_e = f_cut(r_e, self.r_cut_topo)
+            rbf_e = self.adapter.rbf(rt_len_e)
+            e_near = torch.nonzero(r_e < self.r_cut_topo, as_tuple=True)[0]
+            if e_near.numel() > 0:
+                _, p_e_near = self.topo_head(
+                    x, ev, R_td, src[e_near], dst[e_near], U=U_ev, T=T_ev
+                )
+                w_e_near = (p_e_near * w_msg_vec[None, :]).sum(-1)
+                w_e = fc_e.new_zeros(fc_e.shape).index_put((e_near,), w_e_near)
+            else:
+                w_e = fc_e.new_zeros(fc_e.shape)
+            edge_weight = fc_e * w_e
+
+        h, u, Q_ten = self.adapter.project(x, ev, U=U_ev, T=T_ev)
         for layer in self.adapter.layers:
             h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_weight)
         cn = torch.zeros(N, dtype=pd, device=z.device).index_add(
@@ -906,18 +1086,17 @@ class FF4FullEnergy(nn.Module):
 
         # All-pairs float64 physics with smooth topology screening
         R_b = R.to(pd) * ANG2BOHR
-        i, j = batch["ai"], batch["aj"]
-        pdim = batch["pair_dimer"]
-        n_pairs = i.shape[0]
         zf = z.to(pd)
 
-        if n_pairs > 0:
+        if torch.compiler.is_compiling() or n_pairs > 0:
             r_b, rhat = K.safe_unit(R_b[j] - R_b[i])
             r_ang = r_b * BOHR2ANG
-            near_idx = torch.nonzero(r_ang < self.r_cut_topo).squeeze(-1)
-            topo_logits_near, topo_probs_near = self.topo_head(
-                x, ev, R_td, i[near_idx], j[near_idx]
-            )
+            if not fast_near:
+                near_idx = torch.nonzero(r_ang < self.r_cut_topo, as_tuple=True)[0]
+                topo_logits_near, topo_probs_near = self.topo_head(
+                    x, ev, R_td, i[near_idx], j[near_idx], U=U_ev, T=T_ev
+                )
+            assert near_idx is not None and topo_probs_near is not None and topo_logits_near is not None
             fsw_near = smooth_switch(
                 r_ang[near_idx], self.r_on_topo, self.r_cut_topo
             ).to(pd)
@@ -1066,7 +1245,7 @@ class FF4FullEnergy(nn.Module):
                 e_pol_h, p_ind, pol_det = physics.polarization(
                     R_b, at["sqrt_alpha"], at["beta_pol"], field, batch,
                     use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
-                    check_spd=True, dipole_ift=compute_dipole_grad,
+                    check_spd=self.check_spd, dipole_ift=compute_dipole_grad,
                     exact_2nd_order=need_2nd, return_details=True,
                 )
                 n_spd_fb = pol_det["n_spd_fallback"]
@@ -1169,17 +1348,22 @@ class FF4FullEnergy(nn.Module):
         e_total = phys["physics_ev"]
         e_phi = torch.zeros_like(e_total)
         e_shift = torch.zeros_like(e_total)
-        if self.phi is not None and "group" in batch:
-            g = group_index(batch, self.groups)[batch["atom_dimer"]]
+        has_grp = ("group_idx" in batch) or ("group" in batch)
+        g_atom = (
+            group_index(batch, self.groups)[batch["atom_dimer"]]
+            if has_grp and (self.phi is not None or self.shift is not None)
+            else None
+        )
+        if self.phi is not None and g_atom is not None:
             phi_in = torch.cat(
                 [phys["x"], phys["h"], phys["q"].to(self.trunk_dtype)[:, None]],
                 dim=-1,
             )
-            e_atom = self.phi(phi_in).gather(1, g[:, None])[:, 0]
+            e_atom = self.phi(phi_in).gather(1, g_atom[:, None])[:, 0]
             e_phi = per_structure(batch, e_atom)
             e_total = e_total + e_phi
-        if self.shift is not None and "group" in batch:
-            e_shift = self.shift(batch)["energy"]
+        if self.shift is not None and g_atom is not None:
+            e_shift = per_structure(batch, self.shift.shift[g_atom, batch["z"].long()])
             e_total = e_total + e_shift
         return {
             "energy": e_total,
@@ -1202,11 +1386,15 @@ class FF4FullEnergy(nn.Module):
         phys: dict,
         batch: dict,
         atom_is_b: Tensor,
+        *,
+        mon_layout: dict | None = None,
     ) -> dict[str, Tensor]:
         """Single-pass Q9(A) SAPT(DFT) dimer interaction readout from ``phys``.
 
         ``atom_is_b`` is ``(N,)`` bool marking monomer-B atoms (used strictly
         outside the model forward for SAPT supervision / benchmarking).
+        Optional precomputed ``mon_layout`` (from :func:`sapt_monomer_layout`)
+        avoids rebuilding the 2n monomer slot layout on every step.
 
         Computes:
         - Cross-pair ``elst``, ``exch``, ``ct``, ``disp`` (kcal/mol);
@@ -1214,47 +1402,48 @@ class FF4FullEnergy(nn.Module):
           in one batched ``2*n`` polarization solve reusing ``AB`` atom parameters;
         - Predicted monomer-A charge ``Q_A(AB) = sum_{i in A} q_i`` (e).
         """
-        n_struct = int(batch["n"])
+        n_struct = (
+            batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
+        )
         adim = batch["atom_dimer"]
         ai, aj, pdim = batch["ai"], batch["aj"], batch["pair_dimer"]
         is_b = atom_is_b.to(torch.bool)
         cross = is_b[ai] != is_b[aj]
-        same = ~cross
         pd = self.physics_dtype
         R_b = phys["R_b"]
         at = phys["atoms"]
 
-        if bool(cross.any()):
-            p_cross = torch.stack(
-                [
-                    phys["elst_pair"][cross],
-                    phys["exch_pair"][cross],
-                    phys["ct_pair"][cross],
-                    phys["disp_pair"][cross],
-                ],
-                dim=1,
-            )
-            cross_sums = R_b.new_zeros((n_struct, 4)).index_add(
-                0, pdim[cross], p_cross
-            )
-            elst_ab, exch_ab, ct_ab, disp_ab = cross_sums.unbind(1)
-        else:
-            elst_ab = exch_ab = ct_ab = disp_ab = R_b.new_zeros(n_struct)
+        # Mask-weighted index_add avoids host syncs (bool(cross.any())) and
+        # dynamic boolean-gather shapes so this readout compiles as one graph.
+        cross_f = cross.to(pd)[:, None]
+        p_all = torch.stack(
+            [
+                phys["elst_pair"],
+                phys["exch_pair"],
+                phys["ct_pair"],
+                phys["disp_pair"],
+            ],
+            dim=1,
+        )
+        cross_sums = R_b.new_zeros((n_struct, 4)).index_add(
+            0, pdim, p_all * cross_f
+        )
+        elst_ab, exch_ab, ct_ab, disp_ab = cross_sums.unbind(1)
 
         if self.use_pol:
-            atom_mon2 = 2 * adim + is_b.long()
-            mon_layout = ff2_batching.dimer_layout(atom_mon2, 2 * n_struct)
-            mon_layout["atom_dimer"] = atom_mon2
-            field_mon = R_b.new_zeros(R_b.shape)
-            if bool(same.any()):
-                f_same = phys["pol_field_pair"][same]
-                field_mon = field_mon.index_add(0, ai[same], f_same[:, 0]).index_add(
-                    0, aj[same], f_same[:, 1]
-                )
+            if mon_layout is None:
+                mon_layout = sapt_monomer_layout(batch, is_b)
+            same_f = (~cross).to(pd)[:, None, None]
+            f_same = phys["pol_field_pair"] * same_f
+            field_mon = (
+                R_b.new_zeros(R_b.shape)
+                .index_add(0, ai, f_same[:, 0])
+                .index_add(0, aj, f_same[:, 1])
+            )
             e_pol_mon_h, _ = physics.polarization(
                 R_b, at["sqrt_alpha"], at["beta_pol"], field_mon, mon_layout,
                 use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
-                check_spd=True,
+                check_spd=self.check_spd,
             )
             e_pol_mon_kcal = e_pol_mon_h * H2KCAL
             pol_ab = phys["pol_kcal"] - (e_pol_mon_kcal[0::2] + e_pol_mon_kcal[1::2])
@@ -1263,7 +1452,7 @@ class FF4FullEnergy(nn.Module):
 
         ind_ab = pol_ab + ct_ab
         q_a = phys["q"].new_zeros(n_struct, dtype=torch.float64).index_add(
-            0, adim[~is_b], phys["q"][~is_b]
+            0, adim, phys["q"] * (~is_b).to(torch.float64)
         )
         pred = torch.stack([elst_ab, exch_ab, ind_ab, disp_ab], dim=1)
         return {
@@ -1277,6 +1466,22 @@ class FF4FullEnergy(nn.Module):
             "total": pred.sum(dim=1),
             "q_a": q_a,
         }
+
+
+@torch.no_grad()
+def sapt_monomer_layout(batch: dict, atom_is_b: Tensor) -> dict:
+    """Build the ``2*n`` monomer slot layout used by :meth:`FF4FullEnergy.sapt_readout_q9a`.
+
+    Kept strictly outside ``batch`` so the model's continuous forward pass
+    never sees monomer boundaries, while allowing trainers to precompute it
+    during CPU collation/prefetching with zero GPU host syncs.
+    """
+    adim = batch["atom_dimer"]
+    n_struct = int(batch["n"])
+    atom_mon2 = 2 * adim + atom_is_b.to(device=adim.device, dtype=torch.long)
+    layout = ff2_batching.dimer_layout(atom_mon2, 2 * n_struct)
+    layout["atom_dimer"] = atom_mon2
+    return layout
 
 
 @torch.no_grad()
@@ -1314,12 +1519,13 @@ def continuous_dimer_batch(
     ai, aj, pdim = layout["pol_k"], layout["pol_l"], layout["pol_dimer"]
     if ai.numel() > 0:
         d = (R[aj].detach() - R[ai].detach()).norm(dim=-1)
-        near = d < r_cut
-        src_n, dst_n = ai[near], aj[near]
+        pair_near_idx = torch.nonzero(d < r_cut, as_tuple=True)[0]
+        src_n, dst_n = ai[pair_near_idx], aj[pair_near_idx]
         edges = torch.stack(
             [torch.cat([src_n, dst_n]), torch.cat([dst_n, src_n])], dim=0
         )
     else:
+        pair_near_idx = torch.empty((0,), dtype=torch.long, device=dev)
         edges = torch.empty((2, 0), dtype=torch.long, device=dev)
 
     q_tot = q_ab[:, 0] + q_ab[:, 1]
@@ -1327,6 +1533,8 @@ def continuous_dimer_batch(
         "z": z.long(),
         "R": R.to(torch.float64),
         "edges": edges,
+        "pair_near_idx": pair_near_idx,
+        "edges_r_cut": float(r_cut),
         "monomer": atom_dimer,
         "monomer_charge": q_tot,
         "atom_dimer": atom_dimer,
@@ -1341,6 +1549,135 @@ def continuous_dimer_batch(
     return batch, atom_is_b, q_ab[:, 0]
 
 
+def _compile_batch(
+    batch: dict, *, group_lookup: dict[str, int] | None = None
+) -> dict:
+    """Strip Python ints/strings that would cause per-batch Dynamo guards and
+    normalize ``edges`` strides to ``(1, 2)`` (matching :class:`CompiledFF2`)."""
+    out = {k: v for k, v in batch.items() if torch.is_tensor(v)}
+    if "edges_r_cut" in batch:
+        out["edges_r_cut"] = float(batch["edges_r_cut"])
+    if "edges" in out:
+        out["edges"] = out["edges"].t().contiguous().t()
+    if "group_idx" not in out and group_lookup is not None and "group" in batch:
+        out["group_idx"] = torch.as_tensor(
+            [group_lookup[g] for g in batch["group"]],
+            dtype=torch.long,
+            device=out["z"].device,
+        )
+    return out
+
+
+class CompiledFF4(nn.Module):
+    """``torch.compile(fullgraph=True, dynamic=True)`` wrapper for :class:`FF4FullEnergy`.
+
+    Traces both total-energy :meth:`forward` and single-pass Q9(A) SAPT(DFT)
+    :meth:`forward_sapt` as single shape-polymorphic graphs (same Dynamo/Inductor
+    guards as :class:`~apnet_pt.ff2.model.CompiledFF2`).  Warm kernel tables
+    (``table2d``) once in eager mode before invoking the compiled paths.
+    """
+
+    def __init__(self, model: FF4FullEnergy, **options):
+        super().__init__()
+        self.model = model
+        self._group_lookup = {g: i for i, g in enumerate(model.groups)}
+        opts = {"fullgraph": True, "dynamic": True, **options}
+
+        def _te_fwd(b: dict, compute_dipole_grad: bool):
+            out = model(b, compute_dipole_grad=compute_dipole_grad)
+            return (
+                out["energy"],
+                out["energy_physics"],
+                out["energy_phi"],
+                out["energy_shift"],
+                out["components_kcal"],
+                out["nlh_kcal"],
+                out["dipole_eA"],
+                out["q"],
+                out["q_so3lr"],
+                out["topo_pair_idx"],
+                out["topo_logits_near"],
+                out["topo_probs_near"],
+            )
+
+        def _sapt_fwd(b: dict, atom_is_b: Tensor, mon_layout: dict):
+            phys = model.forward_physics(b, compute_dipole_grad=False)
+            sapt = model.sapt_readout_q9a(phys, b, atom_is_b, mon_layout=mon_layout)
+            return (
+                sapt["pred"],
+                sapt["total"],
+                sapt["q_a"],
+                phys["topo_pair_idx"],
+                phys["topo_logits_near"],
+                phys["topo_probs_near"],
+            )
+
+        self._compiled_te = torch.compile(_te_fwd, **opts)
+        self._compiled_sapt = torch.compile(_sapt_fwd, **opts)
+
+    def forward(self, batch: dict, *, compute_dipole_grad: bool = False) -> dict:
+        from torch.fx.experimental import _config as fx_config
+
+        check_model_inputs(batch)
+        cb = _compile_batch(batch, group_lookup=self._group_lookup)
+        with fx_config.patch(use_duck_shape=False, backed_size_oblivious=True), \
+                torch._dynamo.config.patch(specialize_float=True), \
+                torch.backends.opt_einsum.flags(enabled=False):
+            (
+                energy, e_phys, e_phi, e_shift, comps, nlh,
+                dip, q, q_so3lr, near_idx, logits, probs,
+            ) = self._compiled_te(cb, compute_dipole_grad)
+        return {
+            "energy": energy,
+            "energy_physics": e_phys,
+            "energy_phi": e_phi,
+            "energy_shift": e_shift,
+            "components_kcal": comps,
+            "nlh_kcal": nlh,
+            "dipole_eA": dip,
+            "q": q,
+            "q_so3lr": q_so3lr,
+            "topo_pair_idx": near_idx,
+            "topo_logits_near": logits,
+            "topo_probs_near": probs,
+            "spd_fallbacks": 0,
+        }
+
+    def forward_sapt(
+        self,
+        batch: dict,
+        atom_is_b: Tensor,
+        *,
+        mon_layout: dict | None = None,
+    ) -> dict[str, Tensor]:
+        from torch.fx.experimental import _config as fx_config
+
+        check_model_inputs(batch)
+        ml = sapt_monomer_layout(batch, atom_is_b) if mon_layout is None else mon_layout
+        cb = _compile_batch(batch)
+        cml = {k: v for k, v in ml.items() if torch.is_tensor(v)}
+        with fx_config.patch(use_duck_shape=False, backed_size_oblivious=True), \
+                torch._dynamo.config.patch(specialize_float=True), \
+                torch.backends.opt_einsum.flags(enabled=False):
+            pred, total, q_a, near_idx, logits, probs = self._compiled_sapt(
+                cb, atom_is_b, cml
+            )
+        return {
+            "pred": pred,
+            "total": total,
+            "q_a": q_a,
+            "topo_pair_idx": near_idx,
+            "topo_logits_near": logits,
+            "topo_probs_near": probs,
+            "spd_fallbacks": 0,
+        }
+
+
+def compile_ff4(model: FF4FullEnergy, **options) -> CompiledFF4:
+    """Wrap :class:`FF4FullEnergy` in a fullgraph dynamic :class:`CompiledFF4`."""
+    return CompiledFF4(model, **options)
+
+
 __all__ = [
     "TOPO_CLASSES",
     "ELST_SCREEN_MODES",
@@ -1349,8 +1686,11 @@ __all__ = [
     "smooth_switch",
     "zbl_switched_pairs",
     "topology_targets_from_batch",
+    "sapt_monomer_layout",
     "continuous_dimer_batch",
     "TopologyHead",
     "GlobalQEqLayer",
     "FF4FullEnergy",
+    "CompiledFF4",
+    "compile_ff4",
 ]

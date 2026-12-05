@@ -12,7 +12,10 @@ over atoms.
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
+from pathlib import Path
 
 import torch
 from torch import Tensor
@@ -135,22 +138,26 @@ def _table(specs, two_center: bool, dtype, device) -> Tensor:
     """(n_cells, n_specs, 4) cubic Hermite coefficients of the weighted
     reduced functions on [0, X_TAB], built once from :func:`_reduced` values
     and autograd slopes in float64."""
-    key = (tuple(specs), two_center, dtype, device)
+    specs_t = tuple(specs)
+    key = (specs_t, two_center, dtype, device)
     if key not in _TABLES:
-        n = int(round(X_TAB / H_TAB))
-        with torch.enable_grad():  # slopes by autograd, even under no_grad
-            x = torch.linspace(0.0, X_TAB, n + 1, dtype=torch.float64).requires_grad_(True)
-            xs = x.clamp_min(1e-12)
-            g = _reduced(xs, specs, two_center) * _weight(xs, specs)
-            dg = torch.stack([torch.autograd.grad(g[:, k].sum(), x, retain_graph=True)[0]
-                              for k in range(len(specs))], -1)
-        g, dg = g.detach(), dg * H_TAB          # slopes per unit t
-        g0, g1, d0, d1 = g[:-1], g[1:], dg[:-1], dg[1:]
-        coef = torch.stack([g0, d0, 3 * (g1 - g0) - 2 * d0 - d1,
-                            2 * (g0 - g1) + d0 + d1], -1)
-        if not bool(torch.isfinite(coef).all()):
-            raise ValueError(f"non-finite reduced-function table for {specs}")
-        _TABLES[key] = coef.to(dtype=dtype, device=device)
+        cpu_key = ("1d_cpu64", specs_t, two_center)
+        if cpu_key not in _TABLES:
+            n = int(round(X_TAB / H_TAB))
+            with torch.enable_grad():  # slopes by autograd, even under no_grad
+                x = torch.linspace(0.0, X_TAB, n + 1, dtype=torch.float64).requires_grad_(True)
+                xs = x.clamp_min(1e-12)
+                g = _reduced(xs, specs_t, two_center) * _weight(xs, specs_t)
+                dg = torch.stack([torch.autograd.grad(g[:, k].sum(), x, retain_graph=True)[0]
+                                  for k in range(len(specs_t))], -1)
+            g, dg = g.detach(), dg * H_TAB          # slopes per unit t
+            g0, g1, d0, d1 = g[:-1], g[1:], dg[:-1], dg[1:]
+            coef = torch.stack([g0, d0, 3 * (g1 - g0) - 2 * d0 - d1,
+                                2 * (g0 - g1) + d0 + d1], -1)
+            if not bool(torch.isfinite(coef).all()):
+                raise ValueError(f"non-finite reduced-function table for {specs_t}")
+            _TABLES[cpu_key] = coef
+        _TABLES[key] = _TABLES[cpu_key].to(dtype=dtype, device=device)
     return _TABLES[key]
 
 
@@ -215,31 +222,77 @@ def _g2(u: Tensor, s: Tensor, specs) -> Tensor:
     return g * _weight(x, specs)
 
 
+def _table2d_cache_path(specs_t: tuple) -> Path | None:
+    """Optional on-disk cache path for float64 2D kernel tables.
+
+    Controlled by ``APNET_KERNEL_CACHE`` (set to ``""`` or ``"0"`` to disable);
+    defaults to ``~/.cache/apnet_pt/kernels``.
+    """
+    env = os.environ.get("APNET_KERNEL_CACHE")
+    if env is not None:
+        if env in ("", "0", "none", "off", "false"):
+            return None
+        base = Path(env)
+    else:
+        base = Path.home() / ".cache" / "apnet_pt" / "kernels"
+    sig = f"v1|{specs_t!r}|nu={N_U2}|ns={N_S2}|xt={X_TAB}|rt={RHO_TAB}"
+    digest = hashlib.sha256(sig.encode()).hexdigest()[:16]
+    return base / f"gordon1_2d_{digest}.pt"
+
+
 def _table2d(specs, dtype, device) -> Tensor:
     """(N_U2 + 1, N_S2 + 1, n_specs, 4) node values and scaled derivatives
     (g, g_u, g_s, g_us) of :func:`_g2`, by forward-mode AD in float64.  Built
-    once per spec set (about 30 s for MM on one core)."""
-    from torch.func import jvp
-
-    key = ("2d", tuple(specs), dtype, device)
+    once per spec set (cached in memory and on disk)."""
+    specs_t = tuple(specs)
+    key = ("2d", specs_t, dtype, device)
     if key not in _TABLES:
-        u = torch.linspace(0.0, 1.0, N_U2 + 1, dtype=torch.float64)
-        s = torch.linspace(0.0, 1.0, N_S2 + 1, dtype=torch.float64)
-        uu, ss = (t.clone() for t in torch.meshgrid(u, s, indexing="ij"))
-        one, zero = torch.ones_like(uu), torch.zeros_like(uu)
+        cpu_key = ("2d_cpu64", specs_t)
+        if cpu_key not in _TABLES:
+            tab = None
+            cache_path = _table2d_cache_path(specs_t)
+            if cache_path is not None and cache_path.is_file():
+                try:
+                    loaded = torch.load(cache_path, map_location="cpu", weights_only=True)
+                    expected = (N_U2 + 1, N_S2 + 1, len(specs_t), 4)
+                    if (
+                        isinstance(loaded, Tensor)
+                        and tuple(loaded.shape) == expected
+                        and loaded.dtype == torch.float64
+                        and bool(torch.isfinite(loaded).all())
+                    ):
+                        tab = loaded
+                except Exception:
+                    tab = None
+            if tab is None:
+                from torch.func import jvp
 
-        def g(a, b):
-            return _g2(a, b, specs)
+                u = torch.linspace(0.0, 1.0, N_U2 + 1, dtype=torch.float64)
+                s = torch.linspace(0.0, 1.0, N_S2 + 1, dtype=torch.float64)
+                uu, ss = (t.clone() for t in torch.meshgrid(u, s, indexing="ij"))
+                one, zero = torch.ones_like(uu), torch.zeros_like(uu)
 
-        def g_s(a, b):
-            return jvp(g, (a, b), (zero, one))[1]
+                def g(a, b):
+                    return _g2(a, b, specs_t)
 
-        val, gu = jvp(g, (uu, ss), (one, zero))
-        gs, gus = jvp(g_s, (uu, ss), (one, zero))
-        tab = torch.stack([val, gu / N_U2, gs / N_S2, gus / (N_U2 * N_S2)], -1)
-        if not bool(torch.isfinite(tab).all()):
-            raise ValueError(f"non-finite two-center table for {specs}")
-        _TABLES[key] = tab.to(dtype=dtype, device=device)
+                def g_s(a, b):
+                    return jvp(g, (a, b), (zero, one))[1]
+
+                val, gu = jvp(g, (uu, ss), (one, zero))
+                gs, gus = jvp(g_s, (uu, ss), (one, zero))
+                tab = torch.stack([val, gu / N_U2, gs / N_S2, gus / (N_U2 * N_S2)], -1)
+                if not bool(torch.isfinite(tab).all()):
+                    raise ValueError(f"non-finite two-center table for {specs_t}")
+                if cache_path is not None:
+                    try:
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+                        torch.save(tab, tmp)
+                        os.replace(tmp, cache_path)
+                    except OSError:
+                        pass
+            _TABLES[cpu_key] = tab
+        _TABLES[key] = _TABLES[cpu_key].to(dtype=dtype, device=device)
     return _TABLES[key]
 
 
