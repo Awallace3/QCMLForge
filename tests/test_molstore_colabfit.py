@@ -121,3 +121,50 @@ def test_omol25_categories_and_keep_spec(tmp_path):
         KeepSpec({"rules": [{"subset": "x", "fraction": 2}]})
     with pytest.raises(ValueError):
         KeepSpec({"rules": [{"subst": "x", "fraction": 1}]})
+
+
+def test_tagged_official_split_mirror_shares_store_and_reference(tmp_path):
+    """An official validation mirror converts into the train store under a tag:
+    distinct units and subsets, same source (one reference), and a quota with a
+    fixed split puts all its rows there."""
+    from apnet_pt.molstore.keep import KeepSpec
+    from apnet_pt.molstore.subset import SubsetSpec, materialize
+    raw_t, raw_v, store = tmp_path / "train", tmp_path / "val", tmp_path / "store"
+    _write(str(raw_t / "co" / "co_0.parquet"), _omol_rows(200))
+    val_rows = _omol_rows(40)
+    for r in val_rows:
+        r["names"] = [r["names"][0].replace("train", "val")]
+    _write(str(raw_v / "co" / "co_0.parquet"), val_rows)
+    keep = KeepSpec({"name": "k", "rules": [{"subset": "biomolecules__*", "fraction": 1.0}]})
+    convert(get_converter("omol25", str(raw_t), keep=keep), str(store))
+    tagged = get_converter("omol25", str(raw_v), keep=keep, tag="official_val")
+    assert tagged.units() == ["official_val-co_0"]
+    convert(tagged, str(store))
+    assert (store / "omol25" / ".tagged_official_val.json").exists()
+    src = json.loads((store / "sources.json").read_text())["omol25"]
+    assert "tagged_mirror:official_val" not in src["provenance"]  # train entry kept
+    idx = MolStore(store).index.to_pylist()
+    subs = {r["subset"] for r in idx}
+    assert "biomolecules__rna" in subs and "official_val__biomolecules__rna" in subs
+    assert {r["source"] for r in idx} == {"omol25"}
+    with pytest.raises(ValueError):
+        get_converter("omol25", str(raw_v), tag="bad__tag")
+    spec = SubsetSpec.from_dict({
+        "name": "s", "seed": 3, "val_fraction": 0.2, "test_fraction": 0.0,
+        "min_dist": 0.1, "quotas": [
+            {"name": "tr", "n": 60, "select": {"subset": "biomolecules__*"}},
+            {"name": "te", "n": 20, "split": "test",
+             "select": {"subset": "official_val__biomolecules__*"}}]})
+    rep = materialize(MolStore(store), spec, tmp_path / "out", log=lambda m: None)
+    assert rep["per_quota"]["te"] == {"test": 20}
+    assert "test" not in rep["per_quota"]["tr"]
+    assert set(rep["per_quota"]["tr"]) <= {"train", "val"}
+    ref = json.loads((tmp_path / "out" / "reference.json").read_text())
+    assert list(ref["eps"]) == ["omol25|wb97m-v/def2-tzvpd"]
+    with pytest.raises(ValueError):
+        SubsetSpec.from_dict({"name": "x", "quotas": [{"name": "q", "n": 1, "select": {}, "split": "dev"}]})
+
+
+def test_opoly_val_names_parse():
+    m = parse_opoly_name("OPoly26-val__omers/charged/sys_1_2/orca.tar.zst")
+    assert m["path"] == "omers/charged" and m["q"] == 1 and m["m"] == 2

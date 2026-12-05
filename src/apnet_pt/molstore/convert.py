@@ -35,8 +35,15 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", default=None,
                     help="keep-spec JSON (molstore.keep): drop rows at conversion "
                          "(omol25, opoly26 only)")
+    ap.add_argument("--tag", default=None,
+                    help="held-out split mirror tag (omol25/opoly26), e.g. official_val: "
+                         "units <tag>-co_k, subsets <tag>__<subset>")
     args = ap.parse_args(argv)
     kw = {}
+    if args.tag:
+        if args.source not in ("omol25", "opoly26"):
+            ap.error("--tag is supported for omol25 and opoly26 only")
+        kw["tag"] = args.tag
     if args.keep:
         if args.source not in ("omol25", "opoly26"):
             ap.error("--keep is supported for omol25 and opoly26 only")

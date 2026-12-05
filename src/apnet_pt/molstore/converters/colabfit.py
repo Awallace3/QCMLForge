@@ -17,6 +17,13 @@ names.  OPoly26 keep rules see the raw generation path
 
 Both converters take an optional :class:`~apnet_pt.molstore.keep.KeepSpec`;
 rows it drops are discarded before their positions and forces are unpacked.
+
+``tag`` marks a mirror of an official held-out split (for example the
+``OMol25_validation`` mirror, ``tag="official_val"``) converted into the same
+store as the train mirror: its units become ``<tag>-co_<k>`` (no clash with
+the train units' done markers) and its subsets ``<tag>__<subset>``, while the
+source name stays ``omol25``/``opoly26`` so train, validation and test share
+one per-element reference.  Keep rules see the untagged subset.
 """
 
 from __future__ import annotations
@@ -51,18 +58,52 @@ def omol_category(source_path: str | None) -> str:
     return safe_name(cat) if cat else "unknown"
 
 
-def _info(source: str, description: str, prov: dict, keep: KeepSpec | None) -> SourceInfo:
+class _Tagged:
+    """Unit naming and subset prefix for a tagged (held-out split) mirror."""
+
+    tag: str | None = None
+
+    def _set_tag(self, tag: str | None) -> None:
+        if tag is not None and (not tag or safe_name(tag) != tag or "__" in tag):
+            raise ValueError(f"bad split tag {tag!r}")
+        self.tag = tag
+
+    def _stems(self) -> list[str]:
+        files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
+        return [os.path.basename(f)[:-len(".parquet")] for f in files]
+
+    def units(self) -> list[str]:
+        return [f"{self.tag}-{s}" if self.tag else s for s in self._stems()]
+
+    def _file(self, unit: str) -> str:
+        stem = unit
+        if self.tag:
+            if not unit.startswith(self.tag + "-"):
+                raise ValueError(f"unit {unit!r} lacks tag {self.tag!r}")
+            stem = unit[len(self.tag) + 1:]
+        return os.path.join(self.raw, "co", stem + ".parquet")
+
+    def _subset(self, subset: str) -> str:
+        return f"{self.tag}__{subset}" if self.tag else subset
+
+
+def _info(source: str, description: str, prov: dict, keep: KeepSpec | None,
+          tag: str | None = None) -> SourceInfo:
     if keep is not None:
         prov = {**prov, **keep.provenance()}
         description += f"; filtered at conversion by keep spec {keep.name!r}"
+    if tag is not None:
+        prov = {**prov, f"tagged_mirror:{tag}": True}
     return SourceInfo(source, [THEORY], "total", description, prov)
 
 
-class OMol25ColabFit:
+class OMol25ColabFit(_Tagged):
     source = "omol25"
 
-    def __init__(self, raw: str, batch_rows: int = 8192, keep: KeepSpec | None = None):
+    def __init__(self, raw: str, batch_rows: int = 8192, keep: KeepSpec | None = None,
+                 tag: str | None = None):
         self.raw, self.batch_rows, self.keep = raw, batch_rows, keep
+        self._set_tag(tag)
 
     def info(self) -> SourceInfo:
         prov = {}
@@ -71,16 +112,12 @@ class OMol25ColabFit:
             row = pq.read_table(ds).to_pylist()[0]
             prov = {k: row.get(k) for k in ("name", "nconfigurations",
                                             "doi", "license")}
-        return _info(self.source, "OMol25 train via ColabFit; subset = "
-                     "data_id/category (category from the metadata source path)",
-                     prov, self.keep)
-
-    def units(self) -> list[str]:
-        files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
-        return [os.path.basename(f)[:-len(".parquet")] for f in files]
+        return _info(self.source, "OMol25 via ColabFit; subset = "
+                     "data_id__category (category from the metadata source path)",
+                     prov, self.keep, self.tag)
 
     def rows(self, unit: str) -> Iterator[tuple[str, dict]]:
-        pf = pq.ParquetFile(os.path.join(self.raw, "co", unit + ".parquet"))
+        pf = pq.ParquetFile(self._file(unit))
         for batch in pf.iter_batches(batch_size=self.batch_rows,
                                      columns=_COLUMNS):
             meta = {k: pc.struct_field(pc.extract_regex(
@@ -105,7 +142,7 @@ class OMol25ColabFit:
             for i in range(batch.num_rows):
                 if meta["charge"][i] is None or meta["spin"][i] is None:
                     raise ValueError(f"{unit} row {i}: no charge/spin in metadata")
-                yield subset[i], make_row(
+                yield self._subset(subset[i]), make_row(
                     self.source, names[i][0], z[i], pos[i], theory=THEORY,
                     charge=int(meta["charge"][i]),
                     multiplicity=int(meta["spin"][i]),
@@ -121,11 +158,11 @@ def parse_metadata(text: str) -> dict:
 # mirror has no charge/spin columns and its ``multiplicity`` column is 1 for
 # every row.  Checked on 54,000 rows (charges -4..+6, doublets): the suffix
 # matches electron-count parity every time.
-_OPOLY_NAME = re.compile(r"^OPoly26-train__(?P<path>.+?)/(?P<system>[^/]+)_"
+_OPOLY_NAME = re.compile(r"^OPoly26-(?:train|val|validation|test)__(?P<path>.+?)/(?P<system>[^/]+)_"
                          r"(?P<q>-?\d+)_(?P<m>\d+)/orca\.tar\.zst$")
 
 
-class OPoly26ColabFit:
+class OPoly26ColabFit(_Tagged):
     """OPoly26 train from its ColabFit mirror (``colabfit/OPoly26-train``).
 
     Units, positions, energies and forces as OMol25.  The per-row metadata
@@ -139,19 +176,17 @@ class OPoly26ColabFit:
     _COLUMNS = ["names", "atomic_numbers", "positions", "energy",
                 "atomic_forces", "metadata"]
 
-    def __init__(self, raw: str, batch_rows: int = 4096, keep: KeepSpec | None = None):
+    def __init__(self, raw: str, batch_rows: int = 4096, keep: KeepSpec | None = None,
+                 tag: str | None = None):
         self.raw, self.batch_rows, self.keep = raw, batch_rows, keep
+        self._set_tag(tag)
 
     def info(self) -> SourceInfo:
-        return _info(self.source, "OPoly26 train via ColabFit; subset = generation path; "
-                     "charge and multiplicity from the name suffix", {}, self.keep)
-
-    def units(self) -> list[str]:
-        files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
-        return [os.path.basename(f)[:-len(".parquet")] for f in files]
+        return _info(self.source, "OPoly26 via ColabFit; subset = generation path; "
+                     "charge and multiplicity from the name suffix", {}, self.keep, self.tag)
 
     def rows(self, unit: str) -> Iterator[tuple[str, dict]]:
-        pf = pq.ParquetFile(os.path.join(self.raw, "co", unit + ".parquet"))
+        pf = pq.ParquetFile(self._file(unit))
         for batch in pf.iter_batches(batch_size=self.batch_rows,
                                      columns=self._COLUMNS):
             meta = batch["metadata"]
@@ -177,7 +212,7 @@ class OPoly26ColabFit:
             energy = batch["energy"].to_numpy(zero_copy_only=False)
             for i in range(batch.num_rows):
                 m = parsed[i]
-                yield m["path"], make_row(
+                yield self._subset(m["path"]), make_row(
                     self.source, keys[i],
                     z[i], pos[i], theory=THEORY, charge=m["q"],
                     multiplicity=m["m"], energy=energy[i],

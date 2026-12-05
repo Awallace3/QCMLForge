@@ -15,7 +15,8 @@ spec's ``seed`` and never depends on shard order:
   that pass are kept, so a rejected row is replaced, not lost.
 
 Splits are by group, never by row: a molecule's conformers are all train, all
-validation or all test.  The materialized store keeps each row's source and
+validation or all test.  A quota with a fixed ``split`` sends every row it
+draws there instead (rows of an official held-out split, for example).  The materialized store keeps each row's source and
 key, and its subset name is ``<split>__<quota>``, so a stage selects a split
 with a subset glob (``"train__*"``) and the existing sampler works unchanged.
 """
@@ -52,6 +53,13 @@ class Quota:
     name: str
     select: dict
     n: int
+    # every row of this quota goes to this split (e.g. "test" for rows from an
+    # official held-out split); None splits by group hash
+    split: str | None = None
+
+    def __post_init__(self):
+        if self.split not in (None, "train", "val", "test"):
+            raise ValueError(f"quota {self.name}: bad split {self.split!r}")
 
 
 @dataclass
@@ -222,7 +230,8 @@ def draw(store: MolStore, spec: SubsetSpec, log=print) -> tuple[list, dict]:
         for r, rec in kept:
             taken.add(r)
             group = group_of(rec["source"], rec["key"], spec.group_depth, _comp(rec))
-            split = split_of(group, spec.seed, spec.val_fraction, spec.test_fraction)
+            split = q.split or split_of(group, spec.seed, spec.val_fraction,
+                                        spec.test_fraction)
             chosen.append((q.name, split, group, rec))
         report["quotas"][q.name] = {
             "requested": q.n, "kept": len(kept), "eligible": int(mask.sum()),
@@ -292,7 +301,8 @@ def spec_to_dict(spec: SubsetSpec) -> dict:
             "val_fraction": spec.val_fraction, "test_fraction": spec.test_fraction,
             "min_dist": spec.min_dist, "max_force": spec.max_force,
             "oversample": spec.oversample, "group_depth": spec.group_depth,
-            "quotas": [{"name": q.name, "select": q.select, "n": q.n}
+            "quotas": [{"name": q.name, "select": q.select, "n": q.n,
+                        **({"split": q.split} if q.split else {})}
                        for q in spec.quotas]}
 
 

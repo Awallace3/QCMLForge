@@ -62,7 +62,18 @@ def convert(conv: Converter, out: str, task: int = 0, n_tasks: int = 1,
     keep = getattr(conv, "keep", None)
     if keep is not None:
         _pin_keep(out, conv.source, keep)
-    register_source(out, conv.info())
+    tag = getattr(conv, "tag", None)
+    if tag:
+        # a held-out-split mirror shares the source entry of the train mirror;
+        # its own provenance goes beside it instead of replacing it
+        p = Path(out) / conv.source / f".tagged_{tag}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(conv.info().to_dict(), indent=1, sort_keys=True))
+        if not (Path(out) / "sources.json").exists() or conv.source not in json.loads(
+                (Path(out) / "sources.json").read_text()):
+            register_source(out, conv.info())
+    else:
+        register_source(out, conv.info())
     done = {}
     todo = conv.units()
     if units is not None:
