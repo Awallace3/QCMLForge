@@ -32,8 +32,17 @@ def main(argv=None) -> int:
     ap.add_argument("--list-units", action="store_true")
     ap.add_argument("--units", default=None,
                     help="comma-separated units to convert (a slice); default all")
+    ap.add_argument("--keep", default=None,
+                    help="keep-spec JSON (molstore.keep): drop rows at conversion "
+                         "(omol25, opoly26 only)")
     args = ap.parse_args(argv)
-    conv = get_converter(args.source, args.raw)
+    kw = {}
+    if args.keep:
+        if args.source not in ("omol25", "opoly26"):
+            ap.error("--keep is supported for omol25 and opoly26 only")
+        from .keep import KeepSpec
+        kw["keep"] = KeepSpec.load(args.keep)
+    conv = get_converter(args.source, args.raw, **kw)
     if args.list_units:
         print("\n".join(conv.units()))
         return 0

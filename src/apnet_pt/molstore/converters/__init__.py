@@ -9,7 +9,9 @@ split across SLURM array tasks.
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from typing import Iterator, Protocol
 
 from ..schema import SourceInfo
@@ -57,6 +59,9 @@ def convert(conv: Converter, out: str, task: int = 0, n_tasks: int = 1,
     """Convert this task's share of units (round robin); returns row counts.
     ``units`` restricts the conversion to those units (a slice of a large
     source); ``None`` converts every unit."""
+    keep = getattr(conv, "keep", None)
+    if keep is not None:
+        _pin_keep(out, conv.source, keep)
     register_source(out, conv.info())
     done = {}
     todo = conv.units()
@@ -78,3 +83,21 @@ def convert(conv: Converter, out: str, task: int = 0, n_tasks: int = 1,
         log(f"done {conv.source}/{unit}: {writer.rows} rows "
             f"in {time.time() - t0:.0f} s")
     return done
+
+
+def _pin_keep(out: str, source: str, keep) -> None:
+    """Record the keep spec of a source in the store; refuse a different one
+    (units converted under two specs would mix row populations)."""
+    path = Path(out) / source / ".keep_spec.json"
+    want = {"name": keep.name, "sha256": keep.digest(), "spec": keep.spec}
+    if path.exists():
+        have = json.loads(path.read_text())
+        if have["sha256"] != want["sha256"]:
+            raise ValueError(f"{source}: store was converted with keep spec "
+                             f"{have['name']} ({have['sha256'][:12]}), not "
+                             f"{keep.name} ({want['sha256'][:12]})")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{time.time_ns()}.tmp")
+    tmp.write_text(json.dumps(want, indent=1, sort_keys=True))
+    tmp.replace(path)

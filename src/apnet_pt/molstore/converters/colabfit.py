@@ -1,9 +1,22 @@
 """OMol25 from its ColabFit parquet mirror (``colabfit/OMol25_train``).
 
 Positions are Angstrom, energies eV (total, wB97M-V/def2-TZVPD), forces
-eV/Angstrom.  Charge, spin multiplicity and the OMol25 ``data_id`` (the
-subset) live only inside the JSON ``property_metadata`` string: the
-``multiplicity`` column of the mirror is 1 for every row, so it is ignored.
+eV/Angstrom.  Charge, spin multiplicity, the OMol25 ``data_id`` and the
+calculation's ``source`` path live only inside the JSON ``property_metadata``
+string: the ``multiplicity`` column of the mirror is 1 for every row, so it is
+ignored.
+
+The OMol25 subset is ``<data_id>__<category>``, the category being the first
+component of the ``source`` path (the second when the first is ``omol``):
+``biomolecules__pdb_pockets_300K``, ``biomolecules__protein_interface``,
+``biomolecules__rna``, ``elytes__electrolytes``, ``metal_complexes__metal_organics``
+and so on (``__`` as in QCell; ``/`` would be flattened by the writer).  Select
+a whole data_id with the glob ``"biomolecules__*"``.  Keep rules see the same
+names.  OPoly26 keep rules see the raw generation path
+(``omers/fragmented/...``), which the store flattens to ``omers_fragmented_...``.
+
+Both converters take an optional :class:`~apnet_pt.molstore.keep.KeepSpec`;
+rows it drops are discarded before their positions and forces are unpacked.
 """
 
 from __future__ import annotations
@@ -18,20 +31,38 @@ import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from ..keep import KeepSpec
 from ..schema import SourceInfo, make_row
+from ..writer import safe_name
 
 THEORY = "wb97m-v/def2-tzvpd"
 _COLUMNS = ["names", "atomic_numbers", "positions", "energy",
             "atomic_forces", "property_metadata"]
 _META = {k: re.compile(r'"%s":\s*"?(?P<v>[^",}]*)' % k).pattern
          for k in ("data_id", "charge", "spin")}
+_META["source"] = r'"source":\s*"(?P<v>[^"]*)"'
+
+
+def omol_category(source_path: str | None) -> str:
+    """Category of an OMol25 ``source`` path: its first component, or the
+    second when the first is ``omol`` (``omol/solvated_protein/...``)."""
+    parts = (source_path or "").split("/")
+    cat = parts[1] if parts[0] == "omol" and len(parts) > 1 else parts[0]
+    return safe_name(cat) if cat else "unknown"
+
+
+def _info(source: str, description: str, prov: dict, keep: KeepSpec | None) -> SourceInfo:
+    if keep is not None:
+        prov = {**prov, **keep.provenance()}
+        description += f"; filtered at conversion by keep spec {keep.name!r}"
+    return SourceInfo(source, [THEORY], "total", description, prov)
 
 
 class OMol25ColabFit:
     source = "omol25"
 
-    def __init__(self, raw: str, batch_rows: int = 8192):
-        self.raw, self.batch_rows = raw, batch_rows
+    def __init__(self, raw: str, batch_rows: int = 8192, keep: KeepSpec | None = None):
+        self.raw, self.batch_rows, self.keep = raw, batch_rows, keep
 
     def info(self) -> SourceInfo:
         prov = {}
@@ -40,9 +71,9 @@ class OMol25ColabFit:
             row = pq.read_table(ds).to_pylist()[0]
             prov = {k: row.get(k) for k in ("name", "nconfigurations",
                                             "doi", "license")}
-        return SourceInfo(self.source, [THEORY], "total",
-                          "OMol25 train via ColabFit; subset = data_id",
-                          prov)
+        return _info(self.source, "OMol25 train via ColabFit; subset = "
+                     "data_id/category (category from the metadata source path)",
+                     prov, self.keep)
 
     def units(self) -> list[str]:
         files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
@@ -57,13 +88,24 @@ class OMol25ColabFit:
                 for k, rx in _META.items()}
             names = batch["names"].to_pylist()
             z = batch["atomic_numbers"].to_pylist()
+            subset = [f"{safe_name(d) if d else 'unknown'}__{omol_category(p)}"
+                      for d, p in zip(meta["data_id"], meta["source"])]
+            if self.keep is not None:
+                take = [i for i in range(batch.num_rows) if self.keep.keep(
+                    self.source, names[i][0], subset[i], z[i])]
+                if not take:
+                    continue
+                if len(take) < batch.num_rows:
+                    batch = batch.take(take)
+                    meta = {k: [v[i] for i in take] for k, v in meta.items()}
+                    names, z, subset = ([x[i] for i in take] for x in (names, z, subset))
             pos = batch["positions"].to_pylist()
             frc = batch["atomic_forces"].to_pylist()
             energy = batch["energy"].to_numpy(zero_copy_only=False)
             for i in range(batch.num_rows):
                 if meta["charge"][i] is None or meta["spin"][i] is None:
                     raise ValueError(f"{unit} row {i}: no charge/spin in metadata")
-                yield meta["data_id"][i] or "unknown", make_row(
+                yield subset[i], make_row(
                     self.source, names[i][0], z[i], pos[i], theory=THEORY,
                     charge=int(meta["charge"][i]),
                     multiplicity=int(meta["spin"][i]),
@@ -97,13 +139,12 @@ class OPoly26ColabFit:
     _COLUMNS = ["names", "atomic_numbers", "positions", "energy",
                 "atomic_forces", "metadata"]
 
-    def __init__(self, raw: str, batch_rows: int = 4096):
-        self.raw, self.batch_rows = raw, batch_rows
+    def __init__(self, raw: str, batch_rows: int = 4096, keep: KeepSpec | None = None):
+        self.raw, self.batch_rows, self.keep = raw, batch_rows, keep
 
     def info(self) -> SourceInfo:
-        return SourceInfo(self.source, [THEORY], "total",
-                          "OPoly26 train via ColabFit; subset = generation path; "
-                          "charge and multiplicity from the name suffix", {})
+        return _info(self.source, "OPoly26 train via ColabFit; subset = generation path; "
+                     "charge and multiplicity from the name suffix", {}, self.keep)
 
     def units(self) -> list[str]:
         files = sorted(glob.glob(os.path.join(self.raw, "co", "*.parquet")))
@@ -121,14 +162,23 @@ class OPoly26ColabFit:
                 raise ValueError(f"{unit}: unexpected theory metadata {bad[:200]!r}")
             names = batch["names"].to_pylist()
             z = batch["atomic_numbers"].to_pylist()
+            parsed = [parse_opoly_name(n[0]) for n in names]
+            keys = [f"{m['path']}/{m['system']}_{m['q']}_{m['m']}" for m in parsed]
+            if self.keep is not None:
+                take = [i for i in range(batch.num_rows) if self.keep.keep(
+                    self.source, keys[i], parsed[i]["path"], z[i])]
+                if not take:
+                    continue
+                if len(take) < batch.num_rows:
+                    batch = batch.take(take)
+                    z, parsed, keys = ([x[i] for i in take] for x in (z, parsed, keys))
             pos = batch["positions"].to_pylist()
             frc = batch["atomic_forces"].to_pylist()
             energy = batch["energy"].to_numpy(zero_copy_only=False)
             for i in range(batch.num_rows):
-                name = names[i][0]
-                m = parse_opoly_name(name)
+                m = parsed[i]
                 yield m["path"], make_row(
-                    self.source, f"{m['path']}/{m['system']}_{m['q']}_{m['m']}",
+                    self.source, keys[i],
                     z[i], pos[i], theory=THEORY, charge=m["q"],
                     multiplicity=m["m"], energy=energy[i],
                     forces=np.asarray(frc[i]))

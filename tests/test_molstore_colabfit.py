@@ -50,7 +50,7 @@ def test_opoly26_and_omol25_convert_and_slice(tmp_path):
     convert(get_converter("omol25", str(raw_o)), str(store))
     idx = MolStore(store).index.to_pylist()
     by = {r["source"]: r for r in idx if r["source"] == "omol25"}
-    assert by["omol25"]["subset"] == "elytes"
+    assert by["omol25"]["subset"] == "elytes__unknown"  # no source path in the metadata
     po = sorted((r["charge"], r["multiplicity"]) for r in idx if r["source"] == "opoly26")
     assert po == [(-1, 1), (1, 1)]
     with pytest.raises(ValueError, match="unknown units"):
@@ -64,3 +64,60 @@ def test_opoly26_refuses_other_theory(tmp_path):
         "metadata": json.dumps({"input": {"basis_set": "def2-SVP", "description": "B97M-V"}})}])
     with pytest.raises(ValueError, match="theory"):
         list(get_converter("opoly26", str(tmp_path)).rows("co_0"))
+
+
+def _omol_rows(n):
+    cats = ["pdb_pockets_300K/p{i}_0_1/orca.tar.zst", "omol/solvated_protein/out/s{i}_0_1/step1/orca.tar.zst",
+            "tm_react/r{i}_0_1/orca.tar.zst", "rna/r{i}_0_1/orca.tar.zst"]
+    rows = []
+    for i in range(n):
+        c = i % 4
+        z = WATER_Z + ([12] if (c == 3 and i % 8 == 3) else [])
+        r = WATER_R + ([[3, 0, 0]] if len(z) == 4 else [])
+        rows.append({"names": [f"OMol25_train_data0001_{i}"], "atomic_numbers": z, "positions": r,
+                     "energy": -2079.0 - i, "atomic_forces": [[0, 0, 0.1]] * len(z),
+                     "property_metadata": json.dumps({
+                         "charge": 0, "spin": 1, "data_id": "biomolecules" if c != 2 else "metal_complexes",
+                         "reference_source": None, "source": cats[c].format(i=i)})})
+    return rows
+
+
+def test_omol25_categories_and_keep_spec(tmp_path):
+    from apnet_pt.molstore.converters.colabfit import omol_category
+    from apnet_pt.molstore.keep import KeepSpec, keep_hash
+    assert omol_category("omol/electrolytes/solvated_090624/x/step4/orca.tar.zst") == "electrolytes"
+    assert omol_category("pdb_pockets_400K/5nx5_x/orca.tar.zst") == "pdb_pockets_400K"
+    assert omol_category(None) == "unknown"
+    raw, store = tmp_path / "omol", tmp_path / "store"
+    _write(str(raw / "co" / "co_0.parquet"), _omol_rows(400))
+    spec = {"name": "t", "rules": [
+        {"subset": "*__tm_react", "fraction": 0.0},
+        {"subset": "biomolecules__*", "contains_any": ["Mg"], "fraction": 1.0},
+        {"subset": "biomolecules__pdb_pockets_*", "fraction": 1.0},
+        {"subset": ["biomolecules__solvated_protein", "biomolecules__rna"], "fraction": 0.5}]}
+    keep = KeepSpec(spec)
+    convert(get_converter("omol25", str(raw), batch_rows=64, keep=keep), str(store))
+    idx = MolStore(store).index.to_pylist()
+    sub = {}
+    for r in idx:
+        sub.setdefault(r["subset"], []).append(r)
+    assert "metal_complexes__tm_react" not in sub
+    assert len(sub["biomolecules__pdb_pockets_300K"]) == 100
+    mg = [r for r in sub["biomolecules__rna"] if r["n_atoms"] == 4]
+    assert len(mg) == 50  # every Mg row kept by the earlier rule
+    plain = sum(1 for r in sub["biomolecules__rna"] if r["n_atoms"] == 3)
+    want = sum(1 for i in range(400) if i % 4 == 3 and i % 8 != 3
+               and keep_hash("omol25", f"OMol25_train_data0001_{i}") < 0.5)
+    assert plain == want and 10 < plain < 40
+    solv = len(sub["biomolecules__solvated_protein"])
+    assert 30 < solv < 70
+    # the spec is pinned: a different one on the same store is refused
+    spec2 = {**spec, "rules": spec["rules"][:3]}
+    with pytest.raises(ValueError, match="keep spec"):
+        convert(get_converter("omol25", str(raw), keep=KeepSpec(spec2)), str(store))
+    src = json.loads((store / "sources.json").read_text())["omol25"]
+    assert src["provenance"]["keep_spec_sha256"] == keep.digest()
+    with pytest.raises(ValueError):
+        KeepSpec({"rules": [{"subset": "x", "fraction": 2}]})
+    with pytest.raises(ValueError):
+        KeepSpec({"rules": [{"subst": "x", "fraction": 1}]})
