@@ -618,9 +618,11 @@ def test_pack_records_bucketed_reduces_slot_padding_and_preserves_records():
     assert slot_cost(c_b0) < 0.5 * slot_cost(c_rand)
 
 
-def test_compiled_ff4_fullgraph_dynamic_shapes_match_eager():
-    """CompiledFF4 must trace both TE forward (+ 2nd-order forces) and Q9(A)
-    SAPT readout as full dynamic graphs matching eager to machine precision."""
+def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
+    """Modular CompiledFF4 must compile its 6 compute blocks with zero graph
+    breaks and zero recompiles across varying shapes, match eager on 1st-order
+    forces and Q9(A) SAPT + gradients, and fall back cleanly for 2nd-order
+    force training and single-atom batches."""
     from torch._dynamo.utils import counters
 
     model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
@@ -636,24 +638,72 @@ def test_compiled_ff4_fullgraph_dynamic_shapes_match_eager():
     counters.clear()
     cmodel = compile_ff4(model, backend="eager")
 
-    for bb in (b1, b2):
-        o_e = energy_and_forces(model, bb, create_graph=False)
-        o_c = energy_and_forces(cmodel, bb, create_graph=False)
-        assert torch.allclose(o_c["energy"], o_e["energy"], atol=1e-12, rtol=1e-12)
-        assert torch.allclose(o_c["forces"], o_e["forces"], atol=1e-11, rtol=1e-11)
-        assert torch.allclose(o_c["dipole_eA"], o_e["dipole_eA"], atol=1e-12)
-    assert counters["stats"]["unique_graphs"] == 1
+    # 1. 1st-order forces (exact_2nd_order=False) across two shapes: 6 block graphs, 0 recompiles on b2
+    for idx, bb in enumerate((b1, b2)):
+        R_e = bb["R"].detach().clone().requires_grad_(True)
+        o_e = model({**bb, "R": R_e}, exact_2nd_order=False)
+        (g_e,) = torch.autograd.grad(o_e["energy"].sum(), R_e, create_graph=False)
 
-    # Also test Q9(A) SAPT path across two different dimer counts
+        R_c = bb["R"].detach().clone().requires_grad_(True)
+        o_c = cmodel({**bb, "R": R_c}, exact_2nd_order=False)
+        (g_c,) = torch.autograd.grad(o_c["energy"].sum(), R_c, create_graph=False)
+
+        assert torch.allclose(o_c["energy"], o_e["energy"], atol=1e-12, rtol=1e-12)
+        assert torch.allclose(-g_c, -g_e, atol=1e-11, rtol=1e-11)
+        assert torch.allclose(o_c["dipole_eA"], o_e["dipole_eA"], atol=1e-12)
+        if idx == 0:
+            n_graphs_1 = counters["stats"]["unique_graphs"]
+            assert n_graphs_1 == 6
+        else:
+            assert counters["stats"]["unique_graphs"] == n_graphs_1
+
+    # 2. 2nd-order force-loss backprop automatically routes to eager without crashing
+    model.zero_grad(set_to_none=True)
+    o_e2 = energy_and_forces(model, b1, create_graph=True)
+    ((o_e2["forces"] ** 2).mean() + (o_e2["energy"] ** 2).mean()).backward()
+    g2_e = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    o_c2 = energy_and_forces(cmodel, b1, create_graph=True)
+    ((o_c2["forces"] ** 2).mean() + (o_c2["energy"] ** 2).mean()).backward()
+    for k, ge in g2_e.items():
+        gc = dict(model.named_parameters())[k].grad
+        assert torch.allclose(gc, ge, atol=1e-11, rtol=1e-11), f"2nd-order grad mismatch {k}"
+
+    # 3. Single-atom probe (E=0, P=0) bypasses compiled blocks cleanly with zero recompiles
+    ion_rec = {
+        "atomic_numbers": np.array([11], dtype=np.int64),
+        "positions": np.zeros((1, 3)),
+        "charge": 1, "multiplicity": 1, "energy": 0.0, "forces": np.zeros((1, 3)),
+        "source": "toy", "theory": "PBE0+MBD", "subset": "probe__ion",
+    }
+    b_ion = tb.batch_from_records([ion_rec], r_cut=4.5)
+    with torch.no_grad():
+        assert torch.allclose(cmodel(b_ion)["energy"], model(b_ion)["energy"], atol=1e-13)
+    assert counters["stats"]["unique_graphs"] == n_graphs_1
+
+    # 4. Q9(A) SAPT forward + 1st-order parameter backward across two dimer shapes (0 recompiles on bs2)
     z = torch.tensor([8, 1, 1] * 6, dtype=torch.long)
     rng = np.random.default_rng(9)
     R = torch.as_tensor(rng.standard_normal((18, 3)) * 1.8, dtype=torch.float64)
     bs1, isb1, _ = continuous_dimer_batch(z[:6], R[:6], torch.tensor([[3, 3]]), torch.zeros(1, 2), r_cut=4.5)
     bs2, isb2, _ = continuous_dimer_batch(z, R, torch.tensor([[3, 3], [6, 6]]), torch.zeros(2, 2), r_cut=4.5)
-    for bs, isb in ((bs1, isb1), (bs2, isb2)):
+    for idx, (bs, isb) in enumerate(((bs1, isb1), (bs2, isb2))):
         ml = sapt_monomer_layout(bs, isb)
-        with torch.no_grad():
-            s_e = model.sapt_readout_q9a(model.forward_physics(bs), bs, isb, mon_layout=ml)
-            s_c = cmodel.forward_sapt(bs, isb, mon_layout=ml)
+        model.zero_grad(set_to_none=True)
+        s_e = model.sapt_readout_q9a(model.forward_physics(bs), bs, isb, mon_layout=ml)
+        (s_e["pred"].pow(2).mean() + s_e["q_a"].pow(2).mean()).backward()
+        gs_e = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+        model.zero_grad(set_to_none=True)
+        s_c = cmodel.forward_sapt(bs, isb, mon_layout=ml)
+        (s_c["pred"].pow(2).mean() + s_c["q_a"].pow(2).mean()).backward()
         assert torch.allclose(s_c["pred"], s_e["pred"], atol=1e-12, rtol=1e-12)
         assert torch.allclose(s_c["q_a"], s_e["q_a"], atol=1e-13)
+        for k, ge in gs_e.items():
+            gc = dict(model.named_parameters())[k].grad
+            assert torch.allclose(gc, ge, atol=1e-10, rtol=1e-10), f"SAPT grad mismatch {k}"
+        if idx == 0:
+            n_graphs_sapt = counters["stats"]["unique_graphs"]
+        else:
+            assert counters["stats"]["unique_graphs"] == n_graphs_sapt
