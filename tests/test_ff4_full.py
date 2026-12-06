@@ -745,3 +745,27 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
             assert n_graphs_2nd == 9
         else:
             assert counters["stats"]["unique_graphs"] == n_graphs_2nd
+
+
+def test_norm_cap_float32_second_derivative_no_cancellation():
+    """Both ff1 and ff2 norm_cap must match float64 2nd derivatives in float32
+    at tiny norms (1e-6..1e-2) where naive tanh(n/rho)/n cancels by >1e5x."""
+    from apnet_pt.ff1.trunk import norm_cap as ff1_norm_cap
+    from apnet_pt.ff2.model import norm_cap as ff2_norm_cap
+
+    w = torch.tensor([[1.0, 2.0, -1.0]], dtype=torch.float64)
+    rho_t = torch.tensor([4.0], dtype=torch.float64)
+    for mag in (0.0, 1e-8, 1e-6, 1e-4, 1e-2, 0.5):
+        x64 = torch.tensor([[mag, 0.3 * mag, -0.5 * mag]], dtype=torch.float64, requires_grad=True)
+        g64 = torch.autograd.grad(ff1_norm_cap(x64, 4.0, (1,)).sum(), x64, create_graph=True)[0]
+        h64 = torch.autograd.grad((g64 * w).sum(), x64)[0]
+
+        x32_1 = x64.detach().float().requires_grad_(True)
+        g32_1 = torch.autograd.grad(ff1_norm_cap(x32_1, 4.0, (1,)).sum(), x32_1, create_graph=True)[0]
+        h32_1 = torch.autograd.grad((g32_1 * w.float()).sum(), x32_1)[0]
+        assert torch.allclose(h32_1.double(), h64, atol=1e-6, rtol=1e-5), f"ff1 norm_cap mag={mag}: {h32_1} vs {h64}"
+
+        x32_2 = x64.detach().float().unsqueeze(-1).requires_grad_(True)
+        g32_2 = torch.autograd.grad(ff2_norm_cap(x32_2, rho_t.float(), (1,)).sum(), x32_2, create_graph=True)[0]
+        h32_2 = torch.autograd.grad((g32_2 * w.float().unsqueeze(-1)).sum(), x32_2)[0].squeeze(-1)
+        assert torch.allclose(h32_2.double(), h64, atol=1e-6, rtol=1e-5), f"ff2 norm_cap mag={mag}: {h32_2} vs {h64}"

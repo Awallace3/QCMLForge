@@ -59,9 +59,28 @@ A_POL_FIELD_INIT = 0.70
 
 
 def norm_cap(x: Tensor, rho: Tensor, dims: tuple[int, ...]) -> Tensor:
-    """FF-1's ``norm_cap`` with a per-head bound ``rho`` on the last axis."""
-    n = torch.sqrt((x * x).sum(dims, keepdim=True) + EPS_U**2)
-    return x * (rho * torch.tanh(n / rho) / n)
+    """FF-1's ``norm_cap`` with a per-head bound ``rho`` on the last axis.
+
+    Uses the even Horner Taylor series of ``tanh(z)/z`` for ``z^2 < 0.04`` so
+    2nd-order derivatives in float32 stay free of small-norm cancellation.
+    """
+    r2 = (x * x).sum(dims, keepdim=True)
+    z2 = r2 / (rho * rho)
+    small = z2 < 0.04
+    z2s = torch.where(small, z2, torch.zeros_like(z2))
+    taylor = 1.0 + z2s * (
+        -1.0 / 3.0
+        + z2s * (
+            2.0 / 15.0
+            + z2s * (
+                -17.0 / 315.0
+                + z2s * (62.0 / 2835.0 - z2s * (1382.0 / 155925.0))
+            )
+        )
+    )
+    zs = torch.sqrt(torch.where(small, torch.ones_like(z2), z2))
+    closed = torch.tanh(zs) / zs
+    return x * torch.where(small, taylor, closed)
 
 
 class FF2Model(FF1Model):
