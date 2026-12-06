@@ -1311,8 +1311,10 @@ class FF4FullEnergy(nn.Module):
             _blocks is not None
             and not need_2nd
             and fast_near
-            and edges.shape[1] > 0
-            and n_pairs > 0
+            and n_struct >= 2
+            and N >= 2
+            and edges.shape[1] >= 2
+            and n_pairs >= 2
         )
 
         R_td = R.to(td)
@@ -1451,7 +1453,12 @@ class FF4FullEnergy(nn.Module):
                     .index_add(0, i, f_pair[:, 0])
                     .index_add(0, j, f_pair[:, 1])
                 )
-                if use_compiled:
+                if (
+                    use_compiled
+                    and batch["pol_k"].shape[0] >= 2
+                    and batch["slots"].shape[0] >= 2
+                    and batch["slots"].shape[1] >= 2
+                ):
                     e_pol_h, p_ind, p_for_dip = _blocks["pol_solve"](
                         R_b, at["sqrt_alpha"], at["beta_pol"], field,
                         batch["pol_k"], batch["pol_l"], batch["pol_dimer"],
@@ -1667,7 +1674,12 @@ class FF4FullEnergy(nn.Module):
                 .index_add(0, ai, f_same[:, 0])
                 .index_add(0, aj, f_same[:, 1])
             )
-            if _blocks is not None and mon_layout["pol_k"].shape[0] > 0:
+            if (
+                _blocks is not None
+                and mon_layout["pol_k"].shape[0] >= 2
+                and mon_layout["slots"].shape[0] >= 2
+                and mon_layout["slots"].shape[1] >= 2
+            ):
                 e_pol_mon_h, _, _ = _blocks["pol_solve"](
                     R_b, at["sqrt_alpha"], at["beta_pol"], field_mon,
                     mon_layout["pol_k"], mon_layout["pol_l"], mon_layout["pol_dimer"],
@@ -1836,10 +1848,14 @@ class CompiledFF4(nn.Module):
         model: FF4FullEnergy,
         *,
         compile_pol_solve: bool = True,
+        min_atoms: int = 2,
+        min_structs: int = 2,
         **options,
     ):
         super().__init__()
         self.model = model
+        self.min_atoms = int(min_atoms)
+        self.min_structs = int(min_structs)
         self.compiled_blocks: dict = {
             # edges (arg 2) has shape (2, E): dim 0 is static 2, dim 1 is dynamic E
             "trunk": _wrap_dynamic_block(
@@ -1861,6 +1877,17 @@ class CompiledFF4(nn.Module):
             ),
         }
 
+    def _can_compile_batch(self, batch: dict) -> bool:
+        n_struct = (
+            batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
+        )
+        return (
+            n_struct >= self.min_structs
+            and batch["z"].shape[0] >= self.min_atoms
+            and batch["edges"].shape[1] >= 2
+            and batch["ai"].shape[0] >= 2
+        )
+
     def forward(
         self,
         batch: dict,
@@ -1876,15 +1903,14 @@ class CompiledFF4(nn.Module):
             if exact_2nd_order is None
             else bool(exact_2nd_order)
         )
-        if need_2nd:
+        if need_2nd or not self._can_compile_batch(batch):
             return self.model(
                 batch,
                 compute_dipole_grad=compute_dipole_grad,
-                exact_2nd_order=True,
+                exact_2nd_order=need_2nd,
             )
         with fx_config.patch(use_duck_shape=False), \
                 torch._dynamo.config.patch(specialize_float=True), \
-                torch._functorch.config.patch(enable_autograd_cache=False), \
                 torch.backends.opt_einsum.flags(enabled=False):
             return self.model(
                 batch,
@@ -1904,23 +1930,35 @@ class CompiledFF4(nn.Module):
 
         check_model_inputs(batch)
         ml = sapt_monomer_layout(batch, atom_is_b) if mon_layout is None else mon_layout
-        with fx_config.patch(use_duck_shape=False), \
-                torch._dynamo.config.patch(specialize_float=True), \
-                torch._functorch.config.patch(enable_autograd_cache=False), \
-                torch.backends.opt_einsum.flags(enabled=False):
+        if not self._can_compile_batch(batch):
             phys = self.model.forward_physics(
                 batch,
                 compute_dipole_grad=False,
                 exact_2nd_order=False,
-                _blocks=self.compiled_blocks,
             )
             sapt = self.model.sapt_readout_q9a(
                 phys,
                 batch,
                 atom_is_b,
                 mon_layout=ml,
-                _blocks=self.compiled_blocks,
             )
+        else:
+            with fx_config.patch(use_duck_shape=False), \
+                    torch._dynamo.config.patch(specialize_float=True), \
+                    torch.backends.opt_einsum.flags(enabled=False):
+                phys = self.model.forward_physics(
+                    batch,
+                    compute_dipole_grad=False,
+                    exact_2nd_order=False,
+                    _blocks=self.compiled_blocks,
+                )
+                sapt = self.model.sapt_readout_q9a(
+                    phys,
+                    batch,
+                    atom_is_b,
+                    mon_layout=ml,
+                    _blocks=self.compiled_blocks,
+                )
         return {
             **sapt,
             "topo_pair_idx": phys["topo_pair_idx"],

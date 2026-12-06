@@ -707,3 +707,13 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
             n_graphs_sapt = counters["stats"]["unique_graphs"]
         else:
             assert counters["stats"]["unique_graphs"] == n_graphs_sapt
+
+    # 5. Single-dimer (n=1) batch bypasses compiled blocks cleanly with zero recompiles
+    bs_one, isb_one, _ = continuous_dimer_batch(
+        z[:6], R[:6], torch.tensor([[3, 3]]), torch.zeros(1, 2), r_cut=4.5
+    )
+    ml_one = sapt_monomer_layout(bs_one, isb_one)
+    s_one_e = model.sapt_readout_q9a(model.forward_physics(bs_one), bs_one, isb_one, mon_layout=ml_one)
+    s_one_c = cmodel.forward_sapt(bs_one, isb_one, mon_layout=ml_one)
+    assert torch.allclose(s_one_c["pred"], s_one_e["pred"], atol=1e-12, rtol=1e-12)
+    assert counters["stats"]["unique_graphs"] == n_graphs_sapt
