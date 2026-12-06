@@ -1856,6 +1856,9 @@ class CompiledFF4(nn.Module):
         self.model = model
         self.min_atoms = int(min_atoms)
         self.min_structs = int(min_structs)
+        self._compile_pol_solve = bool(compile_pol_solve)
+        self._compile_options = dict(options)
+        self._vjp_blocks: dict | None = None
         self.compiled_blocks: dict = {
             # edges (arg 2) has shape (2, E): dim 0 is static 2, dim 1 is dynamic E
             "trunk": _wrap_dynamic_block(
@@ -1918,6 +1921,400 @@ class CompiledFF4(nn.Module):
                 exact_2nd_order=False,
                 _blocks=self.compiled_blocks,
             )
+
+    def _get_vjp_blocks(self) -> dict:
+        """Lazily compile the 6 modular 2nd-order VJP blocks for compiled force training."""
+        if self._vjp_blocks is not None:
+            return self._vjp_blocks
+        m = self.model
+        opts = self._compile_options
+        scale_h = H2KCAL * EV_PER_KCAL
+        scale_k = EV_PER_KCAL
+
+        if m.elst_screen == "topo":
+            def _elst_vjp(r_b, rhat, z, zf, i, j, s_elst, n_act, beta, q, shell_M, shell_T, shell_b):
+                def f(rb, rh, se, na, bt, qq, sm, st, sb):
+                    ep = m._block_elst(rb, rh, z, zf, i, j, se, na, bt, qq, sm, st, sb)
+                    return (ep * scale_h).sum(), ep
+                grads, (_, ep) = torch.func.grad_and_value(
+                    f, argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8), has_aux=True
+                )(r_b, rhat, s_elst, n_act, beta, q, shell_M, shell_T, shell_b)
+                return (ep, *grads)
+        else:
+            def _elst_vjp(r_b, rhat, z, zf, i, j, n_act, beta, q, shell_M, shell_T, shell_b):
+                def f(rb, rh, na, bt, qq, sm, st, sb):
+                    ep = m._block_elst(rb, rh, z, zf, i, j, None, na, bt, qq, sm, st, sb)
+                    return (ep * scale_h).sum(), ep
+                grads, (_, ep) = torch.func.grad_and_value(
+                    f, argnums=(0, 1, 2, 3, 4, 5, 6, 7), has_aux=True
+                )(r_b, rhat, n_act, beta, q, shell_M, shell_T, shell_b)
+                return (ep, *grads)
+
+        def _sr_vjp(
+            r_b, rhat, r_ang, z, zf, i, j, s_exch, s_ct,
+            A, B, D, C, eta_B, vecs, tens, alpha_iso, eta,
+        ):
+            def f(rb, rh, ra, sx, sc, a, b_, d, c, eb, v, t, ai_, et):
+                ex, ct, di, nl = m._block_sr(
+                    rb, rh, ra, z, zf, i, j, sx, sc, a, b_, d, c, eb, v, t, ai_, et
+                )
+                tot = ((ex + ct + di) * scale_h + nl * scale_k).sum()
+                return tot, (ex, ct, di, nl)
+            grads, (_, aux) = torch.func.grad_and_value(
+                f, argnums=tuple(range(14)), has_aux=True
+            )(r_b, rhat, r_ang, s_exch, s_ct, A, B, D, C, eta_B, vecs, tens, alpha_iso, eta)
+            return (*aux, *grads)
+
+        def _pol_solve_vjp(
+            R_b, sqrt_alpha, beta_pol, field,
+            pol_k, pol_l, pol_dimer, pol_lk, pol_ll, atom_local, atom_dimer, slots,
+        ):
+            layout = {
+                "pol_k": pol_k, "pol_l": pol_l, "pol_dimer": pol_dimer,
+                "pol_lk": pol_lk, "pol_ll": pol_ll,
+                "atom_local": atom_local, "atom_dimer": atom_dimer, "slots": slots,
+            }
+            def f(rb, sa, bp, fl):
+                ep, p_ind, det = physics.polarization(
+                    rb, sa, bp, fl, layout,
+                    use_cholesky=True, point_x=m.point_x, mode=m.kernel_mode,
+                    check_spd=False, dipole_ift=False, exact_2nd_order=True,
+                    return_details=True,
+                )
+                return (ep * scale_h).sum(), (ep, p_ind, det["p_dipole"])
+            grads, (_, aux) = torch.func.grad_and_value(
+                f, argnums=(0, 1, 2, 3), has_aux=True
+            )(R_b, sqrt_alpha, beta_pol, field)
+            return (*aux, *grads)
+
+        def _pol_field_vjp(
+            r_b, rhat, z, zf, i, j, g_pol, beta_pol, n_act, beta, q, mu, th,
+            shell_M, shell_T, shell_b, cot_field,
+        ):
+            cot_fp = torch.stack([cot_field[i], cot_field[j]], dim=1)
+            def f(rb, rh, gp, bp, na, bt, qq, mu_, th_, sm, st, sb):
+                fp = m._block_pol_field(
+                    rb, rh, z, zf, i, j, gp, bp, na, bt, qq, mu_, th_, sm, st, sb
+                )
+                return (fp * cot_fp).sum(), fp
+            grads, (_, fp) = torch.func.grad_and_value(
+                f, argnums=tuple(range(12)), has_aux=True
+            )(r_b, rhat, g_pol, beta_pol, n_act, beta, q, mu, th, shell_M, shell_T, shell_b)
+            return (fp, *grads)
+
+        def _tap_vjp(
+            z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+            cot_h, cot_q, cot_tp, *cot_at,
+        ):
+            def f(rt, xx, evv, qs):
+                out = m._block_topo_adapter_props(
+                    z, rt, xx, evv, qs, src, dst, mon, q_mon, i, j, near_idx
+                )
+                s = (out[0] * cot_h).sum() + (out[1] * cot_q).sum() + (out[5] * cot_tp).sum()
+                for v, cv in zip(out[6:], cot_at):
+                    s = s + (v * cv).sum()
+                return s
+            return torch.func.grad(f, argnums=(0, 1, 2, 3))(R_td, x, ev, q_so3lr)
+
+        def _trunk_vjp(z, R_td, edges_in, mon, q_trunk, num_u, cot_x, cot_ev, cot_qs):
+            def f(rt):
+                x, ev, qs = m._block_trunk(z, rt, edges_in, mon, q_trunk, num_u)
+                return (x * cot_x).sum() + (ev * cot_ev).sum() + (qs * cot_qs).sum()
+            return torch.func.grad(f)(R_td)
+
+        self._vjp_blocks = {
+            "elst_vjp": _wrap_dynamic_block(_elst_vjp, **opts),
+            "sr_vjp": _wrap_dynamic_block(_sr_vjp, **opts),
+            "pol_solve_vjp": (
+                _wrap_dynamic_block(_pol_solve_vjp, dim1_args=(11,), **opts)
+                if self._compile_pol_solve
+                else _pol_solve_vjp
+            ),
+            "pol_field_vjp": _wrap_dynamic_block(_pol_field_vjp, **opts),
+            "tap_vjp": _wrap_dynamic_block(_tap_vjp, **opts),
+            "trunk_vjp": _wrap_dynamic_block(
+                _trunk_vjp, dim1_args=(2,), dim0_skip=(2,), **opts
+            ),
+        }
+        return self._vjp_blocks
+
+    def _can_compile_te_2nd(self, batch: dict, compute_dipole_grad: bool) -> bool:
+        m = self.model
+        if compute_dipole_grad or not self._can_compile_batch(batch):
+            return False
+        fast_near = (
+            "pair_near_idx" in batch
+            and abs(float(batch.get("edges_r_cut", -1.0)) - m.r_cut_topo) < 1e-9
+        )
+        if not fast_near:
+            return False
+        if not (m.use_elst and m.use_pol and (m.use_exch or m.use_ct or m.use_disp or m.use_nlh)):
+            return False
+        if (
+            batch["pol_k"].shape[0] < 2
+            or batch["slots"].shape[0] < 2
+            or batch["slots"].shape[1] < 2
+        ):
+            return False
+        return True
+
+    def forward_te_and_forces(
+        self,
+        batch: dict,
+        *,
+        compute_dipole_grad: bool = False,
+    ) -> dict:
+        """Compiled 2nd-order total-energy + conservative forces pass for training.
+
+        Computes ``(energy, forces=-dU/dR)`` through the 6 modular
+        ``torch.func.grad_and_value`` / VJP blocks so downstream
+        ``loss(energy, forces, topo).backward()`` executes purely 1st-order
+        ``aot_autograd`` graphs (compatible with ``AOTAutogradCache``) while
+        matching eager ``autograd.grad(..., create_graph=True)`` parameter
+        gradients to machine precision.
+        """
+        from torch.fx.experimental import _config as fx_config
+
+        check_model_inputs(batch)
+        if not self._can_compile_te_2nd(batch, compute_dipole_grad):
+            R = batch["R"].detach().requires_grad_(True)
+            out = self.model(
+                {**batch, "R": R},
+                compute_dipole_grad=compute_dipole_grad,
+                exact_2nd_order=True,
+            )
+            (grad,) = torch.autograd.grad(out["energy"].sum(), R, create_graph=True)
+            return {**out, "forces": -grad}
+
+        m = self.model
+        td, pd = m.trunk_dtype, m.physics_dtype
+        fwd = self.compiled_blocks
+        vjp = self._get_vjp_blocks()
+
+        z = batch["z"].long()
+        R = batch["R"].detach()
+        edges = batch["edges"]
+        edges_in = edges.t().contiguous().t()
+        src, dst = edges
+        mon = batch["monomer"]
+        q_mon = batch["monomer_charge"]
+        adim = batch["atom_dimer"]
+        i, j, pdim = batch["ai"], batch["aj"], batch["pair_dimer"]
+        near_idx = batch["pair_near_idx"]
+        n_struct = (
+            batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
+        )
+        n_pairs = i.shape[0]
+        R_td = R.to(td)
+
+        num_unpaired = batch.get("num_unpaired_electrons")
+        if m.use_charge_embed:
+            q_trunk = q_mon
+        else:
+            if num_unpaired is None:
+                z_sum = mon.new_zeros(q_mon.shape, dtype=torch.long).index_add(0, mon, z)
+                num_unpaired = (z_sum - q_mon.round().long()) & 1
+            q_trunk = torch.zeros_like(q_mon)
+
+        with fx_config.patch(use_duck_shape=False), \
+                torch._dynamo.config.patch(specialize_float=True), \
+                torch.backends.opt_einsum.flags(enabled=False):
+            x, ev, q_so3lr = fwd["trunk"](z, R_td, edges_in, mon, q_trunk, num_unpaired)
+            tap_out = fwd["topo_adapter"](
+                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
+            )
+            h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
+            at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
+
+            R_b = R.to(pd) * ANG2BOHR
+            zf = z.to(pd)
+            topo_elst = m.elst_screen == "topo"
+
+            def _geom_screen(Rb_in, tp_in):
+                r_b_, rhat_ = K.safe_unit(Rb_in[j] - Rb_in[i])
+                r_ang_ = r_b_ * BOHR2ANG
+                fsw = smooth_switch(r_ang_[near_idx], m.r_on_topo, m.r_cut_topo).to(pd)
+                se = (
+                    m._apply_screen(near_idx, fsw, tp_in, m.screen_elst_logits, n_pairs, pd)
+                    if topo_elst
+                    else r_b_.new_ones(n_pairs)
+                )
+                sx = m._apply_screen(near_idx, fsw, tp_in, m.screen_exch_logits, n_pairs, pd)
+                sc = m._apply_screen(near_idx, fsw, tp_in, m.screen_ct_logits, n_pairs, pd)
+                gp = m._apply_screen(near_idx, fsw, tp_in, m.screen_pol_logits, n_pairs, pd)
+                return r_b_, rhat_, r_ang_, se, sx, sc, gp
+
+            gs_out, gs_vjp = torch.func.vjp(_geom_screen, R_b, topo_probs_near)
+            r_b, rhat, r_ang, s_elst, s_exch, s_ct, g_pol = gs_out
+
+            cot_at = {k: torch.zeros_like(at[k]) for k in _ATOM_PROP_KEYS}
+
+            # 1. Electrostatics + VJP
+            if topo_elst:
+                el_out = vjp["elst_vjp"](
+                    r_b, rhat, z, zf, i, j, s_elst,
+                    at["n_act"], at["beta"], at["q"],
+                    at["shell_M"], at["shell_T"], at["shell_b"],
+                )
+                elst_p = el_out[0]
+                cot_rb, cot_rh, cot_se = el_out[1], el_out[2], el_out[3]
+                el_at_grads = el_out[4:]
+            else:
+                el_out = vjp["elst_vjp"](
+                    r_b, rhat, z, zf, i, j,
+                    at["n_act"], at["beta"], at["q"],
+                    at["shell_M"], at["shell_T"], at["shell_b"],
+                )
+                elst_p = el_out[0]
+                cot_rb, cot_rh = el_out[1], el_out[2]
+                cot_se = torch.zeros_like(s_elst)
+                el_at_grads = el_out[3:]
+            for k, g in zip(("n_act", "beta", "q", "shell_M", "shell_T", "shell_b"), el_at_grads):
+                cot_at[k] = cot_at[k] + g
+
+            # 2. Short-range (exch + CT + disp + NLH) + VJP
+            sr_out = vjp["sr_vjp"](
+                r_b, rhat, r_ang, z, zf, i, j, s_exch, s_ct,
+                at["A"], at["B"], at["D"], at["C"], at["eta_B"],
+                at["vecs"], at["tens"], at["alpha_iso"], at["eta"],
+            )
+            exch_p, ct_p, disp_p, nlh_p_kcal = sr_out[:4]
+            cot_rb = cot_rb + sr_out[4]
+            cot_rh = cot_rh + sr_out[5]
+            cot_ra = sr_out[6]
+            cot_sx, cot_sc = sr_out[7], sr_out[8]
+            for k, g in zip(
+                ("A", "B", "D", "C", "eta_B", "vecs", "tens", "alpha_iso", "eta"),
+                sr_out[9:],
+            ):
+                cot_at[k] = cot_at[k] + g
+
+            # 3. Permanent field forward (compiled) -> polarization solve + VJP -> field VJP
+            f_pair = fwd["pol_field"](
+                r_b, rhat, z, zf, i, j, g_pol,
+                at["beta_pol"], at["n_act"], at["beta"],
+                at["q"], at["mu"], at["th"],
+                at["shell_M"], at["shell_T"], at["shell_b"],
+            )
+            field = (
+                R_b.new_zeros(R_b.shape)
+                .index_add(0, i, f_pair[:, 0])
+                .index_add(0, j, f_pair[:, 1])
+            )
+            ps_out = vjp["pol_solve_vjp"](
+                R_b, at["sqrt_alpha"], at["beta_pol"], field,
+                batch["pol_k"], batch["pol_l"], batch["pol_dimer"],
+                batch["pol_lk"], batch["pol_ll"],
+                batch["atom_local"], batch["atom_dimer"], batch["slots"],
+            )
+            e_pol_h, p_ind, p_for_dip = ps_out[:3]
+            cot_Rb_pol, g_sa, g_bp_ps, cot_field = ps_out[3:]
+            cot_at["sqrt_alpha"] = cot_at["sqrt_alpha"] + g_sa
+            cot_at["beta_pol"] = cot_at["beta_pol"] + g_bp_ps
+
+            pf_out = vjp["pol_field_vjp"](
+                r_b, rhat, z, zf, i, j, g_pol,
+                at["beta_pol"], at["n_act"], at["beta"],
+                at["q"], at["mu"], at["th"],
+                at["shell_M"], at["shell_T"], at["shell_b"],
+                cot_field,
+            )
+            cot_rb = cot_rb + pf_out[1]
+            cot_rh = cot_rh + pf_out[2]
+            cot_gp = pf_out[3]
+            for k, g in zip(
+                ("beta_pol", "n_act", "beta", "q", "mu", "th", "shell_M", "shell_T", "shell_b"),
+                pf_out[4:],
+            ):
+                cot_at[k] = cot_at[k] + g
+
+            # 4. Pair geometry + screening pullback
+            cot_Rb_pair, cot_tp = gs_vjp(
+                (cot_rb, cot_rh, cot_ra, cot_se, cot_sx, cot_sc, cot_gp)
+            )
+
+            # 5. Per-theory phi residual + element shift
+            has_grp = ("group_idx" in batch) or ("group" in batch)
+            g_atom = (
+                group_index(batch, m.groups)[adim]
+                if has_grp and (m.phi is not None or m.shift is not None)
+                else None
+            )
+            if m.phi is not None and g_atom is not None:
+                def _phi_fn(x_in, h_in, q_in):
+                    phi_in = torch.cat([x_in, h_in, q_in.to(td)[:, None]], dim=-1)
+                    e_a = m.phi(phi_in).gather(1, g_atom[:, None])[:, 0]
+                    e_p = per_structure(batch, e_a)
+                    return e_p.sum(), e_p
+                (cot_x_phi, cot_h_phi, cot_q_phi), (_, e_phi) = torch.func.grad_and_value(
+                    _phi_fn, argnums=(0, 1, 2), has_aux=True
+                )(x, h, q)
+            else:
+                e_phi = R_b.new_zeros(n_struct)
+                cot_x_phi = torch.zeros_like(x)
+                cot_h_phi = torch.zeros_like(h)
+                cot_q_phi = torch.zeros_like(q)
+
+            if m.shift is not None and g_atom is not None:
+                e_shift = per_structure(batch, m.shift.shift[g_atom, z])
+            else:
+                e_shift = R_b.new_zeros(n_struct)
+
+            # 6. Topology+adapter+QEq+properties VJP -> SO3LR trunk VJP
+            cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap = vjp["tap_vjp"](
+                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+                cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
+            )
+            cot_R_td_trunk = vjp["trunk_vjp"](
+                z, R_td, edges_in, mon, q_trunk, num_unpaired,
+                cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+            )
+
+        elst_p_kcal = elst_p * H2KCAL
+        exch_p_kcal = exch_p * H2KCAL
+        ct_p_kcal = ct_p * H2KCAL
+        disp_p_kcal = disp_p * H2KCAL
+        sums_kcal = R_b.new_zeros((n_struct, 5)).index_add(
+            0,
+            pdim,
+            torch.stack(
+                [elst_p_kcal, exch_p_kcal, ct_p_kcal, disp_p_kcal, nlh_p_kcal],
+                dim=1,
+            ),
+        )
+        elst_s, exch_s, ct_s, disp_s, nlh_s = sums_kcal.unbind(1)
+        pol_s = e_pol_h * H2KCAL
+        ind_s = pol_s + ct_s
+        components_kcal = torch.stack([elst_s, exch_s, ind_s, disp_s], dim=1)
+        physics_kcal = elst_s + exch_s + ind_s + disp_s + nlh_s
+        physics_ev = physics_kcal.to(torch.float64) * EV_PER_KCAL
+        e_total = physics_ev + e_phi + e_shift
+        forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + (cot_R_td_tap + cot_R_td_trunk).to(pd))
+
+        d_atom = (
+            q.to(torch.float64)[:, None] * R.to(torch.float64)
+            + (at["mu"].to(torch.float64) + p_for_dip.to(torch.float64)) * BOHR2ANG
+        )
+        dipole_eA = R.new_zeros((n_struct, 3), dtype=torch.float64).index_add(
+            0, adim, d_atom
+        )
+
+        return {
+            "energy": e_total,
+            "forces": forces,
+            "energy_physics": physics_ev,
+            "energy_phi": e_phi,
+            "energy_shift": e_shift,
+            "components_kcal": components_kcal,
+            "nlh_kcal": nlh_s,
+            "dipole_eA": dipole_eA,
+            "q": q.to(torch.float64),
+            "q_so3lr": q_so3lr,
+            "topo_pair_idx": near_idx,
+            "topo_logits_near": topo_logits_near,
+            "topo_probs_near": topo_probs_near,
+            "spd_fallbacks": 0,
+        }
 
     def forward_sapt(
         self,
