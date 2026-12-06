@@ -28,7 +28,9 @@ def overlap_decay(x: Tensor, y: Tensor) -> Tensor:
     its even Taylor series in y for |y| < 1 (so it is smooth at y = 0).
     Requires x >= |y| (true when both exponents are positive).
     """
-    ya = y.abs()
+    # Avoid Tensor.abs() because PyTorch's abs_backward specializes the dynamic
+    # pair length under torch.func.grad + aot_autograd; overlap_decay is even in y.
+    ya = torch.where(y >= 0.0, y, -y)
     small = ya < 1.0
     y2 = torch.where(small, y * y, torch.zeros_like(y))
     s1 = torch.zeros_like(y)

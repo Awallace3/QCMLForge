@@ -718,7 +718,12 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
     assert torch.allclose(s_one_c["pred"], s_one_e["pred"], atol=1e-12, rtol=1e-12)
     assert counters["stats"]["unique_graphs"] == n_graphs_sapt
 
-    # 6. Compiled 2nd-order TE energy + forces (modular VJP) matches eager on E, F, and all 2nd-order param grads
+    # 6. Compiled 2nd-order TE energy + forces (modular VJP under aot_eager so
+    # aot_autograd backward dynamic-shape guards are exercised too) matches eager
+    # on E, F, and all 2nd-order param grads with zero recompiles across shapes
+    torch._dynamo.reset()
+    counters.clear()
+    cmodel_2nd = compile_ff4(model, backend="aot_eager")
     for idx, bb in enumerate((b1, b2)):
         model.zero_grad(set_to_none=True)
         o_e2 = energy_and_forces(model, bb, create_graph=True)
@@ -726,7 +731,7 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
         g2_e = {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
 
         model.zero_grad(set_to_none=True)
-        o_c2 = cmodel.forward_te_and_forces(bb, compute_dipole_grad=False)
+        o_c2 = cmodel_2nd.forward_te_and_forces(bb, compute_dipole_grad=False)
         ((o_c2["forces"] ** 2).mean() + (o_c2["energy"] ** 2).mean() + (o_c2["topo_logits_near"] ** 2).mean()).backward()
         assert torch.allclose(o_c2["energy"], o_e2["energy"], atol=1e-12, rtol=1e-12)
         assert torch.allclose(o_c2["forces"], o_e2["forces"], atol=1e-6, rtol=1e-6)
@@ -737,5 +742,6 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
             assert torch.allclose(gc, ge, atol=5e-4, rtol=1e-4), f"compiled 2nd-order grad mismatch {k}: max={(gc - ge).abs().max()}"
         if idx == 0:
             n_graphs_2nd = counters["stats"]["unique_graphs"]
+            assert n_graphs_2nd == 9
         else:
             assert counters["stats"]["unique_graphs"] == n_graphs_2nd
