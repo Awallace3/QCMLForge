@@ -502,6 +502,7 @@ class SO3LRTrunk(nn.Module):
         monomer: Tensor,
         monomer_charge: Tensor,
         num_unpaired_electrons: Tensor | None = None,
+        edge_vec: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -521,9 +522,14 @@ class SO3LRTrunk(nn.Module):
             Unpaired electrons per monomer (``multiplicity - 1``).  When
             omitted, defaults to the lowest-multiplicity state
             ``(sum_Z - round(Q)) % 2``.
+        edge_vec : (E, 3) float tensor, optional
+            Edge displacement vectors ``R_dst - R_src`` (Angstrom), replacing
+            ``R[dst] - R[src]``; carries periodic image shifts.  Edges whose
+            vector lies beyond ``cutoff`` contribute exactly zero, so padded
+            neighbor-list slots may be passed with a long dummy vector.
         """
         src, dst = edges[0], edges[1]
-        r_ij = R[dst] - R[src]
+        r_ij = R[dst] - R[src] if edge_vec is None else edge_vec.to(R.dtype)
         r2 = (r_ij * r_ij).sum(dim=-1)
         nonzero = r2 > 0.0
         d_safe = torch.sqrt(torch.where(nonzero, r2, torch.ones_like(r2)))

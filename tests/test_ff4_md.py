@@ -1,0 +1,158 @@
+"""FF-4 as a stand-alone MD potential: exactness of the linear-scaling engine."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from apnet_pt.total_energy import FF4FullEnergy
+from apnet_pt.total_energy.ff4_md import (FF4ClusterEnergy, FF4PeriodicEnergy,
+                                          NearFarPairs, openmm_system)
+
+WATER_Z = [8, 1, 1]
+WATER_R = np.array([[0.0, 0.0, 0.0], [0.957, 0.0, 0.0], [-0.240, 0.927, 0.0]])
+
+
+def _cluster(n_water: int = 5, seed: int = 0):
+    """A Na+ ion plus ``n_water`` randomly oriented waters (Angstrom)."""
+    rng = np.random.default_rng(seed)
+    z, R, mol = [11], [np.zeros(3)], [0]
+    for k in range(n_water):
+        q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+        c = rng.standard_normal(3)
+        c = (2.6 + 1.5 * k / n_water) * c / np.linalg.norm(c)
+        z += WATER_Z
+        R += list(WATER_R @ q.T + c)
+        mol += [k + 1] * 3
+    return (np.array(z), np.array(R), np.array(mol),
+            np.array([1.0] + [0.0] * n_water))
+
+
+def _model() -> FF4FullEnergy:
+    torch.manual_seed(3)
+    m = FF4FullEnergy.from_preset(
+        "so3lr-tauri-s-2606", groups=["toy|PBE0+MBD"], n_feat=32, n_chan=8,
+        topo_hidden=32, phi_hidden=32, elst_screen="topo", use_nlh=True,
+        trunk_dtype=torch.float64, physics_dtype=torch.float64)
+    with torch.no_grad():
+        for head in (m.prop_head[-1], m.beta_def_head[-1], m.qeq.chi_mlp[-1],
+                     m.qeq.eta_mlp[-1], m.phi[-1]):
+            head.weight.normal_(0.0, 0.05)
+            head.bias.normal_(0.0, 0.02)
+    m.eval()
+    for p in m.parameters():
+        p.requires_grad_(False)
+    return m
+
+
+@pytest.mark.parametrize("units", ["molecule", "global"])
+def test_nonperiodic_engine_matches_ff4_forward(units):
+    model = _model()
+    z, R, mol, mq = _cluster()
+    pos = torch.as_tensor(R / 10.0)
+    ref = FF4ClusterEnergy(model, z, mol, mq, charge_units=units)
+    e_ref, f_ref = ref.energy_forces(pos)
+    diam = float(np.linalg.norm(R[:, None] - R[None], axis=-1).max())
+    eng = FF4PeriodicEnergy(model, z, mol, mq, charge_units=units,
+                            r_cut=diam + 1.0, skin=0.5, pol_cg_iters=80,
+                            pol_warm_start=False)
+    e, f = eng.energy_forces(pos)
+    assert abs(float(e - e_ref)) < 1e-8
+    assert float((f - f_ref).abs().max()) < 1e-6
+
+
+def test_charge_units_conserve_charge():
+    model = _model()
+    z, R, mol, mq = _cluster()
+    for units, check in (("molecule", True), ("global", False)):
+        out = FF4ClusterEnergy(model, z, mol, mq, charge_units=units).forward_ev(
+            torch.as_tensor(R))
+        q = out["q"]
+        assert abs(float(q.sum()) - 1.0) < 1e-10
+        if check:
+            qm = torch.zeros(len(mq), dtype=torch.float64).index_add(
+                0, torch.as_tensor(mol), q)
+            assert torch.allclose(qm, torch.as_tensor(mq), atol=1e-10)
+
+
+def test_near_far_partition_is_complete_and_exact():
+    z, R, mol, mq = _cluster(8, seed=4)
+    cell = torch.tensor([[9.0, 0.0, 0.0], [1.5, 9.5, 0.0], [-1.0, 0.5, 10.0]],
+                        dtype=torch.float64)
+    pos = torch.as_tensor(R)
+    nl = NearFarPairs(r_cut=6.0, r_topo=4.5, skin=0.8)
+    near, far, _ = nl.update(pos, cell)
+
+    def pairs(buf):
+        ai, aj, sh, mk = buf
+        d = pos[aj] - pos[ai] + sh @ cell
+        return ai[mk], aj[mk], d[mk].norm(dim=-1), sh[mk]
+
+    an, bn, rn, _ = pairs(near)
+    af, bf, rf, _ = pairs(far)
+    assert float(rn.max()) < 4.5 + 0.8 and float(rf.min()) >= 4.5 + 0.8
+    # brute force over images: number of (i<=j, image) pairs within r_cut+skin
+    inv = torch.linalg.inv(cell)
+    n = pos.shape[0]
+    cnt = 0
+    rng = range(-2, 3)
+    for i in range(n):
+        for j in range(i, n):
+            for s in ((a, b, c) for a in rng for b in rng for c in rng):
+                if i == j and s <= (0, 0, 0):
+                    continue
+                d = pos[j] - pos[i] + torch.tensor(s, dtype=torch.float64) @ cell
+                cnt += int(float(d.norm()) < 6.8)
+    assert cnt == rn.numel() + rf.numel()
+    del inv
+
+
+def test_periodic_wrap_invariance_skin_reuse_and_fd_forces():
+    model = _model()
+    z, R, mol, mq = _cluster(6, seed=2)
+    cell = torch.tensor([[11.0, 0.0, 0.0], [1.0, 11.5, 0.0], [-0.8, 0.6, 12.0]],
+                        dtype=torch.float64)
+    R = torch.as_tensor(R) + cell.sum(0) / 2
+
+    def make():
+        return FF4PeriodicEnergy(model, z, mol, mq, cell_nm=cell / 10, r_cut=5.0,
+                                 skin=0.6, accuracy=1e-7, pol_cg_iters=60,
+                                 pol_warm_start=False)
+
+    eng = make()
+    e1, f1 = eng.energy_forces(R / 10, cell / 10)
+    # wrap every atom by a random lattice vector
+    frac = R @ torch.linalg.inv(cell)
+    k = torch.randint(-2, 3, frac.shape, generator=torch.Generator().manual_seed(1))
+    e2, f2 = make().energy_forces(((frac + k) @ cell) / 10, cell / 10)
+    assert abs(float(e2 - e1)) < 1e-8
+    assert float((f2 - f1).abs().max()) < 1e-6
+    # small move: stale (skin) list equals a fresh rebuild
+    dR = 0.05 * torch.randn(R.shape, generator=torch.Generator().manual_seed(5),
+                            dtype=torch.float64)
+    n0 = eng.pairs.n_rebuilds
+    e3, _ = eng.energy_forces((R + dR) / 10, cell / 10)
+    assert eng.pairs.n_rebuilds == n0
+    e4, _ = make().energy_forces((R + dR) / 10, cell / 10)
+    assert abs(float(e3 - e4)) < 1e-8
+    # central finite difference along a random direction
+    v = torch.randn(R.shape, generator=torch.Generator().manual_seed(0),
+                    dtype=torch.float64)
+    v /= v.norm()
+    h = 1e-5
+    with torch.no_grad():
+        ep = eng(R / 10 + h * v, cell / 10)
+        em = eng(R / 10 - h * v, cell / 10)
+    fd = float((ep - em) / (2 * h))
+    an = float(-(f1 * v).sum())
+    assert abs(fd - an) <= 1e-6 * max(1.0, abs(an))
+
+
+def test_openmm_system_has_masses_only():
+    pytest.importorskip("openmm")
+    z, _, _, _ = _cluster(2)
+    system = openmm_system(z, cell_nm=np.eye(3) * 2.0)
+    assert system.getNumParticles() == len(z)
+    assert system.getNumForces() == 0
+    assert abs(system.getParticleMass(0)._value - 22.99) < 0.01
