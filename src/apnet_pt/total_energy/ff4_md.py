@@ -385,6 +385,9 @@ class FF4PeriodicEnergy(nn.Module):
         self.pairs = NearFarPairs(self.r_cut, model.r_cut_topo, self.skin,
                                   capacity_factor)
         self._w_prev: Tensor | None = None
+        self._compiled_core = None
+        self._warm = False
+        self.last_cg_rel_residual = torch.zeros(())
         self.elst_pme: MultipolePME | None = None
         self.disp_pme: DispersionPME | None = None
         if self.pbc:
@@ -429,11 +432,14 @@ class FF4PeriodicEnergy(nn.Module):
         far[:, 0] = FAR_VEC_ANG
         return torch.where(mk[:, None], d, far)
 
-    def components(self, R: Tensor, cell: Tensor | None, near, far,
+    def components(self, R: Tensor, cell: Tensor | None, near, far, w0: Tensor,
                    timer=None) -> dict[str, Tensor]:
         """FF-4 energy components (kcal/mol, float64) at ``R`` (Angstrom).
 
-        ``cell`` in Angstrom (rows) or ``None``.
+        ``cell`` in Angstrom (rows) or ``None``; ``near``/``far`` are padded
+        ``(ai, aj, shift, mask)`` buffers; ``w0`` (N, 3) is the CG start
+        (previous solution or zeros).  Pure function of its inputs (no state is
+        mutated), with static shapes, so it compiles as one graph.
         """
         m = self.model
         td, pd = m.trunk_dtype, m.physics_dtype
@@ -592,9 +598,9 @@ class FF4PeriodicEnergy(nn.Module):
             s_iso = S[:, 0, 0]
             rhs = s_iso[:, None] * field if iso else physics._mat_vec(S, field)
             with torch.no_grad():
-                w_star = self._solve(S.detach(), s_iso.detach(), iso, rhs.detach(),
-                                     ai, aj, rhat.detach(), l33.detach(),
-                                     l53.detach(), state)
+                w_star, cg_res = self._solve(
+                    S.detach(), s_iso.detach(), iso, rhs.detach(), ai, aj,
+                    rhat.detach(), l33.detach(), l53.detach(), state, w0)
             p = s_iso[:, None] * w_star if iso else physics._mat_vec(S, w_star)
             pk, pl = p[ai], p[aj]
             e_pp = (l33 * (pk * pl).sum(-1)
@@ -606,6 +612,7 @@ class FF4PeriodicEnergy(nn.Module):
         else:
             pol = R_b.new_zeros(())
             p_ind = torch.zeros_like(R_b)
+            w_star, cg_res = torch.zeros_like(R_b), R_b.new_zeros(())
         tick("polarization")
 
         out = {
@@ -621,6 +628,8 @@ class FF4PeriodicEnergy(nn.Module):
             e_res = e_res + m.shift.shift[self.group, z].sum()
         out["residual_ev"] = e_res
         out["q"] = q.detach()
+        out["w_star"] = w_star.detach()
+        out["cg_res"] = cg_res
         # total dipole (e bohr) of the given (unwrapped) coordinates
         out["dipole_au"] = (q_p.detach()[:, None] * R_b.detach()
                             + mu_p.detach() + p_ind).sum(0)
@@ -643,7 +652,7 @@ class FF4PeriodicEnergy(nn.Module):
             c6_sum=torch.zeros((), dtype=pd, device=volume.device),
             c8_sum=(c8_vec * c8_vec).sum(), s8=dg["s8"].to(pd))
 
-    def _solve(self, S, s_iso, iso, rhs, ai, aj, rhat, l33, l53, state):
+    def _solve(self, S, s_iso, iso, rhs, ai, aj, rhat, l33, l53, state, w0):
         st = None
         if state is not None:
             st = SPMEState(ns_mesh=state.ns_mesh, order=state.order,
@@ -666,20 +675,46 @@ class FF4PeriodicEnergy(nn.Module):
                 tp = tp + self.elst_pme.reciprocal_dipole_matvec(pv, st)
             return v + apply_S(tp)
 
-        x0 = rhs if (self._w_prev is None or not self.pol_warm_start
-                     or self._w_prev.shape != rhs.shape) else self._w_prev
-        w_star = _cg(matvec, rhs, x0, self.pol_cg_iters)
-        self._w_prev = w_star.detach()
+        w_star = _cg(matvec, rhs, w0.to(rhs.dtype), self.pol_cg_iters)
         res = rhs - matvec(w_star)
-        self.last_cg_rel_residual = (res.norm() / rhs.norm().clamp_min(1e-300)).detach()
-        return w_star
+        rel = res.norm() / rhs.norm().clamp_min(1e-300)
+        return w_star, rel
 
-    def energy_ev_parts(self, R: Tensor, cell: Tensor | None, timer=None) -> dict:
-        near, far, _ = self.pairs.update(R, cell)
-        c = self.components(R, cell, near, far, timer=timer)
+    def _core(self, R, cell, near, far, w0):
+        c = self.components(R, cell, near, far, w0)
         phys_kcal = c["elst"] + c["exch"] + c["ct"] + c["pol"] + c["disp"] + c["nlh"]
         c["physics_kcal"] = phys_kcal
         c["energy_ev"] = phys_kcal * EV_PER_KCAL + c["residual_ev"]
+        return c
+
+    def compile(self, **options) -> "FF4PeriodicEnergy":
+        """Compile the per-step core (``fullgraph``, static shapes: the padded
+        neighbor capacities only change on a capacity overflow).  Kernel tables
+        are built by one eager call first."""
+        opts = {"fullgraph": True, "dynamic": False, **options}
+        self._compiled_core = torch.compile(self._core, **opts)
+        return self
+
+    def energy_ev_parts(self, R: Tensor, cell: Tensor | None, timer=None) -> dict:
+        near, far, rebuilt = self.pairs.update(R, cell)
+        if (self._w_prev is None or not self.pol_warm_start
+                or self._w_prev.shape != R.shape):
+            w0 = torch.zeros_like(R, dtype=self.model.physics_dtype)
+        else:
+            w0 = self._w_prev
+        if timer is not None or self._compiled_core is None or not self._warm:
+            with torch.backends.opt_einsum.flags(enabled=False):
+                c = self.components(R, cell, near, far, w0, timer=timer)
+            phys_kcal = (c["elst"] + c["exch"] + c["ct"] + c["pol"] + c["disp"]
+                         + c["nlh"])
+            c["physics_kcal"] = phys_kcal
+            c["energy_ev"] = phys_kcal * EV_PER_KCAL + c["residual_ev"]
+            self._warm = True
+        else:
+            with torch.backends.opt_einsum.flags(enabled=False):
+                c = self._compiled_core(R, cell, near, far, w0)
+        self._w_prev = c["w_star"]
+        self.last_cg_rel_residual = c["cg_res"]
         return c
 
     def forward(self, positions_nm: Tensor, cell_nm: Tensor | None = None) -> Tensor:
@@ -718,8 +753,14 @@ def openmm_system(z: Sequence[int], cell_nm=None):
 
 
 def openmm_python_force(engine: nn.Module, *, pbc: bool, force_group: int = 0,
-                        name: str = "FF4"):
-    """OpenMM 8.5 ``PythonForce`` around ``engine.energy_forces(pos_nm[, cell_nm])``."""
+                        name: str = "FF4", guard: bool = True):
+    """OpenMM 8.5 ``PythonForce`` around ``engine.energy_forces(pos_nm[, cell_nm])``.
+
+    With ``guard`` (default), non-finite positions, energies or forces and
+    kernel failures at out-of-domain geometries return a ``1e30`` kJ/mol wall
+    with zero force, so a minimizer line search backtracks instead of
+    aborting.  During dynamics such a wall shows up as an energy blow-up.
+    """
     import numpy as np
     import openmm as mm
 
@@ -727,16 +768,31 @@ def openmm_python_force(engine: nn.Module, *, pbc: bool, force_group: int = 0,
     dev = next(engine.parameters()).device
 
     def compute(state):
-        pos = torch.from_numpy(np.asarray(
-            state.getPositions(asNumpy=True).value_in_unit(nm), dtype=np.float64)).to(dev)
-        if pbc:
-            box = torch.from_numpy(np.asarray(
-                state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(nm),
-                dtype=np.float64)).to(dev)
-            e, f = engine.energy_forces(pos, box)
-        else:
-            e, f = engine.energy_forces(pos)
-        return float(e), f.detach().cpu().numpy()
+        pos_np = np.asarray(state.getPositions(asNumpy=True).value_in_unit(nm),
+                            dtype=np.float64)
+        if not np.isfinite(pos_np).all():
+            # e.g. a minimizer line-search overshoot: report a wall, not a crash
+            return 1.0e30, np.zeros_like(pos_np)
+        pos = torch.from_numpy(pos_np).to(dev)
+        try:
+            if pbc:
+                box = torch.from_numpy(np.asarray(
+                    state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(nm),
+                    dtype=np.float64)).to(dev)
+                e, f = engine.energy_forces(pos, box)
+            else:
+                e, f = engine.energy_forces(pos)
+        except (IndexError, RuntimeError):
+            if not guard:
+                raise
+            # out-of-domain geometry (e.g. near-overlapping atoms) whose
+            # non-finite features break a kernel-table lookup
+            return 1.0e30, np.zeros_like(pos_np)
+        e = float(e)
+        f = f.detach().cpu().numpy()
+        if not (math.isfinite(e) and np.isfinite(f).all()):
+            return 1.0e30, np.zeros_like(pos_np)
+        return e, f
 
     force = mm.PythonForce(compute)
     force.setUsesPeriodicBoundaryConditions(bool(pbc))
