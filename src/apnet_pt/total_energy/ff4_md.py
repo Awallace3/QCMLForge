@@ -220,9 +220,16 @@ class NearFarPairs:
     """
 
     def __init__(self, r_cut: float, r_topo: float, skin: float,
-                 capacity_factor: float = 1.2):
+                 capacity_factor: float = 1.2, r_outer: float | None = None):
         if r_cut < r_topo:
             raise ValueError("r_cut must be >= r_topo")
+        if r_outer is not None and not (r_topo < r_outer < r_cut):
+            raise ValueError("need r_topo < r_outer < r_cut")
+        # pairs whose list distance is >= r_outer + skin stay beyond r_outer
+        # until the next rebuild: they form the point-multipole ``outer`` group
+        self.r_outer = None if r_outer is None else float(r_outer)
+        self.outer_cap = 0
+        self.outer: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
         self.r_cut = float(r_cut)
         self.r_topo = float(r_topo)
         self.skin = float(skin)
@@ -282,11 +289,23 @@ class NearFarPairs:
         n_far = int(ai.shape[0]) - n_near
         if n_near > self.near_cap:
             self.near_cap = int(math.ceil(n_near * self.capacity_factor)) + 8
-        if n_far > self.far_cap:
+        if self.r_outer is None and n_far > self.far_cap:
             self.far_cap = int(math.ceil(n_far * self.capacity_factor)) + 8
         n_atoms = pd_.shape[0]
         self.near = self._pad(ai[is_near], aj[is_near], sh[is_near], self.near_cap, n_atoms)
         far = ~is_near
+        n_outer = 0
+        if self.r_outer is not None:
+            is_outer = far & (r >= self.r_outer + self.skin)
+            far = far & ~is_outer
+            n_outer = int(is_outer.sum())
+            n_far = n_far - n_outer
+            if n_far > self.far_cap:
+                self.far_cap = int(math.ceil(n_far * self.capacity_factor)) + 8
+            if n_outer > self.outer_cap:
+                self.outer_cap = int(math.ceil(n_outer * self.capacity_factor)) + 8
+            self.outer = self._pad(ai[is_outer], aj[is_outer], sh[is_outer],
+                                   self.outer_cap, n_atoms)
         self.far = self._pad(ai[far], aj[far], sh[far], self.far_cap, n_atoms)
         self._ref_pos = pd_.clone()
         if cd is not None:
@@ -298,6 +317,8 @@ class NearFarPairs:
         self.n_rebuilds += 1
         self.stats = {"n_near": n_near, "n_far": n_far,
                       "near_cap": self.near_cap, "far_cap": self.far_cap}
+        if self.r_outer is not None:
+            self.stats.update(n_outer=n_outer, outer_cap=self.outer_cap)
         return self.near, self.far, True
 
 
@@ -367,6 +388,8 @@ class FF4PeriodicEnergy(nn.Module):
         capacity_factor: float = 1.2,
         far_dtype: torch.dtype | None = None,
         pol_predictor: int = 0,
+        r_outer: float | None = None,
+        outer_width: float = 1.0,
     ):
         super().__init__()
         self.model = model
@@ -377,6 +400,19 @@ class FF4PeriodicEnergy(nn.Module):
             far_model = copy.copy(model)
             far_model.physics_dtype = self.far_dtype
         object.__setattr__(self, "_far_model", far_model)
+        # outer shell (r > r_outer): point multipoles, no exchange/CT/ZBL;
+        # [r_outer - outer_width, r_outer] blends damped -> point (C2 switch)
+        self.r_outer = None if r_outer is None else float(r_outer)
+        self.outer_width = float(outer_width)
+        if self.r_outer is not None:
+            if self.r_outer - self.outer_width < model.r_cut_topo:
+                raise ValueError("r_outer - outer_width must be >= the topology cutoff")
+            pt = copy.copy(far_model)
+            pt.kernel_mode = "point"
+            pt.use_exch = pt.use_ct = pt.use_nlh = False
+        else:
+            pt = None
+        object.__setattr__(self, "_point_model", pt)
         dev = next(model.parameters()).device
         self.register_buffer("z", torch.as_tensor(z, dtype=torch.long, device=dev))
         mol = torch.as_tensor(molecule, dtype=torch.long, device=dev)
@@ -393,7 +429,7 @@ class FF4PeriodicEnergy(nn.Module):
         self.pol_warm_start = bool(pol_warm_start)
         self.c8_tail = bool(c8_tail) and self.pbc
         self.pairs = NearFarPairs(self.r_cut, model.r_cut_topo, self.skin,
-                                  capacity_factor)
+                                  capacity_factor, r_outer=self.r_outer)
         self._w_prev: Tensor | None = None
         self._w_hist: list[Tensor] = []
         self.pol_predictor = int(pol_predictor)
@@ -428,6 +464,7 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_cg_iters": self.pol_cg_iters, "pol_warm_start": self.pol_warm_start,
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
+               "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
         if self.elst_pme is not None:
             out["elst_alpha_bohr"] = self.elst_pme.alpha
@@ -448,7 +485,7 @@ class FF4PeriodicEnergy(nn.Module):
         return torch.where(mk[:, None], d, far)
 
     def components(self, R: Tensor, cell: Tensor | None, near, far, w0: Tensor,
-                   timer=None) -> dict[str, Tensor]:
+                   timer=None, outer=None) -> dict[str, Tensor]:
         """FF-4 energy components (kcal/mol, float64) at ``R`` (Angstrom).
 
         ``cell`` in Angstrom (rows) or ``None``; ``near``/``far`` are padded
@@ -541,21 +578,46 @@ class FF4PeriodicEnergy(nn.Module):
         mf = self._far_model
         at_f = at if kd == pd else {k: v.to(kd) for k, v in at.items()}
         one = torch.ones(1, dtype=kd, device=z.device)
-        gf = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af, w_f,
-                              None, one, one, one, fac)
+        if self.r_outer is None:
+            gf = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af, w_f,
+                                  None, one, one, one, fac)
+        else:  # mid shell: damped * S + point * (1 - S); S = 1 below r_outer - width
+            s_o = smooth_switch(r_af, self.r_outer - self.outer_width,
+                                self.r_outer).to(pd)
+            gd = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af,
+                                  w_f * s_o, None, one, one, one, fac)
+            gp = self._pair_group(self._point_model, at, at_f, ai_f, aj_f, r_bf,
+                                  rhat_f, r_af, w_f * (1.0 - s_o), None, one, one,
+                                  one, fac)
+            gf = {k: gd[k] + gp[k] for k in gd}
         tick("far_pairs")
-        elst = gn["elst"] + gf["elst"]
-        exch = gn["exch"] + gf["exch"]
-        ct = gn["ct"] + gf["ct"]
-        nlh = gn["nlh"] + gf["nlh"]
-        disp = gn["disp"] + gf["disp"]
-        field = gn["field"] + gf["field"]
+        groups = [gn, gf]
+        ais, ajs, rhats = [ai_n, ai_f], [aj_n, aj_f], [rhat_n, rhat_f]
+        if self.r_outer is not None:
+            ai_o, aj_o, _, mk_o = outer
+            d_o = self._pair_vec(R, cell, outer)
+            r_bo, rhat_o = K.safe_unit(d_o.to(pd) * ANG2BOHR)
+            r_ao = r_bo * BOHR2ANG
+            w_o = (mk_o & (r_ao.detach() < self.r_cut)).to(pd)
+            groups.append(self._pair_group(self._point_model, at, at_f, ai_o, aj_o,
+                                           r_bo, rhat_o, r_ao, w_o, None, one, one,
+                                           one, fac))
+            ais.append(ai_o)
+            ajs.append(aj_o)
+            rhats.append(rhat_o)
+            tick("outer_pairs")
+        elst = sum(g["elst"] for g in groups)
+        exch = sum(g["exch"] for g in groups)
+        ct = sum(g["ct"] for g in groups)
+        nlh = sum(g["nlh"] for g in groups)
+        disp = sum(g["disp"] for g in groups)
+        field = sum(g["field"] for g in groups)
         q_p, mu_p, th_p = at["q"], at["mu"], at["th"]
-        ai = torch.cat([ai_n, ai_f])
-        aj = torch.cat([aj_n, aj_f])
-        rhat = torch.cat([rhat_n, rhat_f])
-        l33 = torch.cat([gn["l33"], gf["l33"]])
-        l53 = torch.cat([gn["l53"], gf["l53"]])
+        ai = torch.cat(ais)
+        aj = torch.cat(ajs)
+        rhat = torch.cat(rhats)
+        l33 = torch.cat([g["l33"] for g in groups])
+        l53 = torch.cat([g["l53"] for g in groups])
 
         # reciprocal space
         state: SPMEState | None = None
@@ -724,8 +786,8 @@ class FF4PeriodicEnergy(nn.Module):
         rel = res.norm() / rhs.norm().clamp_min(1e-300)
         return w_star, rel
 
-    def _core(self, R, cell, near, far, w0):
-        c = self.components(R, cell, near, far, w0)
+    def _core(self, R, cell, near, far, w0, outer=None):
+        c = self.components(R, cell, near, far, w0, outer=outer)
         phys_kcal = c["elst"] + c["exch"] + c["ct"] + c["pol"] + c["disp"] + c["nlh"]
         c["physics_kcal"] = phys_kcal
         c["energy_ev"] = phys_kcal * EV_PER_KCAL + c["residual_ev"]
@@ -745,7 +807,8 @@ class FF4PeriodicEnergy(nn.Module):
         w0 = self._cg_guess(R)
         if timer is not None or self._compiled_core is None or not self._warm:
             with torch.backends.opt_einsum.flags(enabled=False):
-                c = self.components(R, cell, near, far, w0, timer=timer)
+                c = self.components(R, cell, near, far, w0, timer=timer,
+                                    outer=self.pairs.outer)
             phys_kcal = (c["elst"] + c["exch"] + c["ct"] + c["pol"] + c["disp"]
                          + c["nlh"])
             c["physics_kcal"] = phys_kcal
@@ -755,7 +818,7 @@ class FF4PeriodicEnergy(nn.Module):
             if self._cudagraphs:
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.backends.opt_einsum.flags(enabled=False):
-                c = self._compiled_core(R, cell, near, far, w0)
+                c = self._compiled_core(R, cell, near, far, w0, self.pairs.outer)
         # copies: CUDA-graph (reduce-overhead) outputs are overwritten by the next replay
         w = c["w_star"].detach().clone()
         self._w_prev = w

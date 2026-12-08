@@ -156,3 +156,45 @@ def test_openmm_system_has_masses_only():
     assert system.getNumParticles() == len(z)
     assert system.getNumForces() == 0
     assert abs(system.getParticleMass(0)._value - 22.99) < 0.01
+
+
+def test_outer_point_shell_is_continuous_and_close():
+    """r_outer: far pairs beyond r_outer use point multipoles (no exchange/CT),
+    blended by a C2 switch over [r_outer - width, r_outer].  The energy must
+    not depend on when the list was built, forces must match FD, and the shell
+    must stay close to the exact engine."""
+    model = _model()
+    z, R, mol, mq = _cluster(8, seed=3)
+    cell = torch.tensor([[17.0, 0.0, 0.0], [1.0, 16.5, 0.0], [-0.8, 0.6, 17.5]],
+                        dtype=torch.float64)
+    R = torch.as_tensor(R) + cell.sum(0) / 2
+
+    def make(r_outer):
+        return FF4PeriodicEnergy(model, z, mol, mq, cell_nm=cell / 10, r_cut=8.0,
+                                 skin=0.6, accuracy=1e-7, pol_cg_iters=60,
+                                 pol_warm_start=False, r_outer=r_outer, outer_width=1.0)
+
+    eng = make(6.5)
+    e1, f1 = eng.energy_forces(R / 10, cell / 10)
+    assert eng.pairs.stats["n_outer"] > 0
+    e_ex, f_ex = make(None).energy_forces(R / 10, cell / 10)
+    assert abs(float(e1 - e_ex)) < 5e-3  # kJ/mol
+    dR = 0.05 * torch.randn(R.shape, generator=torch.Generator().manual_seed(7),
+                            dtype=torch.float64)
+    n0 = eng.pairs.n_rebuilds
+    e3, f3 = eng.energy_forces((R + dR) / 10, cell / 10)
+    assert eng.pairs.n_rebuilds == n0
+    e4, f4 = make(6.5).energy_forces((R + dR) / 10, cell / 10)
+    assert abs(float(e3 - e4)) < 1e-8
+    assert float((f3 - f4).abs().max()) < 1e-6
+    v = torch.randn(R.shape, generator=torch.Generator().manual_seed(0),
+                    dtype=torch.float64)
+    v /= v.norm()
+    h = 1e-5
+    with torch.no_grad():
+        ep = eng(R / 10 + h * v, cell / 10)
+        em = eng(R / 10 - h * v, cell / 10)
+    fd = float((ep - em) / (2 * h))
+    an = float(-(f1 * v).sum())
+    assert abs(fd - an) <= 1e-6 * max(1.0, abs(an))
+    assert float((f1 - f_ex).abs().max()) < 0.1
