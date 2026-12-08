@@ -40,6 +40,7 @@ continuous structures: dimers/clusters were one unit).  QEq is closed form
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
@@ -364,9 +365,18 @@ class FF4PeriodicEnergy(nn.Module):
         pol_cg_iters: int = 12,
         pol_warm_start: bool = True,
         capacity_factor: float = 1.2,
+        far_dtype: torch.dtype | None = None,
+        pol_predictor: int = 0,
     ):
         super().__init__()
         self.model = model
+        self.far_dtype = far_dtype or model.physics_dtype
+        if self.far_dtype == model.physics_dtype:
+            far_model = model
+        else:  # shallow view: shares every parameter/buffer, kernels in far_dtype
+            far_model = copy.copy(model)
+            far_model.physics_dtype = self.far_dtype
+        object.__setattr__(self, "_far_model", far_model)
         dev = next(model.parameters()).device
         self.register_buffer("z", torch.as_tensor(z, dtype=torch.long, device=dev))
         mol = torch.as_tensor(molecule, dtype=torch.long, device=dev)
@@ -385,6 +395,8 @@ class FF4PeriodicEnergy(nn.Module):
         self.pairs = NearFarPairs(self.r_cut, model.r_cut_topo, self.skin,
                                   capacity_factor)
         self._w_prev: Tensor | None = None
+        self._w_hist: list[Tensor] = []
+        self.pol_predictor = int(pol_predictor)
         self._compiled_core = None
         self._warm = False
         self.last_cg_rel_residual = torch.zeros(())
@@ -413,7 +425,9 @@ class FF4PeriodicEnergy(nn.Module):
         out = {"pbc": self.pbc, "r_cut_ang": self.r_cut, "skin_ang": self.skin,
                "charge_units": self.charge_units, "group": self.group,
                "pol_cg_iters": self.pol_cg_iters, "pol_warm_start": self.pol_warm_start,
-               "c8_tail": self.c8_tail, **self.pairs.stats}
+               "pol_predictor": self.pol_predictor,
+               "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
+               **self.pairs.stats}
         if self.elst_pme is not None:
             out["elst_alpha_bohr"] = self.elst_pme.alpha
             out["elst_mesh"] = list(self.elst_pme.ns_mesh)
@@ -489,80 +503,58 @@ class FF4PeriodicEnergy(nn.Module):
         at = m._properties(z, h, u, Q_ten, q, cn)
         tick("topo_adapter_props")
 
-        # ---- all real-space pairs (near first, then far) ---------------------
-        ai_f, aj_f, _, mk_f = far
-        d_f = self._pair_vec(R, cell, far)
+        # ---- real-space pairs: near (physics dtype, topology-screened) and
+        # far (``far_dtype`` kernels, s = 1); geometry, Ewald and sums in pd ----
+        R_b = R.to(pd) * ANG2BOHR
+        cell_b = None if cell is None else cell.to(pd) * ANG2BOHR
         n_near = ai_n.shape[0]
-        ai = torch.cat([ai_n, ai_f])
-        aj = torch.cat([aj_n, aj_f])
-        mk = torch.cat([mk_n, mk_f])
-        r_b, rhat = K.safe_unit(torch.cat([d_n, d_f]).to(pd) * ANG2BOHR)
-        r_ang = r_b * BOHR2ANG
+        r_bn, rhat_n = K.safe_unit(d_n.to(pd) * ANG2BOHR)
+        r_an = r_bn * BOHR2ANG
         # hard real-space cutoff: the pair set must not depend on when the
         # skin list was built (pairs in [r_cut, r_cut + skin] are dropped)
-        w = (mk & (r_ang.detach() < self.r_cut)).to(pd)
-        # topology screening on near pairs only; far pairs carry s = 1
-        fsw = smooth_switch(r_ang[:n_near], m.r_on_topo, m.r_cut_topo).to(pd)
-        n_pairs = ai.shape[0]
+        w_n = (mk_n & (r_an.detach() < self.r_cut)).to(pd)
+        fsw = smooth_switch(r_an, m.r_on_topo, m.r_cut_topo).to(pd)
         near_idx = torch.arange(n_near, device=z.device)
 
         def screen(logits):
-            return m._apply_screen(near_idx, fsw, topo_p, logits, n_pairs, pd)
+            return m._apply_screen(near_idx, fsw, topo_p, logits, n_near, pd)
 
         s_elst = screen(m.screen_elst_logits) if m.elst_screen == "topo" else None
         s_exch = screen(m.screen_exch_logits)
         s_ct = screen(m.screen_ct_logits)
         g_pol = screen(m.screen_pol_logits)
+
+        ai_f, aj_f, _, mk_f = far
+        d_f = self._pair_vec(R, cell, far)
+        r_bf, rhat_f = K.safe_unit(d_f.to(pd) * ANG2BOHR)
+        r_af = r_bf * BOHR2ANG
+        w_f = (mk_f & (r_af.detach() < self.r_cut)).to(pd)
         tick("pair_geometry")
 
+        fac = (self.disp_pme.factors(at["alpha_iso"].to(pd), at["eta"].to(pd))
+               if (self.pbc and self.disp_pme is not None) else None)
+        gn = self._pair_group(m, at, at, ai_n, aj_n, r_bn, rhat_n, r_an, w_n,
+                              s_elst, s_exch, s_ct, g_pol, fac)
+        tick("near_pairs")
+        kd = self.far_dtype
+        mf = self._far_model
+        at_f = at if kd == pd else {k: v.to(kd) for k, v in at.items()}
+        one = torch.ones(1, dtype=kd, device=z.device)
+        gf = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af, w_f,
+                              None, one, one, one, fac)
+        tick("far_pairs")
+        elst = gn["elst"] + gf["elst"]
+        exch = gn["exch"] + gf["exch"]
+        ct = gn["ct"] + gf["ct"]
+        nlh = gn["nlh"] + gf["nlh"]
+        disp = gn["disp"] + gf["disp"]
+        field = gn["field"] + gf["field"]
         q_p, mu_p, th_p = at["q"], at["mu"], at["th"]
-        R_b = R.to(pd) * ANG2BOHR
-        cell_b = None if cell is None else cell.to(pd) * ANG2BOHR
-        out: dict[str, Tensor] = {}
-
-        # electrostatics
-        if m.use_elst:
-            e_pair = m._block_elst(r_b, rhat, z, zf, ai, aj, s_elst, at["n_act"],
-                                   at["beta"], q_p, at["shell_M"], at["shell_T"],
-                                   at["shell_b"])
-            if self.pbc:
-                boys = ewald_boys_erf(r_b, self.elst_pme.alpha)
-                e_pair = e_pair - multipole_pair_energy(
-                    r_b, rhat, q_p[ai], mu_p[ai], th_p[ai], q_p[aj], mu_p[aj],
-                    th_p[aj], boys)
-            elst = (e_pair * w).sum()
-        else:
-            elst = R_b.new_zeros(())
-        tick("elst_real")
-
-        # exchange, CT, dispersion, ZBL
-        ex_p, ct_p, di_p, nlh_kcal = m._block_sr(
-            r_b, rhat, r_ang, z, zf, ai, aj, s_exch, s_ct, at["A"], at["B"],
-            at["D"], at["C"], at["eta_B"], at["vecs"], at["tens"],
-            at["alpha_iso"], at["eta"])
-        exch = (ex_p * w).sum()
-        ct = (ct_p * w).sum()
-        nlh = (nlh_kcal * w).sum()
-        if self.pbc and self.disp_pme is not None:
-            fac = self.disp_pme.factors(at["alpha_iso"].to(pd), at["eta"].to(pd))
-            di_p = di_p + self.disp_pme.real_space_correction(r_b, fac, ai, aj)
-        disp = (di_p * w).sum()
-        tick("sr_real")
-
-        # permanent field
-        if m.use_pol:
-            f_pair = m._block_pol_field(
-                r_b, rhat, z, zf, ai, aj, g_pol, at["beta_pol"], at["n_act"],
-                at["beta"], q_p, mu_p, th_p, at["shell_M"], at["shell_T"],
-                at["shell_b"])
-            if self.pbc:
-                f_i = multipole_pair_field(r_b, -rhat, q_p[aj], mu_p[aj], th_p[aj], boys)
-                f_j = multipole_pair_field(r_b, rhat, q_p[ai], mu_p[ai], th_p[ai], boys)
-                f_pair = f_pair - torch.stack([f_i, f_j], 1)
-            f_pair = f_pair * w[:, None, None]
-            field = (R_b.new_zeros(R_b.shape).index_add(0, ai, f_pair[:, 0])
-                     .index_add(0, aj, f_pair[:, 1]))
-        tick("field_real")
+        ai = torch.cat([ai_n, ai_f])
+        aj = torch.cat([aj_n, aj_f])
+        rhat = torch.cat([rhat_n, rhat_f])
+        l33 = torch.cat([gn["l33"], gf["l33"]])
+        l53 = torch.cat([gn["l53"], gf["l53"]])
 
         # reciprocal space
         state: SPMEState | None = None
@@ -586,13 +578,6 @@ class FF4PeriodicEnergy(nn.Module):
 
         # polarization: sparse real space + SPME dipole matvec, CG
         if m.use_pol:
-            bp = at["beta_pol"]
-            lam = physics._two(bp[ai], bp[aj], r_b, K.DIPOLE_T, m.kernel_mode)
-            l33, l53 = lam[:, 0], lam[:, 1]
-            if self.pbc:
-                e33, e53 = dipole_tensor_coeffs(r_b, boys)
-                l33, l53 = l33 - e33, l53 - e53
-            l33, l53 = l33 * w, l53 * w
             S = at["sqrt_alpha"]
             iso = not m.alpha_anisotropy
             s_iso = S[:, 0, 0]
@@ -634,6 +619,64 @@ class FF4PeriodicEnergy(nn.Module):
         out["dipole_au"] = (q_p.detach()[:, None] * R_b.detach()
                             + mu_p.detach() + p_ind).sum(0)
         tick("residual")
+        return out
+
+    def _pair_group(self, mv, at, at_k, ai, aj, r_b, rhat, r_ang, w,
+                    s_elst, s_exch, s_ct, g_pol, fac):
+        """Pair physics of one group.  Kernels run in ``mv.physics_dtype`` on
+        ``at_k``; Ewald subtractions, masks and reductions in float64 on ``at``."""
+        m = self.model
+        pd = m.physics_dtype
+        kd = mv.physics_dtype
+        z = self.z
+        zf_k = z.to(kd)
+        r_k, rhat_k, ra_k = r_b.to(kd), rhat.to(kd), r_ang.to(kd)
+        q_p, mu_p, th_p = at["q"], at["mu"], at["th"]
+        out = {}
+        boys = ewald_boys_erf(r_b, self.elst_pme.alpha) if self.pbc else None
+        if m.use_elst:
+            e = mv._block_elst(r_k, rhat_k, z, zf_k, ai, aj, s_elst, at_k["n_act"],
+                               at_k["beta"], at_k["q"], at_k["shell_M"],
+                               at_k["shell_T"], at_k["shell_b"]).to(pd)
+            if self.pbc:
+                e = e - multipole_pair_energy(r_b, rhat, q_p[ai], mu_p[ai], th_p[ai],
+                                              q_p[aj], mu_p[aj], th_p[aj], boys)
+            out["elst"] = (e * w).sum()
+        else:
+            out["elst"] = r_b.new_zeros(())
+        ex, ctp, di, nl = mv._block_sr(
+            r_k, rhat_k, ra_k, z, zf_k, ai, aj, s_exch, s_ct, at_k["A"], at_k["B"],
+            at_k["D"], at_k["C"], at_k["eta_B"], at_k["vecs"], at_k["tens"],
+            at_k["alpha_iso"], at_k["eta"])
+        di = di.to(pd)
+        if fac is not None:
+            di = di + self.disp_pme.real_space_correction(r_b, fac, ai, aj)
+        out["exch"] = (ex.to(pd) * w).sum()
+        out["ct"] = (ctp.to(pd) * w).sum()
+        out["nlh"] = (nl.to(pd) * w).sum()
+        out["disp"] = (di * w).sum()
+        if m.use_pol:
+            f = mv._block_pol_field(
+                r_k, rhat_k, z, zf_k, ai, aj, g_pol, at_k["beta_pol"], at_k["n_act"],
+                at_k["beta"], at_k["q"], at_k["mu"], at_k["th"], at_k["shell_M"],
+                at_k["shell_T"], at_k["shell_b"]).to(pd)
+            if self.pbc:
+                f_i = multipole_pair_field(r_b, -rhat, q_p[aj], mu_p[aj], th_p[aj], boys)
+                f_j = multipole_pair_field(r_b, rhat, q_p[ai], mu_p[ai], th_p[ai], boys)
+                f = f - torch.stack([f_i, f_j], 1)
+            f = f * w[:, None, None]
+            out["field"] = (r_b.new_zeros((z.shape[0], 3)).index_add(0, ai, f[:, 0])
+                            .index_add(0, aj, f[:, 1]))
+            bp = at_k["beta_pol"]
+            lam = physics._two(bp[ai], bp[aj], r_k, K.DIPOLE_T, mv.kernel_mode).to(pd)
+            l33, l53 = lam[:, 0], lam[:, 1]
+            if self.pbc:
+                e33, e53 = dipole_tensor_coeffs(r_b, boys)
+                l33, l53 = l33 - e33, l53 - e53
+            out["l33"], out["l53"] = l33 * w, l53 * w
+        else:
+            out["field"] = r_b.new_zeros((z.shape[0], 3))
+            out["l33"] = out["l53"] = r_b.new_zeros(r_b.shape)
         return out
 
     def _c8_tail(self, at, volume, pd):
@@ -697,11 +740,7 @@ class FF4PeriodicEnergy(nn.Module):
 
     def energy_ev_parts(self, R: Tensor, cell: Tensor | None, timer=None) -> dict:
         near, far, rebuilt = self.pairs.update(R, cell)
-        if (self._w_prev is None or not self.pol_warm_start
-                or self._w_prev.shape != R.shape):
-            w0 = torch.zeros_like(R, dtype=self.model.physics_dtype)
-        else:
-            w0 = self._w_prev
+        w0 = self._cg_guess(R)
         if timer is not None or self._compiled_core is None or not self._warm:
             with torch.backends.opt_einsum.flags(enabled=False):
                 c = self.components(R, cell, near, far, w0, timer=timer)
@@ -714,8 +753,25 @@ class FF4PeriodicEnergy(nn.Module):
             with torch.backends.opt_einsum.flags(enabled=False):
                 c = self._compiled_core(R, cell, near, far, w0)
         self._w_prev = c["w_star"]
+        if self.pol_warm_start:
+            self._w_hist = ([c["w_star"]] + self._w_hist)[: self.pol_predictor + 1]
         self.last_cg_rel_residual = c["cg_res"]
         return c
+
+    def _cg_guess(self, R: Tensor) -> Tensor:
+        """CG start: zeros (cold), the previous solution (``pol_predictor=0``),
+        or order-``m`` Lagrange extrapolation of the last ``m + 1`` solutions
+        (``sum_j (-1)^(j+1) binom(m+1, j) w_{n-j}``)."""
+        h = [w for w in self._w_hist if w.shape == R.shape]
+        if not self.pol_warm_start or not h:
+            return torch.zeros_like(R, dtype=self.model.physics_dtype)
+        m = min(self.pol_predictor, len(h) - 1)
+        if m == 0:
+            return h[0]
+        w = torch.zeros_like(h[0])
+        for j in range(1, m + 2):
+            w = w + ((-1) ** (j + 1) * math.comb(m + 1, j)) * h[j - 1]
+        return w
 
     def forward(self, positions_nm: Tensor, cell_nm: Tensor | None = None) -> Tensor:
         R = positions_nm.to(torch.float64) * NM2ANG
