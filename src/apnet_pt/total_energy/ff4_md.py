@@ -398,6 +398,7 @@ class FF4PeriodicEnergy(nn.Module):
         self._w_hist: list[Tensor] = []
         self.pol_predictor = int(pol_predictor)
         self._compiled_core = None
+        self._cudagraphs = False
         self._warm = False
         self.last_cg_rel_residual = torch.zeros(())
         self.elst_pme: MultipolePME | None = None
@@ -735,6 +736,7 @@ class FF4PeriodicEnergy(nn.Module):
         neighbor capacities only change on a capacity overflow).  Kernel tables
         are built by one eager call first."""
         opts = {"fullgraph": True, "dynamic": False, **options}
+        self._cudagraphs = opts.get("mode") in ("reduce-overhead", "max-autotune")
         self._compiled_core = torch.compile(self._core, **opts)
         return self
 
@@ -750,12 +752,16 @@ class FF4PeriodicEnergy(nn.Module):
             c["energy_ev"] = phys_kcal * EV_PER_KCAL + c["residual_ev"]
             self._warm = True
         else:
+            if self._cudagraphs:
+                torch.compiler.cudagraph_mark_step_begin()
             with torch.backends.opt_einsum.flags(enabled=False):
                 c = self._compiled_core(R, cell, near, far, w0)
-        self._w_prev = c["w_star"]
+        # copies: CUDA-graph (reduce-overhead) outputs are overwritten by the next replay
+        w = c["w_star"].detach().clone()
+        self._w_prev = w
         if self.pol_warm_start:
-            self._w_hist = ([c["w_star"]] + self._w_hist)[: self.pol_predictor + 1]
-        self.last_cg_rel_residual = c["cg_res"]
+            self._w_hist = ([w] + self._w_hist)[: self.pol_predictor + 1]
+        self.last_cg_rel_residual = c["cg_res"].detach().clone()
         return c
 
     def _cg_guess(self, R: Tensor) -> Tensor:
@@ -788,7 +794,7 @@ class FF4PeriodicEnergy(nn.Module):
         x = positions_nm.detach().to(device=dev, dtype=torch.float64).requires_grad_(True)
         e = self(x, None if cell_nm is None else cell_nm.to(dev))
         (g,) = torch.autograd.grad(e, x)
-        return e.detach(), -g
+        return e.detach().clone(), -g
 
 
 # -- OpenMM -------------------------------------------------------------------
