@@ -233,6 +233,7 @@ def test_engine_fast_paths_match_reference_paths():
                                 pol_cg_iters=60, pol_warm_start=False)
         eng.mirrored_trunk = fast
         eng.split_edge_linear = fast
+        eng.undirected_front = fast
         out[fast] = eng.energy_forces(pos)
     assert abs(float(out[True][0] - out[False][0])) < 1e-9
     assert float((out[True][1] - out[False][1]).abs().max()) < 1e-8
@@ -257,3 +258,22 @@ def test_checkpointed_far_chunks_match_one_group():
         assert eng.pairs.stats["n_far"] > 0
     assert abs(float(out[4][0] - out[1][0])) < 1e-9
     assert float((out[4][1] - out[1][1]).abs().max()) < 1e-8
+
+
+def test_undirected_front_matches_directed_periodic():
+    """Undirected trunk/adapter layers with periodic edge vectors reproduce the
+    directed paths (fp64, triclinic box, pairs across the boundary)."""
+    model = _model()
+    z, R, mol, mq = _cluster(8, seed=3)
+    cell = torch.tensor([[13.0, 0.0, 0.0], [1.0, 12.5, 0.0], [-0.8, 0.6, 13.5]],
+                        dtype=torch.float64)
+    R = torch.as_tensor(R) + cell.sum(0) / 2
+    out = {}
+    for und in (True, False):
+        eng = FF4PeriodicEnergy(model, z, mol, mq, cell_nm=cell / 10, r_cut=6.0,
+                                skin=0.6, accuracy=1e-7, pol_cg_iters=60,
+                                pol_warm_start=False)
+        eng.undirected_front = und
+        out[und] = eng.energy_forces(R / 10, cell / 10)
+    assert abs(float(out[True][0] - out[False][0])) < 1e-9
+    assert float((out[True][1] - out[False][1]).abs().max()) < 1e-8

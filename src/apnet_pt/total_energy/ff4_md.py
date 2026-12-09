@@ -434,6 +434,9 @@ class FF4PeriodicEnergy(nn.Module):
         self.mirrored_trunk = True
         # first edge-MLP layers of the topology head / adapter split per node
         self.split_edge_linear = True
+        # trunk and adapter layers on undirected near pairs (ff4-full 32939870
+        # forward_undirected): symmetric edge work once per pair, no 2E concat
+        self.undirected_front = True
         # far pairs evaluated in this many checkpointed slices (memory for large
         # boxes; 1 = one group, no recompute)
         self.far_chunks = int(far_chunks)
@@ -521,7 +524,7 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
                "near_dtype": str(self.near_dtype), "far_chunks": self.far_chunks,
-               "cuda_graph": self.cuda_graph,
+               "cuda_graph": self.cuda_graph, "undirected_front": self.undirected_front,
                "checkpoint_front": self.checkpoint_front, "n_graph_captures": self.n_graph_captures,
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
@@ -734,10 +737,15 @@ class FF4PeriodicEnergy(nn.Module):
             num_unp = (z_sum - uq.round().long()) & 1
             q_trunk = torch.zeros_like(uq)
         R_td = R.to(td)
-        x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
-                                       edge_vec=torch.cat([d_n_t, -d_n_t]),
-                                       mirrored_edges=self.mirrored_trunk,
-                                       checkpoint_layers=self.checkpoint_front)
+        if self.undirected_front:
+            x, ev, q_so3lr = m.so3lr_trunk.forward_undirected(
+                z, R_td, ai_n, aj_n, unit, q_trunk, num_unp, edge_vec_u=d_n_t,
+                checkpoint_layers=self.checkpoint_front)
+        else:
+            x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
+                                           edge_vec=torch.cat([d_n_t, -d_n_t]),
+                                           mirrored_edges=self.mirrored_trunk,
+                                           checkpoint_layers=self.checkpoint_front)
         tick("trunk")
 
         U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
@@ -761,7 +769,13 @@ class FF4PeriodicEnergy(nn.Module):
         rt_e = torch.cat([rt_u, -rt_u])
         h, u, Q_ten = m.adapter.project(x, ev, U=U_ev, T=T_ev)
         for layer in m.adapter.layers:
-            if self.checkpoint_front:
+            if self.undirected_front:
+                fwd = layer.forward_undirected
+                h, u, Q_ten = (checkpoint(fwd, h, u, Q_ten, ai_n, aj_n, rt_u, rbf_u, ew_u,
+                                          use_reentrant=False)
+                               if self.checkpoint_front else
+                               fwd(h, u, Q_ten, ai_n, aj_n, rt_u, rbf_u, ew_u))
+            elif self.checkpoint_front:
                 h, u, Q_ten = checkpoint(layer, h, u, Q_ten, src, dst, rt_e, rbf_e,
                                          edge_w, split_linear=self.split_edge_linear,
                                          use_reentrant=False)

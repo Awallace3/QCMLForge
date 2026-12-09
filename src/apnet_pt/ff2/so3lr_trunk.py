@@ -740,15 +740,21 @@ class SO3LRTrunk(nn.Module):
         *,
         x0: Tensor | None = None,
         use_charge_embed: bool = True,
+        edge_vec_u: Tensor | None = None,
+        checkpoint_layers: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``.
+
+        ``edge_vec_u`` (optional) gives ``r_j - r_i`` per pair, e.g. with
+        periodic image shifts; ``checkpoint_layers`` recomputes each layer in
+        backward (memory for large systems).
 
         Mathematically identical to :meth:`forward` with directed edges
         ``[cat(i_u, j_u), cat(j_u, i_u)]``, evaluating distance geometry,
         Bernstein RBF, spherical harmonics, and all radial/spherical attention
         filter MLPs once per undirected pair (2x fewer edge FLOPs/memory).
         """
-        r_u = R[j_u] - R[i_u]
+        r_u = R[j_u] - R[i_u] if edge_vec_u is None else edge_vec_u.to(R.dtype)
         r2 = (r_u * r_u).sum(dim=-1)
         nonzero = r2 > 0.0
         d_safe = torch.sqrt(torch.where(nonzero, r2, torch.ones_like(r2)))
@@ -774,7 +780,12 @@ class SO3LRTrunk(nn.Module):
 
         for n, layer in enumerate(self.layers):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
-            x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
+            if checkpoint_layers:
+                x, ev = torch.utils.checkpoint.checkpoint(
+                    layer.forward_undirected, x, ev, rbf_u, ylm_u, cut_u, i_u, j_u,
+                    use_reentrant=False)
+            else:
+                x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
 
         q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q
