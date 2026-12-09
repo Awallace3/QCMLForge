@@ -303,7 +303,8 @@ class NearFarPairs:
                 return cap
             if not first:
                 self.n_regrows += 1
-            return int(math.ceil(n * cf)) + 8
+            # relative fluctuation ~ 1/sqrt(n): small boxes need a wider margin
+            return int(math.ceil(n * cf + 4.0 * math.sqrt(n))) + 8
 
         self.near_cap = grow(n_near, self.near_cap)
         if self.r_outer is None:
