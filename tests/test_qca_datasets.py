@@ -80,17 +80,18 @@ def test_dft_lifecycle_energy_and_gradient():
             molecule=entry.molecule,
         )
 
-    ds, df = _run(qd.dft_singlepoint_example, make_record)
-    assert [e.name for e in ds.entries] == ["ALA-ALA-c00", "ALA-ALA-c01"]
-    assert {s.driver for s in ds.specifications.values()} == {"energy", "gradient"}
-    assert all(e.molecule.get_molecular_formula() == "C9H17N3O3" for e in ds.entries)
-    assert len(df) == 4 and set(df["natoms"]) == {32}
+    ds, df = _run(qd.dft_singlepoint_example, make_record, basis="sto-3g")
+    assert [e.name for e in ds.entries] == ["water_dimer", "benzene"]
+    assert sorted(ds.specifications) == ["pbe0/sto-3g MBIS", "pbe0/sto-3g grad"]
+    assert {s.basis for s in ds.specifications.values()} == {"sto-3g"}
+    assert ds.submitted_specs == list(ds.specifications)
+    assert len(df) == 4
     is_grad = df["gradient"].notna()
     grad = df[is_grad]
-    assert all(g.shape == (32, 3) for g in grad["gradient"])
+    assert all(g.shape == (n, 3) for g, n in zip(grad["gradient"], grad["natoms"]))
     assert grad["mbis_charges"].isna().all()
     energy = df[~is_grad]
-    assert all(len(q) == 32 for q in energy["mbis_charges"])
+    assert [len(q) for q in energy["mbis_charges"]] == [6, 12]
 
 
 def test_saptdft_lifecycle_components_in_kcal():
@@ -105,18 +106,32 @@ def test_saptdft_lifecycle_components_in_kcal():
     (spec,) = ds.specifications.values()
     assert spec.method == "sapt(dft)-d4(i)"
     assert spec.keywords["USE_CUEST"] is True
+    assert spec.keywords["SAPT_DFT_INDUCTION_TYPE"] == "CPKS"
     for entry in ds.entries:
-        assert list(entry.molecule.fragment_charges) == [0.0, 0.0]
-        assert len(entry.molecule.symbols) == 38
+        assert len(entry.molecule.fragments) == 2
     assert len(df) == 2
     for term, value in terms.items():
         assert df[term].tolist() == pytest.approx([value * H2KCAL] * 2)
     assert df["grac_shift_a"].tolist() == [0.078, 0.078]
 
 
+def test_saptdft_stock_psi4_drops_group_keywords():
+    ds, _ = _run(
+        qd.saptdft_singlepoint_example,
+        lambda entry, spec: None,
+        basis="sto-3g",
+        group_psi4=False,
+    )
+    ((name, spec),) = ds.specifications.items()
+    assert name == "saptdft_dhf/sto-3g" and spec.method == "sapt(dft)"
+    group_only = {"USE_CUEST", "SAPT_DFT_INDUCTION_TYPE", "SAPT_DFT_USE_EINSUMS"}
+    assert not group_only & set(spec.keywords)
+    assert spec.keywords["SAPT_DFT_GRAC_COMPUTE"] == "ITERATIVE"
+
+
 def test_manybody_lifecycle_reads_cp_ie():
     def make_record(entry, spec):
-        ie = -0.0073 if entry.name.endswith("0.90") else -0.0078
+        ie = -0.0073 if entry.name == "water_dimer" else -0.0078
         return SimpleNamespace(
             properties={"results": {"cp_corrected_interaction_energy": ie}}
         )
@@ -127,15 +142,41 @@ def test_manybody_lifecycle_reads_cp_ie():
     assert spec.program == "qcmanybody"
     assert [b.value for b in spec.bsse_correction] == ["cp"]
     assert spec.levels[1].keywords["guess"] == "SAD"
-    for entry in ds.entries:
-        assert entry.initial_molecule.get_molecular_formula() == "H4O2"
-        assert len(entry.initial_molecule.fragments) == 2
+    formulas = [e.initial_molecule.get_molecular_formula() for e in ds.entries]
+    assert formulas == ["H4O2", "H6N2"]
+    assert all(len(e.initial_molecule.fragments) == 2 for e in ds.entries)
     assert df["cp_ie"].tolist() == pytest.approx([-0.0073 * H2KCAL, -0.0078 * H2KCAL])
-    assert df["benchmark"].tolist() == [-4.57, -4.88]
 
 
 def test_manybody_before_completion_returns_empty_frame():
     _, df = _run(qd.manybody_ie_example, lambda entry, spec: None)
+    assert df.empty
+
+
+def test_qmmm_default_systems_ghosts_and_tip3p_field():
+    ds, df = _run(
+        qd.qmmm_example, lambda entry, spec: None, basis="sto-3g", group_psi4=False
+    )
+    entries = {e.name: e for e in ds.entries}
+    assert sorted(entries) == sorted(
+        f"{s}-{r}"
+        for s in ("water_dimer", "benzene_dimer")
+        for r in ("cx", "lig", "prot")
+    )
+    cx, lig, prot = (entries[f"water_dimer-{r}"] for r in ("cx", "lig", "prot"))
+    assert list(lig.molecule.real) == [True] * 3 + [False] * 3
+    assert list(prot.molecule.real) == [False] * 3 + [True] * 3
+    for entry in (cx, lig, prot):  # same frame as the complex, kept fixed
+        np.testing.assert_allclose(entry.molecule.geometry, cx.molecule.geometry)
+        assert entry.molecule.fix_com and entry.molecule.fix_orientation
+    potentials = cx.additional_keywords["function_kwargs"]["external_potentials"]
+    field = np.array(potentials["B"])
+    np.testing.assert_allclose(field[:, 0], [-0.834, 0.417, 0.417])
+    # MM oxygen 4.200625 A along x, stored in bohr like the QM geometry
+    assert field[0, 1] == pytest.approx(4.200625 / 0.52917721067, rel=1e-6)
+    assert lig.additional_keywords == {}
+    (spec_name, spec), = ds.specifications.items()
+    assert spec_name == "b3lyp/sto-3g/qmmm" and "USE_CUEST" not in spec.keywords
     assert df.empty
 
 

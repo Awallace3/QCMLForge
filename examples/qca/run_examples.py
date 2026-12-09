@@ -1,20 +1,23 @@
 """Run the qcmlforge.qca_datasets examples against a QCFractal server.
 
-Throwaway local server (FractalSnowflake: its own PostgreSQL plus two
-compute workers in this process; everything is deleted on exit):
+Throwaway local server (FractalSnowflake: its own PostgreSQL plus compute
+workers in this process; everything is deleted on exit). STO-3G with
+stock-psi4 settings finishes in a minute or two:
 
-    python examples/qca/run_examples.py --snowflake dft manybody
+    python examples/qca/run_examples.py --snowflake --basis sto-3g --stock-psi4 \
+        dft saptdft manybody qmmm
 
 Existing server (QCF_URL, QCF_USERNAME, QCF_PASSWORD in the environment).
 This submits and prints the status table; run the same command again after
 the compute managers finish to collect the DataFrames:
 
-    python examples/qca/run_examples.py dft manybody saptdft --tag my_tag
-    python examples/qca/run_examples.py qmmm --tag my_gpu_tag \
+    python examples/qca/run_examples.py dft manybody --tag my_cpu_tag
+    python examples/qca/run_examples.py saptdft qmmm --tag my_gpu_tag
+    python examples/qca/run_examples.py cdk2 --tag my_gpu_tag \
         --cdk2-systems path/to/systems/cdk2_0000 path/to/systems/cdk2_0001
 
-`saptdft` and `qmmm` request cuEST (USE_CUEST) and need a cuEST-enabled psi4
-on a GPU worker; `dft` and `manybody` run on stock conda-forge psi4.
+Without --stock-psi4, `saptdft`, `qmmm` and `cdk2` request cuEST and the
+group-only SAPT keywords, so they need the group's psi4 build on a GPU worker.
 """
 
 import argparse
@@ -28,13 +31,15 @@ EXAMPLES = {
     "dft": qd.dft_singlepoint_example,
     "saptdft": qd.saptdft_singlepoint_example,
     "manybody": qd.manybody_ie_example,
-    "qmmm": qd.cdk2_qmmm_example,
+    "qmmm": qd.qmmm_example,
+    "cdk2": qd.cdk2_qmmm_example,
 }
+GROUP_PSI4 = {"saptdft", "qmmm", "cdk2"}  # examples taking `group_psi4`
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("examples", nargs="+", choices=sorted(EXAMPLES))
+    parser.add_argument("examples", nargs="+", choices=list(EXAMPLES))
     parser.add_argument(
         "--snowflake",
         action="store_true",
@@ -42,13 +47,21 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--tag", default="*", help="compute tag for submissions")
     parser.add_argument(
+        "--basis", help="override every example's basis set, e.g. sto-3g"
+    )
+    parser.add_argument(
+        "--stock-psi4",
+        action="store_true",
+        help="no cuEST or group-only SAPT keywords (group_psi4=False)",
+    )
+    parser.add_argument(
         "--cdk2-systems",
         nargs="+",
         default=[],
-        help="SPARCLE-QC system directories holding qca.json (qmmm only)",
+        help="SPARCLE-QC system directories holding qca.json (cdk2 only)",
     )
     parser.add_argument(
-        "--workers", type=int, default=2, help="snowflake compute workers"
+        "--workers", type=int, default=8, help="snowflake compute workers"
     )
     return parser.parse_args()
 
@@ -58,9 +71,13 @@ def run(client, args: argparse.Namespace) -> dict:
     frames = {}
     for name in args.examples:
         kwargs = {"tag": args.tag}
-        if name == "qmmm":
+        if args.basis:
+            kwargs["basis"] = args.basis
+        if name in GROUP_PSI4:
+            kwargs["group_psi4"] = not args.stock_psi4
+        if name == "cdk2":
             if not args.cdk2_systems:
-                raise SystemExit("qmmm needs --cdk2-systems")
+                raise SystemExit("cdk2 needs --cdk2-systems")
             kwargs["system_dirs"] = args.cdk2_systems
         print(f"\n### {name}")
         frames[name] = EXAMPLES[name](client, **kwargs)
@@ -73,7 +90,10 @@ def main() -> None:
     if args.snowflake:
         from qcfractal.snowflake import FractalSnowflake
 
-        snowflake = FractalSnowflake(compute_workers=args.workers)
+        # Services (manybody records) iterate every second instead of 10.
+        snowflake = FractalSnowflake(
+            compute_workers=args.workers, extra_config={"service_frequency": 1}
+        )
         client = snowflake.client()
         run(client, args)  # first pass: build datasets and submit
         print("\nwaiting for the snowflake workers ...")

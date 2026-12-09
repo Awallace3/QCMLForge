@@ -77,24 +77,24 @@ demonstrates a complete workflow of using QCArchive to generate QM data and
 then training AP-Net models with QCMLForge.
 
 ## QCArchive dataset examples
-`qcmlforge.qca_datasets` has four worked QCArchive examples, two entries each.
-Each one creates a dataset, submits it, checks its status, and collects the
-results into a pandas DataFrame:
+`qcmlforge.qca_datasets` has worked QCArchive examples on small S22 dimers:
 
-- DFT energies, gradients, and MBIS charges
+- PBE0 energies, gradients, and MBIS charges
 - SAPT(DFT)
-- supermolecular counterpoise interaction energies with qcmanybody
-- CDK2 QM/MM interaction energies with MM point charges
+- qcmanybody counterpoise interaction energies
+- QM/MM interaction energies, with a CDK2 protein-ligand variant
 
-[`examples/qca/`](examples/qca/README.md) covers the conda env and a runner
-script. The script works against a throwaway local server
-(`--snowflake`) or an existing one. The README there also explains the
-version, spec, compute-tag, and resource details:
+Each example takes a dataset through creation, submission, a status check,
+and collection into a pandas DataFrame. The specifications are copied from
+the group's production datasets. See
+[`examples/qca/`](examples/qca/README.md) for the conda env, a runner script,
+and the subtleties. An end-to-end STO-3G test on a throwaway local server
+runs in about 50 s:
 
 ```bash
 conda env create -f examples/qca/environment.yml && conda activate qcml-qca
 pip install --no-deps -e .
-python examples/qca/run_examples.py --snowflake dft manybody
+python -m pytest tests/test_qca_examples_snowflake.py
 ```
 
 ## Inference
