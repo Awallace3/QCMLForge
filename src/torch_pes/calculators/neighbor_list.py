@@ -103,6 +103,9 @@ def _build_allpairs_nonperiodic(
     return ai, aj, shift
 
 
+_MINIMAGE_MAX_N = 4096
+
+
 def _build_minimage_periodic(
     positions: Tensor,
     cell: Tensor,
@@ -216,8 +219,14 @@ def _build_cell_list(
         inv_cell = torch.linalg.inv(cell)
         heights = 1.0 / torch.linalg.norm(inv_cell, dim=0)
         nc = [int(math.floor(float(h) / r_list)) for h in heights]
+        # One minimum-image pass beats the cell list (~11 ms per rebuild at
+        # 2k atoms) whenever it is exact; its O(N^2) temporaries cap it at
+        # 4096 atoms once a cell list is an option, 8192 when it is not.
+        minimage_ok = float(heights.min()) > 2.0 * r_list
+        if minimage_ok and n <= _MINIMAGE_MAX_N:
+            return _build_minimage_periodic(positions, cell, r_list)
         if min(nc) < 3:
-            if float(heights.min()) > 2.0 * r_list and n <= 8192:
+            if minimage_ok and n <= 8192:
                 return _build_minimage_periodic(positions, cell, r_list)
             return _build_allpairs_periodic(positions, cell, r_list)
         frac = positions @ inv_cell

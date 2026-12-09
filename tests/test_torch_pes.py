@@ -1043,6 +1043,27 @@ def test_ff2_fast_paths_exact_equivalence():
 
 
 
+def test_periodic_cell_list_matches_minimage(monkeypatch):
+    """The cell-list path still runs above _MINIMAGE_MAX_N atoms; force it at
+    small N and check it against the minimum-image pass."""
+    import torch_pes.calculators.neighbor_list as nlmod
+
+    gen = torch.Generator().manual_seed(7)
+    cell = torch.tensor(
+        [[30.0, 1.2, 0.0], [0.6, 29.0, 0.9], [0.4, -0.5, 31.0]], dtype=F64
+    )
+    pos = (torch.rand(400, 3, generator=gen, dtype=F64) * 1.4 - 0.2) @ cell
+    ref = nlmod._build_minimage_periodic(pos, cell, 7.25)
+    monkeypatch.setattr(nlmod, "_MINIMAGE_MAX_N", 0)
+    got = nlmod._build_cell_list(pos, cell, 7.25)
+
+    def dists(t):
+        ai, aj, sh = t
+        return torch.linalg.norm(pos[aj] - pos[ai] + sh @ cell, dim=-1).sort().values
+
+    assert got[0].shape == ref[0].shape
+    assert torch.allclose(dists(got), dists(ref), atol=1e-12)
+
 
 @pytest.mark.parametrize("seed", [0, 1])
 def test_minimage_periodic_list_matches_image_enumeration(seed):
