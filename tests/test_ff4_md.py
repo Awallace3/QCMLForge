@@ -239,8 +239,9 @@ def test_engine_fast_paths_match_reference_paths():
 
 
 def test_checkpointed_far_chunks_match_one_group():
-    """far_chunks > 1 (checkpointed slices of the far-pair group) gives the same
-    energy and forces as one group (fp64, triclinic box with far pairs)."""
+    """far_chunks > 1 (checkpointed slices of the far-pair group) and
+    checkpoint_front (recomputed trunk/topology/adapter) give the same energy and
+    forces as the plain path (fp64, triclinic box with far pairs)."""
     model = _model()
     z, R, mol, mq = _cluster(8, seed=3)
     cell = torch.tensor([[17.0, 0.0, 0.0], [1.0, 16.5, 0.0], [-0.8, 0.6, 17.5]],
@@ -250,7 +251,8 @@ def test_checkpointed_far_chunks_match_one_group():
     for k in (1, 4):
         eng = FF4PeriodicEnergy(model, z, mol, mq, cell_nm=cell / 10, r_cut=8.0,
                                 skin=0.6, accuracy=1e-7, pol_cg_iters=60,
-                                pol_warm_start=False, far_chunks=k)
+                                pol_warm_start=False, far_chunks=k,
+                                checkpoint_front=k > 1)
         out[k] = eng.energy_forces(R / 10, cell / 10)
         assert eng.pairs.stats["n_far"] > 0
     assert abs(float(out[4][0] - out[1][0])) < 1e-9

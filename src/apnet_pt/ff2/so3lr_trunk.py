@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.utils.checkpoint
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -524,6 +525,7 @@ class SO3LRTrunk(nn.Module):
         num_unpaired_electrons: Tensor | None = None,
         edge_vec: Tensor | None = None,
         mirrored_edges: bool = False,
+        checkpoint_layers: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -593,7 +595,13 @@ class SO3LRTrunk(nn.Module):
 
         for n, layer in enumerate(self.layers):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
-            x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst, mirrored=mirrored_edges)
+            if checkpoint_layers:  # keep only layer inputs; recompute in backward
+                x, ev = torch.utils.checkpoint.checkpoint(
+                    layer, x, ev, rbf_ij, ylm_ij, cut, src, dst,
+                    mirrored=mirrored_edges, use_reentrant=False)
+            else:
+                x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst,
+                              mirrored=mirrored_edges)
 
         q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q

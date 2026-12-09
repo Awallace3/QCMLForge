@@ -41,6 +41,7 @@ continuous structures: dimers/clusters were one unit).  QEq is closed form
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import math
 from pathlib import Path
@@ -48,6 +49,7 @@ from typing import Sequence
 
 import torch
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from torch_pes.calculators.dispersion_pme import (DispersionPME,
                                                   homogeneous_tail_correction)
@@ -412,6 +414,7 @@ class FF4PeriodicEnergy(nn.Module):
         pol_predictor: int = 0,
         far_chunks: int = 1,
         cuda_graph: bool = False,
+        checkpoint_front: bool = False,
         r_outer: float | None = None,
         outer_width: float = 1.0,
     ):
@@ -438,6 +441,9 @@ class FF4PeriodicEnergy(nn.Module):
         # graph; pair buffers are capacity-padded, so the graph is re-captured
         # only when a capacity (and thus the compiled graph) changes
         self.cuda_graph = bool(cuda_graph)
+        # recompute trunk layers, topology head and adapter layers in backward
+        # (memory for large boxes)
+        self.checkpoint_front = bool(checkpoint_front)
         self._graph = None
         self._graph_key = None
         self.n_graph_captures = 0
@@ -515,7 +521,8 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
                "near_dtype": str(self.near_dtype), "far_chunks": self.far_chunks,
-               "cuda_graph": self.cuda_graph, "n_graph_captures": self.n_graph_captures,
+               "cuda_graph": self.cuda_graph,
+               "checkpoint_front": self.checkpoint_front, "n_graph_captures": self.n_graph_captures,
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
         if self.elst_pme is not None:
@@ -729,7 +736,8 @@ class FF4PeriodicEnergy(nn.Module):
         R_td = R.to(td)
         x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
                                        edge_vec=torch.cat([d_n_t, -d_n_t]),
-                                       mirrored_edges=self.mirrored_trunk)
+                                       mirrored_edges=self.mirrored_trunk,
+                                       checkpoint_layers=self.checkpoint_front)
         tick("trunk")
 
         U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
@@ -738,9 +746,13 @@ class FF4PeriodicEnergy(nn.Module):
         r_u = torch.sqrt(r2_u + 1e-30)
         rt_len_u = torch.sqrt(r2_u + EPS_R**2)
         rt_u = d_n_t / rt_len_u[:, None]
-        _, topo_p = m.topo_head(x, ev, R_td, ai_n, aj_n, U=U_ev, T=T_ev,
-                                rt_len=rt_len_u, rt=rt_u,
-                                split_linear=self.split_edge_linear)
+        topo = functools.partial(m.topo_head, U=U_ev, T=T_ev,
+                                 split_linear=self.split_edge_linear)
+        if self.checkpoint_front:
+            _, topo_p = checkpoint(topo, x, ev, R_td, ai_n, aj_n, rt_len=rt_len_u,
+                                   rt=rt_u, use_reentrant=False)
+        else:
+            _, topo_p = topo(x, ev, R_td, ai_n, aj_n, rt_len=rt_len_u, rt=rt_u)
         fc_u = f_cut(r_u, m.r_cut_topo)
         rbf_u = m.adapter.rbf(rt_len_u)
         ew_u = fc_u * (topo_p * w_msg[None, :]).sum(-1)
@@ -749,8 +761,13 @@ class FF4PeriodicEnergy(nn.Module):
         rt_e = torch.cat([rt_u, -rt_u])
         h, u, Q_ten = m.adapter.project(x, ev, U=U_ev, T=T_ev)
         for layer in m.adapter.layers:
-            h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_w,
-                                split_linear=self.split_edge_linear)
+            if self.checkpoint_front:
+                h, u, Q_ten = checkpoint(layer, h, u, Q_ten, src, dst, rt_e, rbf_e,
+                                         edge_w, split_linear=self.split_edge_linear,
+                                         use_reentrant=False)
+            else:
+                h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_w,
+                                    split_linear=self.split_edge_linear)
         cn = torch.zeros(z.shape[0], dtype=pd, device=z.device).index_add(
             0, src, edge_w.to(pd))
         q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr)
@@ -765,7 +782,6 @@ class FF4PeriodicEnergy(nn.Module):
         slices, each under activation checkpointing: only the slice inputs are
         saved, and the backward recomputes one slice at a time.  Same result;
         peak memory of the group / ``far_chunks`` for one extra forward."""
-        from torch.utils.checkpoint import checkpoint
 
         keys = self._GROUP_KEYS
 
