@@ -224,7 +224,8 @@ tests/dataset_data/ap2_fused_ensemble_test.pt
 TASKS.md
 agent_scratch
 scratch
-examples
+examples/*
+!examples/qca/
 mpi_train.sh
 logs
 /*.md
