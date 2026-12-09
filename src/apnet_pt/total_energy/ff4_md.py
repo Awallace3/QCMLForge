@@ -304,7 +304,10 @@ class NearFarPairs:
             if not first:
                 self.n_regrows += 1
             # relative fluctuation ~ 1/sqrt(n): small boxes need a wider margin
-            return int(math.ceil(n * cf + 4.0 * math.sqrt(n))) + 8
+            # rounded to a multiple of 32: aligned rows for vectorized kernels
+            # (Inductor's Triton GEMM templates fault on misaligned shapes)
+            c = int(math.ceil(n * cf + 4.0 * math.sqrt(n))) + 8
+            return -(-c // 32) * 32
 
         self.near_cap = grow(n_near, self.near_cap)
         if self.r_outer is None:
