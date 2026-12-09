@@ -326,13 +326,15 @@ def manybody_ie_example(
 def cdk2_qmmm_example(
     client: PortalClient,
     system_dirs: Iterable[Union[str, Path]],
-    dataset_name: str = "Example: CDK2 QM/MM B3LYP/aDZ",
+    dataset_name: str = "Example: CDK2 QM/MM B3LYP/aDZ (1-residue QM)",
     tag: str = "*",
 ) -> pd.DataFrame:
     """B3LYP/aDZ QM/MM interaction energies for CDK2 SPARCLE-QC systems.
 
     Pass two SPARCLE-QC system directories holding ``qca.json`` (e.g.
-    ``shared/systems/cdk2_0000`` and ``cdk2_0001``). Each system becomes three
+    ``systems/cdk2_0000`` and ``cdk2_0001``). The example systems use a 1.8 A
+    QM cutoff, so the QM protein is one residue (GLU 83 plus caps, 17 atoms)
+    and the remaining protein is MM point charges. Each system becomes three
     singlepoint entries that share the complex geometry; ghost atoms give
     every one the full counterpoise basis:
 

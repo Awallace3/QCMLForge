@@ -8,9 +8,7 @@ import pytest
 from qcmlforge import qca_datasets as qd
 
 H2KCAL = qd.HARTREE_TO_KCALMOL
-CDK2_SYSTEMS = Path.home() / (
-    "gits/psi4__worktrees/saptdft-cuest/.pi/d4i-nov20/shared/systems"
-)
+CDK2_SYSTEMS = Path.home() / "projects/lilly/example-fsapt-psi4/cdk2_qm1res/systems"
 
 
 class FakeDataset:
@@ -206,3 +204,4 @@ def test_qmmm_real_cdk2_systems_build():
     cx = ds.entries[0]
     rows = cx.additional_keywords["function_kwargs"]["external_potentials"]["B"]
     assert len(rows) > 1000 and all(len(row) == 4 for row in rows)
+    assert sum(cx.molecule.real) == 45 + 17  # ligand + one QM residue
