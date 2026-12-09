@@ -1042,3 +1042,33 @@ def test_ff2_fast_paths_exact_equivalence():
 
 
 
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_minimage_periodic_list_matches_image_enumeration(seed):
+    """One minimum-image pass equals the image-enumerated list when every box
+    height exceeds 2 r_list (skewed triclinic cell, atoms outside the box)."""
+    from torch_pes.calculators import neighbor_list as nl
+
+    g = torch.Generator().manual_seed(seed)
+    cell = torch.tensor([[21.0, 0.0, 0.0], [5.5, 20.0, 0.0], [-4.0, 3.5, 22.0]],
+                        dtype=torch.float64)
+    pos = (torch.rand(300, 3, generator=g, dtype=torch.float64) * 1.6 - 0.3) @ cell
+    r_list = 8.5
+    heights = 1.0 / torch.linalg.norm(torch.linalg.inv(cell), dim=0)
+    assert float(heights.min()) > 2 * r_list
+
+    def canon(ai, aj, sh):
+        d = pos[aj] - pos[ai] + sh @ cell
+        flip = ai > aj
+        a = torch.where(flip, aj, ai)
+        b = torch.where(flip, ai, aj)
+        d = torch.where(flip[:, None], -d, d)
+        key = sorted(zip(a.tolist(), b.tolist(), torch.round(d * 1e6).long().tolist()),
+                     key=lambda t: (t[0], t[1], t[2]))
+        return key
+
+    ref = canon(*nl._build_allpairs_periodic(pos, cell, r_list))
+    new = canon(*nl._build_minimage_periodic(pos, cell, r_list))
+    assert len(ref) > 1000
+    assert new == ref

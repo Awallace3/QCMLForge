@@ -103,6 +103,31 @@ def _build_allpairs_nonperiodic(
     return ai, aj, shift
 
 
+def _build_minimage_periodic(
+    positions: Tensor,
+    cell: Tensor,
+    r_list: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Half-list by one minimum-image pass over all i < j, exact when every
+    box height exceeds ``2 r_list`` (any triclinic cell): a vector shorter than
+    ``r_list <= h_a / 2`` has fractional components ``|d . b*_a| <= |d| / h_a
+    < 1/2``, so rounding the fractional difference finds its unique image.
+    One pass and one sync instead of 14 image passes over all N^2 pairs."""
+    n = positions.shape[0]
+    inv_cell = torch.linalg.inv(cell)
+    frac = positions @ inv_cell
+    wrap = torch.floor(frac)
+    frac_w = frac - wrap
+    ii, jj = torch.triu_indices(n, n, offset=1, device=positions.device)
+    df = frac_w[jj] - frac_w[ii]
+    k = torch.round(df)
+    d = (df - k) @ cell
+    keep = (d * d).sum(dim=-1) < r_list * r_list
+    pi, pj = ii[keep], jj[keep]
+    sh = wrap[pi] - wrap[pj] - k[keep]
+    return pi, pj, sh
+
+
 def _build_allpairs_periodic(
     positions: Tensor,
     cell: Tensor,
@@ -192,6 +217,8 @@ def _build_cell_list(
         heights = 1.0 / torch.linalg.norm(inv_cell, dim=0)
         nc = [int(math.floor(float(h) / r_list)) for h in heights]
         if min(nc) < 3:
+            if float(heights.min()) > 2.0 * r_list and n <= 8192:
+                return _build_minimage_periodic(positions, cell, r_list)
             return _build_allpairs_periodic(positions, cell, r_list)
         frac = positions @ inv_cell
         wrap = torch.floor(frac)
