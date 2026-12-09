@@ -372,20 +372,22 @@ def cdk2_qmmm_example(
             )
     ds.add_entries(entries)
 
-    # 2. Specification: the SPARCLE-QC psi4 inputs' settings.
+    # 2. Specification: the SPARCLE-QC psi4 inputs' settings, with the DF J/K
+    #    builds on the GPU through cuEST (needs a cuEST-enabled psi4 worker).
+    spec_name = "b3lyp/aug-cc-pvdz/qmmm/cuest"
     ds.add_specification(
-        "b3lyp/aug-cc-pvdz/qmmm",
+        spec_name,
         QCSpecification(
             program="psi4",
             driver="energy",
             method="b3lyp",
             basis="aug-cc-pvdz",
-            keywords={"freeze_core": "true", "scf_type": "df"},
+            keywords={"USE_CUEST": True, "freeze_core": "true", "scf_type": "df"},
         ),
     )
 
     # 3. Submit and check progress.
-    ds.submit(tag=tag)
+    ds.submit(specification_names=[spec_name], tag=tag)
     print(ds.status_table())
 
     # 4. Records run asynchronously on the compute managers. Re-run
@@ -395,7 +397,9 @@ def cdk2_qmmm_example(
     # 5. Collect finished records into one row per system with all three.
     energies = {
         entry_name: record.properties["return_energy"]
-        for entry_name, _, record in ds.iterate_records(status="complete")
+        for entry_name, _, record in ds.iterate_records(
+            specification_names=[spec_name], status="complete"
+        )
     }
     df = pd.DataFrame(
         [

@@ -28,17 +28,20 @@ class FakeDataset:
     def add_specification(self, name, specification):
         self.specifications[name] = specification
 
-    def submit(self, tag):
+    def submit(self, tag, specification_names=None):
         self.tag = tag
+        self.submitted_specs = specification_names
 
     def status_table(self):
         self.status_checked = True
         return "status table"
 
-    def iterate_records(self, status):
+    def iterate_records(self, status, specification_names=None):
         assert status == "complete"
         for entry in self.entries:
             for name, spec in self.specifications.items():
+                if specification_names and name not in specification_names:
+                    continue
                 record = self.make_record(entry, spec)
                 if record is not None:
                     yield entry.name, name, record
@@ -182,6 +185,9 @@ def test_qmmm_lifecycle_field_placement_and_ie(tmp_path):
         )
         assert potentials == (None if entry.name.endswith("-lig") else {"B": field})
     assert list(ds.entries[1].molecule.real) == [True, False]
+    (spec_name, spec), = ds.specifications.items()
+    assert spec.keywords["USE_CUEST"] is True
+    assert ds.submitted_specs == [spec_name]
     assert df["system"].tolist() == ["sysA"]
     assert df["ie"].tolist() == pytest.approx([-0.01 * H2KCAL])
 
