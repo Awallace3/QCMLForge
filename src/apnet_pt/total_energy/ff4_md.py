@@ -410,6 +410,7 @@ class FF4PeriodicEnergy(nn.Module):
         far_dtype: torch.dtype | None = None,
         near_dtype: torch.dtype | None = None,
         pol_predictor: int = 0,
+        far_chunks: int = 1,
         r_outer: float | None = None,
         outer_width: float = 1.0,
     ):
@@ -429,6 +430,9 @@ class FF4PeriodicEnergy(nn.Module):
         self.mirrored_trunk = True
         # first edge-MLP layers of the topology head / adapter split per node
         self.split_edge_linear = True
+        # far pairs evaluated in this many checkpointed slices (memory for large
+        # boxes; 1 = one group, no recompute)
+        self.far_chunks = int(far_chunks)
         if self.near_dtype == model.physics_dtype:
             near_model = model
         elif self.near_dtype == self.far_dtype:
@@ -502,7 +506,7 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_cg_iters": self.pol_cg_iters, "pol_warm_start": self.pol_warm_start,
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
-               "near_dtype": str(self.near_dtype),
+               "near_dtype": str(self.near_dtype), "far_chunks": self.far_chunks,
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
         if self.elst_pme is not None:
@@ -584,7 +588,10 @@ class FF4PeriodicEnergy(nn.Module):
         tick("near_pairs")
         mf = self._far_model
         one = torch.ones(1, dtype=kd, device=z.device)
-        if self.r_outer is None:
+        if self.r_outer is None and self.far_chunks > 1:
+            gf = self._pair_group_chunked(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af,
+                                          w_f, one, fac)
+        elif self.r_outer is None:
             gf = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af, w_f,
                                   None, one, one, one, fac)
         else:  # mid shell: damped * S + point * (1 - S); S = 1 below r_outer - width
@@ -741,6 +748,30 @@ class FF4PeriodicEnergy(nn.Module):
         at = m._properties(z, h, u, Q_ten, q, cn)
         tick("topo_adapter_props")
         return d_n, x, h, q, topo_p, at
+
+    _GROUP_KEYS = ("elst", "exch", "ct", "nlh", "disp", "field", "l33", "l53")
+
+    def _pair_group_chunked(self, mv, at, at_k, ai, aj, r_b, rhat, r_ang, w, one, fac):
+        """:meth:`_pair_group` of an unscreened (far) group over ``far_chunks``
+        slices, each under activation checkpointing: only the slice inputs are
+        saved, and the backward recomputes one slice at a time.  Same result;
+        peak memory of the group / ``far_chunks`` for one extra forward."""
+        from torch.utils.checkpoint import checkpoint
+
+        keys = self._GROUP_KEYS
+
+        def run(ai_c, aj_c, r_c, rh_c, ra_c, w_c):
+            g = self._pair_group(mv, at, at_k, ai_c, aj_c, r_c, rh_c, ra_c, w_c,
+                                 None, one, one, one, fac)
+            return tuple(g[k] for k in keys)
+
+        parts = [checkpoint(run, *c, use_reentrant=False)
+                 for c in zip(*(torch.tensor_split(t, self.far_chunks)
+                                for t in (ai, aj, r_b, rhat, r_ang, w)))]
+        out = {k: sum(p[i] for p in parts) for i, k in enumerate(keys[:6])}
+        out["l33"] = torch.cat([p[6] for p in parts])
+        out["l53"] = torch.cat([p[7] for p in parts])
+        return out
 
     def _pair_group(self, mv, at, at_k, ai, aj, r_b, rhat, r_ang, w,
                     s_elst, s_exch, s_ct, g_pol, fac):
