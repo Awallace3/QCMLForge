@@ -1,10 +1,10 @@
 """Run every qca_datasets example end to end on a throwaway QCFractal server.
 
-The examples' own specifications run at STO-3G with stock-psi4 settings
-(``group_psi4=False``) on a FractalSnowflake. With 2 cores for each of the 20
-workers (a 48-core workstation) it takes about a minute; wB97M-V's VV10 term
-in the manybody example is the critical path. This needs
-the optional server stack from ``examples/qca/environment.yml`` (qcfractal,
+The examples' own specifications run at STO-3G with stock conda-forge psi4
+settings (``upstream_psi4=True``) on a FractalSnowflake. With 2 cores for each
+of the 20 workers (a 48-core workstation) it takes about a minute; wB97M-V's
+VV10 term in the manybody example is the critical path. This needs the
+optional server stack from ``examples/qca/environment.yml`` (qcfractal,
 qcfractalcompute, psi4, qcmanybody, and PostgreSQL on PATH); without it the
 module is skipped, so GitHub CI never runs it.
 
@@ -48,10 +48,10 @@ def _run_all(client):
     return {
         "dft": qd.dft_singlepoint_example(client, basis="sto-3g"),
         "saptdft": qd.saptdft_singlepoint_example(
-            client, basis="sto-3g", group_psi4=False
+            client, basis="sto-3g", upstream_psi4=True
         ),
         "manybody": qd.manybody_ie_example(client, basis="sto-3g"),
-        "qmmm": qd.qmmm_example(client, basis="sto-3g", group_psi4=False),
+        "qmmm": qd.qmmm_example(client, basis="sto-3g", upstream_psi4=True),
     }
 
 

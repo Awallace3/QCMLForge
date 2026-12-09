@@ -115,12 +115,12 @@ def test_saptdft_lifecycle_components_in_kcal():
     assert df["grac_shift_a"].tolist() == [0.078, 0.078]
 
 
-def test_saptdft_stock_psi4_drops_group_keywords():
+def test_saptdft_upstream_psi4_drops_group_keywords():
     ds, _ = _run(
         qd.saptdft_singlepoint_example,
         lambda entry, spec: None,
         basis="sto-3g",
-        group_psi4=False,
+        upstream_psi4=True,
     )
     ((name, spec),) = ds.specifications.items()
     assert name == "saptdft_dhf/sto-3g" and spec.method == "sapt(dft)"
@@ -155,7 +155,7 @@ def test_manybody_before_completion_returns_empty_frame():
 
 def test_qmmm_default_systems_ghosts_and_tip3p_field():
     ds, df = _run(
-        qd.qmmm_example, lambda entry, spec: None, basis="sto-3g", group_psi4=False
+        qd.qmmm_example, lambda entry, spec: None, basis="sto-3g", upstream_psi4=True
     )
     entries = {e.name: e for e in ds.entries}
     assert sorted(entries) == sorted(

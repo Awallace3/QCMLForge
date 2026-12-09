@@ -2,9 +2,9 @@
 
 Throwaway local server (FractalSnowflake: its own PostgreSQL plus compute
 workers in this process; everything is deleted on exit). STO-3G with
-stock-psi4 settings finishes in a minute or two:
+upstream-psi4 settings finishes in a minute or two:
 
-    python examples/qca/run_examples.py --snowflake --basis sto-3g --stock-psi4 \
+    python examples/qca/run_examples.py --snowflake --basis sto-3g --upstream-psi4 \
         dft saptdft manybody qmmm
 
 Existing server (QCF_URL, QCF_USERNAME, QCF_PASSWORD in the environment).
@@ -16,7 +16,7 @@ the compute managers finish to collect the DataFrames:
     python examples/qca/run_examples.py cdk2 --tag my_gpu_tag \
         --cdk2-systems path/to/systems/cdk2_0000 path/to/systems/cdk2_0001
 
-Without --stock-psi4, `saptdft`, `qmmm` and `cdk2` request cuEST and the
+Without --upstream-psi4, `saptdft`, `qmmm` and `cdk2` request cuEST and the
 group-only SAPT keywords, so they need the group's psi4 build on a GPU worker.
 """
 
@@ -34,7 +34,7 @@ EXAMPLES = {
     "qmmm": qd.qmmm_example,
     "cdk2": qd.cdk2_qmmm_example,
 }
-GROUP_PSI4 = {"saptdft", "qmmm", "cdk2"}  # examples taking `group_psi4`
+UPSTREAM_PSI4 = {"saptdft", "qmmm", "cdk2"}  # examples taking `upstream_psi4`
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,9 +50,9 @@ def parse_args() -> argparse.Namespace:
         "--basis", help="override every example's basis set, e.g. sto-3g"
     )
     parser.add_argument(
-        "--stock-psi4",
+        "--upstream-psi4",
         action="store_true",
-        help="no cuEST or group-only SAPT keywords (group_psi4=False)",
+        help="stock conda-forge psi4: no cuEST or group-only SAPT keywords",
     )
     parser.add_argument(
         "--cdk2-systems",
@@ -73,8 +73,8 @@ def run(client, args: argparse.Namespace) -> dict:
         kwargs = {"tag": args.tag}
         if args.basis:
             kwargs["basis"] = args.basis
-        if name in GROUP_PSI4:
-            kwargs["group_psi4"] = not args.stock_psi4
+        if name in UPSTREAM_PSI4:
+            kwargs["upstream_psi4"] = args.upstream_psi4
         if name == "cdk2":
             if not args.cdk2_systems:
                 raise SystemExit("cdk2 needs --cdk2-systems")

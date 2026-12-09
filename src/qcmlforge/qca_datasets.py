@@ -21,10 +21,10 @@ QM/MM IE                SPARCLE-QC CDK2 settings (B3LYP/aug-cc-pVDZ)
 ======================  ==============================================  =====
 
 Every example takes ``basis`` so a test can run the same specification at
-STO-3G. ``group_psi4=True`` (SAPT and QM/MM) requests cuEST and the SAPT
-keywords that exist only in the group's psi4 builds; pass ``False`` for a
-stock conda-forge psi4. Specification names carry the basis and that choice,
-so differing settings never share a name.
+STO-3G. SAPT and QM/MM default to cuEST and SAPT keywords that exist only
+in the group's psi4 builds; ``upstream_psi4=True`` drops them so stock
+conda-forge psi4 runs the specification. Specification names carry the
+basis and that choice, so differing settings never share a name.
 
 Example
 -------
@@ -171,15 +171,16 @@ def saptdft_singlepoint_example(
     client: PortalClient,
     dataset_name: str = "Example: SAPT(PBE0) (S22)",
     basis: str = "aug-cc-pv(d+d)z",
-    group_psi4: bool = True,
+    upstream_psi4: bool = False,
     tag: str = "*",
 ) -> pd.DataFrame:
     """SAPT(PBE0) components (kcal/mol) for the S22 water and ammonia dimers.
 
     GRAC shifts are computed on the fly (``SAPT_DFT_GRAC_COMPUTE``), so each
-    record also runs the cation of each monomer. ``group_psi4=True`` runs
-    SAPT(PBE0)-D4(I) with CPKS induction through cuEST, as in dataset 345;
-    it needs the group's psi4 build on a GPU manager.
+    record also runs the cation of each monomer. By default this runs
+    SAPT(PBE0)-D4(I) with CPKS induction through cuEST, as in dataset 345,
+    which needs the group's psi4 build on a GPU manager.
+    ``upstream_psi4=True`` runs plain SAPT(PBE0) on stock conda-forge psi4.
     """
     # 1. Dataset and entries. Fragments come from the "--" separators.
     ds = client.add_dataset(
@@ -212,7 +213,7 @@ def saptdft_singlepoint_example(
         "SAPT_DFT_GRAC_COMPUTE": "ITERATIVE",
     }
     method, spec_name = "sapt(dft)", f"saptdft_dhf/{basis}"
-    if group_psi4:
+    if not upstream_psi4:
         keywords |= {
             "USE_CUEST": True,
             "SAPT_DFT_DO_FSAPT": "NONE",
@@ -342,7 +343,7 @@ def qmmm_example(
     systems: dict | None = None,
     dataset_name: str = "Example: QM/MM B3LYP interaction energies (S22)",
     basis: str = "aug-cc-pvdz",
-    group_psi4: bool = True,
+    upstream_psi4: bool = False,
     tag: str = "*",
 ) -> pd.DataFrame:
     """QM/MM interaction energies, IE = E(cx) - E(lig) - E(prot), in an MM
@@ -354,8 +355,9 @@ def qmmm_example(
     ``{"cx" | "lig" | "prot": (Molecule, field)}``, where ``field`` is a list
     of ``[q, x, y, z]`` rows in bohr or None; see `cdk2_qmmm_example`. All
     three roles share the complex geometry, and ghost atoms give each the
-    full counterpoise basis. ``group_psi4=True`` runs the J/K builds on the
-    GPU through cuEST.
+    full counterpoise basis. By default the J/K builds run on the GPU
+    through cuEST; ``upstream_psi4=True`` leaves cuEST out for stock
+    conda-forge psi4.
     """
     # 1. Dataset and entries. The MM field belongs to the protein, so it is
     #    applied to cx and prot but not to lig. psi4's QCSchema runner passes
@@ -409,7 +411,7 @@ def qmmm_example(
     # 2. Specification: the SPARCLE-QC psi4 inputs' settings.
     keywords = {"freeze_core": "true", "scf_type": "df"}
     spec_name = f"b3lyp/{basis}/qmmm"
-    if group_psi4:
+    if not upstream_psi4:
         keywords["USE_CUEST"] = True
         spec_name += "/cuest"
     ds.add_specification(
@@ -459,7 +461,7 @@ def cdk2_qmmm_example(
     system_dirs: Iterable[Union[str, Path]],
     dataset_name: str = "Example: CDK2 QM/MM B3LYP/aDZ (1-residue QM)",
     basis: str = "aug-cc-pvdz",
-    group_psi4: bool = True,
+    upstream_psi4: bool = False,
     tag: str = "*",
 ) -> pd.DataFrame:
     """`qmmm_example` on CDK2 protein-ligand systems from SPARCLE-QC.
@@ -485,7 +487,7 @@ def cdk2_qmmm_example(
         systems,
         dataset_name=dataset_name,
         basis=basis,
-        group_psi4=group_psi4,
+        upstream_psi4=upstream_psi4,
         tag=tag,
     )
 

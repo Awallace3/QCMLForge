@@ -11,15 +11,15 @@ keywords are copied from the group's production datasets.
 | Example | Function | Systems | Specification |
 |---|---|---|---|
 | `dft` | `dft_singlepoint_example` | water dimer, benzene | PBE0 energy + MBIS charges, and gradient |
-| `saptdft` | `saptdft_singlepoint_example` | water, ammonia dimers | SAPT(PBE0) with iterative GRAC; `-D4(I)`, CPKS, and cuEST with `group_psi4` |
+| `saptdft` | `saptdft_singlepoint_example` | water, ammonia dimers | SAPT(PBE0) with iterative GRAC; `-D4(I)`, CPKS, and cuEST unless `upstream_psi4` |
 | `manybody` | `manybody_ie_example` | water, ammonia dimers | wB97M-V counterpoise interaction energy (qcmanybody) |
 | `qmmm` | `qmmm_example` | water, benzene dimers + a TIP3P MM water | B3LYP QM/MM IE = E(cx) - E(lig) - E(prot) |
 | `cdk2` | `cdk2_qmmm_example` | CDK2 protein-ligand systems from SPARCLE-QC | `qmmm_example` on real systems |
 
 Every example takes `basis`. The default is the production basis, and
-`basis="sto-3g"` gives a quick check. `group_psi4=True` (the default, for
-`saptdft`, `qmmm` and `cdk2`) requests cuEST and SAPT options that exist only
-in the group's psi4 builds. Pass `False` for stock conda-forge psi4.
+`basis="sto-3g"` gives a quick check. `saptdft`, `qmmm` and `cdk2` default
+to cuEST and SAPT options that exist only in the group's psi4 builds; pass
+`upstream_psi4=True` for stock conda-forge psi4.
 
 ## Setup
 
@@ -45,7 +45,7 @@ python -m pytest tests/test_qca_examples_snowflake.py -v
 The same run from the command line prints the DataFrames:
 
 ```bash
-python examples/qca/run_examples.py --snowflake --basis sto-3g --stock-psi4 \
+python examples/qca/run_examples.py --snowflake --basis sto-3g --upstream-psi4 \
     --workers 20 dft saptdft manybody qmmm
 ```
 
@@ -73,7 +73,7 @@ Against an existing server:
   warning is harmless.
 - **Specifications are keyed by name.** Re-adding a name with new keywords
   does not change existing records. That is why spec names include the basis
-  and the `group_psi4` choice, and why each example submits and collects only
+  and the `upstream_psi4` choice, and why each example submits and collects only
   its own spec names.
 - **Entry names are keyed to molecules.** New molecules under old entry names
   need a new dataset.
