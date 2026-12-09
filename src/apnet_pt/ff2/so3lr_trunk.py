@@ -314,22 +314,37 @@ class SO3kratesLayer(nn.Module):
         cut: Tensor,
         src: Tensor,
         dst: Tensor,
+        mirrored: bool = False,
     ) -> tuple[Tensor, Tensor]:
+        """``mirrored``: edges ``E/2:`` are edges ``:E/2`` with src/dst swapped
+        and ``rbf_ij`` holds only the first half.  The filters are symmetric in
+        (i, j) (radial basis of ``|r|``, squared norms of ``ev_j - ev_i``), so
+        they are evaluated once per pair and duplicated: identical results,
+        half the edge-MLP work."""
         n = x.shape[0]
         f = self.num_features
         h = self.num_heads
         nd = self.num_degrees
 
         # Filters on edges
-        dev_inv = self._contract(ev[dst] - ev[src])
+        if mirrored:
+            m = rbf_ij.shape[0]
+            dev_inv = self._contract(ev[dst[:m]] - ev[src[:m]])
+        else:
+            dev_inv = self._contract(ev[dst] - ev[src])
         w1 = (
             self.rf1_2(F.silu(self.rf1_1(rbf_ij)))
             + self.sf1_2(F.silu(self.sf1_1(dev_inv)))
-        ).view(-1, h, self.d_head1)
+        )
         w2 = (
             self.rf2_2(F.silu(self.rf2_1(rbf_ij)))
             + self.sf2_2(F.silu(self.sf2_1(dev_inv)))
-        ).view(-1, nd, self.d_head2)
+        )
+        if mirrored:
+            w1 = torch.cat([w1, w1])
+            w2 = torch.cat([w2, w2])
+        w1 = w1.view(-1, h, self.d_head1)
+        w2 = w2.view(-1, nd, self.d_head2)
 
         # Node-level Q, K, V projections + QK RMSNorm (identical to edge-level, faster)
         x1_h = x.view(n, h, self.d_head1)
@@ -503,6 +518,7 @@ class SO3LRTrunk(nn.Module):
         monomer_charge: Tensor,
         num_unpaired_electrons: Tensor | None = None,
         edge_vec: Tensor | None = None,
+        mirrored_edges: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -527,6 +543,11 @@ class SO3LRTrunk(nn.Module):
             ``R[dst] - R[src]``; carries periodic image shifts.  Edges whose
             vector lies beyond ``cutoff`` contribute exactly zero, so padded
             neighbor-list slots may be passed with a long dummy vector.
+        mirrored_edges : bool
+            Promise that edges ``E/2:`` are edges ``:E/2`` reversed (and
+            ``edge_vec`` likewise negated).  Pair-symmetric edge quantities
+            (radial basis, attention filters) are then computed once per pair.
+            Same result as ``False`` up to floating-point reassociation.
         """
         src, dst = edges[0], edges[1]
         r_ij = R[dst] - R[src] if edge_vec is None else edge_vec.to(R.dtype)
@@ -541,7 +562,12 @@ class SO3LRTrunk(nn.Module):
         )
 
         cut = phys_cutoff(d_ij, self.cutoff)
-        d_basis = floor_descriptor_distance(d_ij, z, src, dst, self.rmin_table)
+        if mirrored_edges:
+            m = src.shape[0] // 2
+            d_basis = floor_descriptor_distance(d_ij[:m], z, src[:m], dst[:m],
+                                                self.rmin_table)
+        else:
+            d_basis = floor_descriptor_distance(d_ij, z, src, dst, self.rmin_table)
         rbf_ij = self.rbf(d_basis)
         ylm_ij = real_sph_degrees(unit_r_ij, self.degrees)
 
@@ -562,7 +588,7 @@ class SO3LRTrunk(nn.Module):
 
         for n, layer in enumerate(self.layers):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
-            x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst)
+            x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst, mirrored=mirrored_edges)
 
         q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q

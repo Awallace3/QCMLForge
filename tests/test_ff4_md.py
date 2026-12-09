@@ -198,3 +198,23 @@ def test_outer_point_shell_is_continuous_and_close():
     an = float(-(f1 * v).sum())
     assert abs(fd - an) <= 1e-6 * max(1.0, abs(an))
     assert float((f1 - f_ex).abs().max()) < 0.1
+
+
+def test_trunk_mirrored_edges_match_directed():
+    """Pair-symmetric filters evaluated once per pair equal the directed path."""
+    trunk = _model().so3lr_trunk
+    z, R, mol, mq = _cluster(4)
+    zt = torch.as_tensor(z)
+    Rt = torch.as_tensor(R)
+    iu = torch.triu_indices(len(z), len(z), 1)
+    d = Rt[iu[1]] - Rt[iu[0]]
+    keep = d.norm(dim=-1) < 4.5
+    ai, aj, d = iu[0][keep], iu[1][keep], d[keep]
+    edges = torch.stack([torch.cat([ai, aj]), torch.cat([aj, ai])])
+    ev = torch.cat([d, -d])
+    mon = torch.as_tensor(mol)
+    q = torch.as_tensor(mq)
+    ref = trunk(zt, Rt, edges, mon, q, None, edge_vec=ev)
+    out = trunk(zt, Rt, edges, mon, q, None, edge_vec=ev, mirrored_edges=True)
+    for a, b in zip(ref, out):
+        assert torch.allclose(a, b, rtol=0, atol=1e-12)

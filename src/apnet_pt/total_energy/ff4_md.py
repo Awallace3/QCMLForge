@@ -515,7 +515,8 @@ class FF4PeriodicEnergy(nn.Module):
             q_trunk = torch.zeros_like(uq)
         R_td = R.to(td)
         x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
-                                       edge_vec=torch.cat([d_n_t, -d_n_t]))
+                                       edge_vec=torch.cat([d_n_t, -d_n_t]),
+                                       mirrored_edges=True)
         tick("trunk")
 
         U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
