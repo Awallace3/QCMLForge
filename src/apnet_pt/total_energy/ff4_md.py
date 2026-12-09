@@ -411,6 +411,7 @@ class FF4PeriodicEnergy(nn.Module):
         near_dtype: torch.dtype | None = None,
         pol_predictor: int = 0,
         far_chunks: int = 1,
+        cuda_graph: bool = False,
         r_outer: float | None = None,
         outer_width: float = 1.0,
     ):
@@ -433,6 +434,13 @@ class FF4PeriodicEnergy(nn.Module):
         # far pairs evaluated in this many checkpointed slices (memory for large
         # boxes; 1 = one group, no recompute)
         self.far_chunks = int(far_chunks)
+        # compiled step (forward + force backward + CG) replayed as one CUDA
+        # graph; pair buffers are capacity-padded, so the graph is re-captured
+        # only when a capacity (and thus the compiled graph) changes
+        self.cuda_graph = bool(cuda_graph)
+        self._graph = None
+        self._graph_key = None
+        self.n_graph_captures = 0
         if self.near_dtype == model.physics_dtype:
             near_model = model
         elif self.near_dtype == self.far_dtype:
@@ -507,6 +515,7 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
                "near_dtype": str(self.near_dtype), "far_chunks": self.far_chunks,
+               "cuda_graph": self.cuda_graph, "n_graph_captures": self.n_graph_captures,
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
         if self.elst_pme is not None:
@@ -943,10 +952,79 @@ class FF4PeriodicEnergy(nn.Module):
     def energy_forces(self, positions_nm: Tensor,
                       cell_nm: Tensor | None = None) -> tuple[Tensor, Tensor]:
         dev = self.z.device
+        if (self.cuda_graph and dev.type == "cuda" and self._warm
+                and self._compiled_core is not None and not self._cudagraphs):
+            return self._graphed_energy_forces(positions_nm, cell_nm)
         x = positions_nm.detach().to(device=dev, dtype=torch.float64).requires_grad_(True)
         e = self(x, None if cell_nm is None else cell_nm.to(dev))
         (g,) = torch.autograd.grad(e, x)
         return e.detach().clone(), -g
+
+    # -- whole-step CUDA graph --
+    @staticmethod
+    def _flat(tree) -> list:
+        out = []
+        for t in tree:
+            if isinstance(t, (tuple, list)):
+                out.extend(FF4PeriodicEnergy._flat(t))
+            elif t is not None:
+                out.append(t)
+        return out
+
+    @staticmethod
+    def _clone_tree(tree):
+        return tuple(FF4PeriodicEnergy._clone_tree(t) if isinstance(t, (tuple, list))
+                     else (None if t is None else t.detach().clone()) for t in tree)
+
+    def _graph_step(self, x, cell, near, far, outer, w0) -> dict:
+        R = x * NM2ANG
+        cA = None if cell is None else cell * NM2ANG
+        with torch.backends.opt_einsum.flags(enabled=False):
+            c = self._compiled_core(R, cA, near, far, w0, outer)
+        e = c["energy_ev"] * EV2KJ
+        (g,) = torch.autograd.grad(e, x)
+        return {"e": e.detach(), "f": -g, "w_star": c["w_star"].detach(),
+                "cg_res": c["cg_res"].detach()}
+
+    def _graphed_energy_forces(self, positions_nm: Tensor, cell_nm: Tensor | None):
+        dev = self.z.device
+        x = positions_nm.detach().to(device=dev, dtype=torch.float64)
+        cell = (None if cell_nm is None
+                else cell_nm.detach().to(device=dev, dtype=torch.float64))
+        near, far, _ = self.pairs.update(x * NM2ANG,
+                                         None if cell is None else cell * NM2ANG)
+        w0 = self._cg_guess(x)
+        ins = (x, cell, near, far, self.pairs.outer, w0)
+        key = tuple((tuple(t.shape), t.dtype, i)
+                    for i, t in enumerate(ins[:2] + ins[5:]) if t is not None) + tuple(
+            (tuple(t.shape), t.dtype) for t in self._flat(ins[2:5]))
+        if self._graph is None or key != self._graph_key:
+            self._graph = None
+            static = self._clone_tree(ins)
+            static[0].requires_grad_(True)
+            side = torch.cuda.Stream(dev)
+            side.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(side):
+                for _ in range(2):  # lazy backward compile, allocator warm-up
+                    self._graph_step(*static)
+            torch.cuda.current_stream(dev).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = self._graph_step(*static)
+            self._graph, self._graph_key = graph, key
+            self._g_in, self._g_out = static, out
+            self.n_graph_captures += 1
+        with torch.no_grad():
+            for d, s_ in zip(self._flat(self._g_in), self._flat(ins)):
+                d.copy_(s_)
+        self._graph.replay()
+        o = self._g_out
+        w = o["w_star"].clone()
+        self._w_prev = w
+        if self.pol_warm_start:
+            self._w_hist = ([w] + self._w_hist)[: self.pol_predictor + 1]
+        self.last_cg_rel_residual = o["cg_res"].clone()
+        return o["e"].clone(), o["f"].clone()
 
 
 # -- OpenMM -------------------------------------------------------------------
