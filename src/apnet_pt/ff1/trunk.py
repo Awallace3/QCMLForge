@@ -156,11 +156,24 @@ class FF1Layer(nn.Module):
                     Q + norm_cap(dq, self.rho, (1, 2)))
         return norm_cap(u + du, self.rho, (1,)), norm_cap(Q + dq, self.rho, (1, 2))
 
-    def forward(self, h, u, Q, src, dst, rt, rbf, fc):
+    def forward(self, h, u, Q, src, dst, rt, rbf, fc, split_linear: bool = False):
+        """``split_linear``: apply the message MLP's first layer to the
+        ``h_i``/``h_k`` blocks per node and gather (same result up to
+        reassociation; fewer edge FLOPs and no (E, 2F + ...) concat)."""
         n = h.shape[0]
         ui, uk, Qi, Qk = u[src], u[dst], Q[src], Q[dst]
         inv = self.edge_invariants(ui, uk, Qi, Qk, rt)
-        m = self.message(torch.cat([h[src], h[dst], rbf, inv], dim=1))
+        if split_linear:
+            lin = self.message[0]
+            F_ = h.shape[1]
+            w = lin.weight
+            hw = h @ torch.cat([w[:, :F_], w[:, F_:2 * F_]], 0).T   # (N, 2 F_out)
+            fo = w.shape[0]
+            pre = (hw[src, :fo] + hw[dst, fo:]
+                   + torch.cat([rbf, inv], dim=1) @ w[:, 2 * F_:].T + lin.bias)
+            m = self.message[1:](pre)
+        else:
+            m = self.message(torch.cat([h[src], h[dst], rbf, inv], dim=1))
         phi = self.phi(torch.nn.functional.silu(m)) * fc[:, None]
         C = self.C
         ph, pu, pq = phi[:, :-6 * C], phi[:, -6 * C:-3 * C], phi[:, -3 * C:]

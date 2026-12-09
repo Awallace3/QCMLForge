@@ -406,8 +406,12 @@ class TopologyHead(nn.Module):
         T: Tensor | None = None,
         rt_len: Tensor | None = None,
         rt: Tensor | None = None,
+        split_linear: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        """Return ``(logits (E, 4), probs (E, 4))`` for pairs ``(src, dst)``."""
+        """Return ``(logits (E, 4), probs (E, 4))`` for pairs ``(src, dst)``.
+
+        ``split_linear`` applies the first layer's ``x_i + x_j`` block per atom
+        and gathers (same result up to reassociation, fewer pair FLOPs)."""
         dt = x.dtype
         if not torch.compiler.is_compiling() and src.numel() == 0:
             empty = x.new_zeros((0, len(TOPO_CLASSES)))
@@ -443,10 +447,19 @@ class TopologyHead(nn.Module):
         t_rr = ((t_sum * rt[:, :, None, None]).sum(1) * rt[:, :, None]).sum(1)
         ang_parts.append(torch.tanh(t_rr / 4.0))
 
-        feat = torch.cat(
-            [x[src] + x[dst], x[src] * x[dst], rbf, *ang_parts], dim=-1
-        )
-        raw = self.net(feat)
+        if split_linear:
+            lin = self.net[0]
+            w = lin.weight
+            d = self.x_dim
+            xw = x @ w[:, :d].T
+            rest = torch.cat([x[src] * x[dst], rbf, *ang_parts], dim=-1)
+            pre = xw[src] + xw[dst] + rest @ w[:, d:].T + lin.bias
+            raw = self.net[1:](pre)
+        else:
+            feat = torch.cat(
+                [x[src] + x[dst], x[src] * x[dst], rbf, *ang_parts], dim=-1
+            )
+            raw = self.net(feat)
         cap = self.logit_cap
         logits = cap * torch.tanh(raw / cap)
         probs = torch.softmax(logits, dim=-1)

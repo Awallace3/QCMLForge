@@ -218,3 +218,21 @@ def test_trunk_mirrored_edges_match_directed():
     out = trunk(zt, Rt, edges, mon, q, None, edge_vec=ev, mirrored_edges=True)
     for a, b in zip(ref, out):
         assert torch.allclose(a, b, rtol=0, atol=1e-12)
+
+
+def test_engine_fast_paths_match_reference_paths():
+    """Mirrored trunk filters and per-node split first layers (topology head,
+    adapter) reproduce the plain paths: fp64 energy and forces."""
+    model = _model()
+    z, R, mol, mq = _cluster(6, seed=2)
+    pos = torch.as_tensor(R / 10.0)
+    diam = float(np.linalg.norm(R[:, None] - R[None], axis=-1).max())
+    out = {}
+    for fast in (True, False):
+        eng = FF4PeriodicEnergy(model, z, mol, mq, r_cut=diam + 1.0, skin=0.5,
+                                pol_cg_iters=60, pol_warm_start=False)
+        eng.mirrored_trunk = fast
+        eng.split_edge_linear = fast
+        out[fast] = eng.energy_forces(pos)
+    assert abs(float(out[True][0] - out[False][0])) < 1e-9
+    assert float((out[True][1] - out[False][1]).abs().max()) < 1e-8

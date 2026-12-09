@@ -217,10 +217,16 @@ class NearFarPairs:
 
     Rebuild rule: max atom displacement since the last build exceeds half the
     available margin (exact affine NPT criterion when the box changes).
+
+    Capacities are sized ``capacity_factor`` above the first build; a later
+    overflow regrows by ``regrow_factor`` (larger), because every capacity
+    change is a new static shape and so a full recompile of a compiled engine.
+    ``n_regrows`` counts them.
     """
 
     def __init__(self, r_cut: float, r_topo: float, skin: float,
-                 capacity_factor: float = 1.2, r_outer: float | None = None):
+                 capacity_factor: float = 1.2, r_outer: float | None = None,
+                 regrow_factor: float = 1.2):
         if r_cut < r_topo:
             raise ValueError("r_cut must be >= r_topo")
         if r_outer is not None and not (r_topo < r_outer < r_cut):
@@ -235,6 +241,8 @@ class NearFarPairs:
         self.skin = float(skin)
         self.r_list = self.r_cut + self.skin
         self.capacity_factor = float(capacity_factor)
+        self.regrow_factor = max(float(regrow_factor), self.capacity_factor)
+        self.n_regrows = 0
         self.near_cap = 0
         self.far_cap = 0
         self.n_rebuilds = 0
@@ -287,10 +295,19 @@ class NearFarPairs:
         is_near = r < (self.r_topo + self.skin)
         n_near = int(is_near.sum())
         n_far = int(ai.shape[0]) - n_near
-        if n_near > self.near_cap:
-            self.near_cap = int(math.ceil(n_near * self.capacity_factor)) + 8
-        if self.r_outer is None and n_far > self.far_cap:
-            self.far_cap = int(math.ceil(n_far * self.capacity_factor)) + 8
+        first = self.n_rebuilds == 0
+        cf = self.capacity_factor if first else self.regrow_factor
+
+        def grow(n, cap):
+            if n <= cap:
+                return cap
+            if not first:
+                self.n_regrows += 1
+            return int(math.ceil(n * cf)) + 8
+
+        self.near_cap = grow(n_near, self.near_cap)
+        if self.r_outer is None:
+            self.far_cap = grow(n_far, self.far_cap)
         n_atoms = pd_.shape[0]
         self.near = self._pad(ai[is_near], aj[is_near], sh[is_near], self.near_cap, n_atoms)
         far = ~is_near
@@ -300,10 +317,8 @@ class NearFarPairs:
             far = far & ~is_outer
             n_outer = int(is_outer.sum())
             n_far = n_far - n_outer
-            if n_far > self.far_cap:
-                self.far_cap = int(math.ceil(n_far * self.capacity_factor)) + 8
-            if n_outer > self.outer_cap:
-                self.outer_cap = int(math.ceil(n_outer * self.capacity_factor)) + 8
+            self.far_cap = grow(n_far, self.far_cap)
+            self.outer_cap = grow(n_outer, self.outer_cap)
             self.outer = self._pad(ai[is_outer], aj[is_outer], sh[is_outer],
                                    self.outer_cap, n_atoms)
         self.far = self._pad(ai[far], aj[far], sh[far], self.far_cap, n_atoms)
@@ -316,7 +331,8 @@ class NearFarPairs:
             self._ref_cell = self._ref_inv = self._ref_frac = None
         self.n_rebuilds += 1
         self.stats = {"n_near": n_near, "n_far": n_far,
-                      "near_cap": self.near_cap, "far_cap": self.far_cap}
+                      "near_cap": self.near_cap, "far_cap": self.far_cap,
+                      "n_regrows": self.n_regrows}
         if self.r_outer is not None:
             self.stats.update(n_outer=n_outer, outer_cap=self.outer_cap)
         return self.near, self.far, True
@@ -386,7 +402,9 @@ class FF4PeriodicEnergy(nn.Module):
         pol_cg_iters: int = 12,
         pol_warm_start: bool = True,
         capacity_factor: float = 1.2,
+        regrow_factor: float = 1.2,
         far_dtype: torch.dtype | None = None,
+        near_dtype: torch.dtype | None = None,
         pol_predictor: int = 0,
         r_outer: float | None = None,
         outer_width: float = 1.0,
@@ -400,6 +418,21 @@ class FF4PeriodicEnergy(nn.Module):
             far_model = copy.copy(model)
             far_model.physics_dtype = self.far_dtype
         object.__setattr__(self, "_far_model", far_model)
+        # near-pair physics kernels (geometry, Ewald subtraction, masks and sums
+        # stay in physics_dtype, as for far pairs)
+        self.near_dtype = near_dtype or model.physics_dtype
+        # pair-symmetric trunk filters once per pair (exact; see SO3LRTrunk)
+        self.mirrored_trunk = True
+        # first edge-MLP layers of the topology head / adapter split per node
+        self.split_edge_linear = True
+        if self.near_dtype == model.physics_dtype:
+            near_model = model
+        elif self.near_dtype == self.far_dtype:
+            near_model = far_model
+        else:
+            near_model = copy.copy(model)
+            near_model.physics_dtype = self.near_dtype
+        object.__setattr__(self, "_near_model", near_model)
         # outer shell (r > r_outer): point multipoles, no exchange/CT/ZBL;
         # [r_outer - outer_width, r_outer] blends damped -> point (C2 switch)
         self.r_outer = None if r_outer is None else float(r_outer)
@@ -429,7 +462,8 @@ class FF4PeriodicEnergy(nn.Module):
         self.pol_warm_start = bool(pol_warm_start)
         self.c8_tail = bool(c8_tail) and self.pbc
         self.pairs = NearFarPairs(self.r_cut, model.r_cut_topo, self.skin,
-                                  capacity_factor, r_outer=self.r_outer)
+                                  capacity_factor, r_outer=self.r_outer,
+                                  regrow_factor=regrow_factor)
         self._w_prev: Tensor | None = None
         self._w_hist: list[Tensor] = []
         self.pol_predictor = int(pol_predictor)
@@ -464,6 +498,7 @@ class FF4PeriodicEnergy(nn.Module):
                "pol_cg_iters": self.pol_cg_iters, "pol_warm_start": self.pol_warm_start,
                "pol_predictor": self.pol_predictor,
                "c8_tail": self.c8_tail, "far_dtype": str(self.far_dtype),
+               "near_dtype": str(self.near_dtype),
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
                **self.pairs.stats}
         if self.elst_pme is not None:
@@ -494,53 +529,11 @@ class FF4PeriodicEnergy(nn.Module):
         mutated), with static shapes, so it compiles as one graph.
         """
         m = self.model
-        td, pd = m.trunk_dtype, m.physics_dtype
+        pd = m.physics_dtype
         z = self.z
-        zf = z.to(pd)
-        unit, uq = self.unit, self.unit_charge
         tick = timer if timer is not None else (lambda name: None)
-
-        # ---- near pairs: trunk / topology / adapter edges --------------------
         ai_n, aj_n, _, mk_n = near
-        d_n = self._pair_vec(R, cell, near)  # (Pn, 3) Angstrom, float64
-        d_n_t = d_n.to(td)
-        src = torch.cat([ai_n, aj_n])
-        dst = torch.cat([aj_n, ai_n])
-        edges = torch.stack([src, dst])
-        if m.use_charge_embed:
-            q_trunk, num_unp = uq, None
-        else:
-            z_sum = unit.new_zeros(uq.shape, dtype=torch.long).index_add(0, unit, z)
-            num_unp = (z_sum - uq.round().long()) & 1
-            q_trunk = torch.zeros_like(uq)
-        R_td = R.to(td)
-        x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
-                                       edge_vec=torch.cat([d_n_t, -d_n_t]),
-                                       mirrored_edges=True)
-        tick("trunk")
-
-        U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
-        w_msg = m._msg_weights_vec(td)
-        r2_u = (d_n_t * d_n_t).sum(-1)
-        r_u = torch.sqrt(r2_u + 1e-30)
-        rt_len_u = torch.sqrt(r2_u + EPS_R**2)
-        rt_u = d_n_t / rt_len_u[:, None]
-        _, topo_p = m.topo_head(x, ev, R_td, ai_n, aj_n, U=U_ev, T=T_ev,
-                                rt_len=rt_len_u, rt=rt_u)
-        fc_u = f_cut(r_u, m.r_cut_topo)
-        rbf_u = m.adapter.rbf(rt_len_u)
-        ew_u = fc_u * (topo_p * w_msg[None, :]).sum(-1)
-        edge_w = torch.cat([ew_u, ew_u])
-        rbf_e = torch.cat([rbf_u, rbf_u])
-        rt_e = torch.cat([rt_u, -rt_u])
-        h, u, Q_ten = m.adapter.project(x, ev, U=U_ev, T=T_ev)
-        for layer in m.adapter.layers:
-            h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_w)
-        cn = torch.zeros(z.shape[0], dtype=pd, device=z.device).index_add(
-            0, src, edge_w.to(pd))
-        q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr)
-        at = m._properties(z, h, u, Q_ten, q, cn)
-        tick("topo_adapter_props")
+        d_n, x, h, q, topo_p, at = self._front(R, cell, near, tick)
 
         # ---- real-space pairs: near (physics dtype, topology-screened) and
         # far (``far_dtype`` kernels, s = 1); geometry, Ewald and sums in pd ----
@@ -572,12 +565,20 @@ class FF4PeriodicEnergy(nn.Module):
 
         fac = (self.disp_pme.factors(at["alpha_iso"].to(pd), at["eta"].to(pd))
                if (self.pbc and self.disp_pme is not None) else None)
-        gn = self._pair_group(m, at, at, ai_n, aj_n, r_bn, rhat_n, r_an, w_n,
-                              s_elst, s_exch, s_ct, g_pol, fac)
-        tick("near_pairs")
+        kn = self.near_dtype
         kd = self.far_dtype
-        mf = self._far_model
         at_f = at if kd == pd else {k: v.to(kd) for k, v in at.items()}
+        at_n = at if kn == pd else (at_f if kn == kd else
+                                    {k: v.to(kn) for k, v in at.items()})
+
+        def cast(s):
+            return None if s is None else s.to(kn)
+
+        gn = self._pair_group(self._near_model, at, at_n, ai_n, aj_n, r_bn, rhat_n,
+                              r_an, w_n, cast(s_elst), cast(s_exch), cast(s_ct),
+                              cast(g_pol), fac)
+        tick("near_pairs")
+        mf = self._far_model
         one = torch.ones(1, dtype=kd, device=z.device)
         if self.r_outer is None:
             gf = self._pair_group(mf, at, at_f, ai_f, aj_f, r_bf, rhat_f, r_af, w_f,
@@ -671,7 +672,7 @@ class FF4PeriodicEnergy(nn.Module):
         # per-atom residual + element shift (eV)
         e_res = R_b.new_zeros(())
         if m.phi is not None:
-            phi_in = torch.cat([x, h, q.to(td)[:, None]], dim=-1)
+            phi_in = torch.cat([x, h, q.to(m.trunk_dtype)[:, None]], dim=-1)
             e_res = e_res + m.phi(phi_in)[:, self.group].to(torch.float64).sum()
         if m.shift is not None:
             e_res = e_res + m.shift.shift[self.group, z].sum()
@@ -684,6 +685,58 @@ class FF4PeriodicEnergy(nn.Module):
                             + mu_p.detach() + p_ind).sum(0)
         tick("residual")
         return out
+
+
+    def _front(self, R: Tensor, cell: Tensor | None, near, tick):
+        """Near-pair geometry, SO3LR trunk, topology head, adapter and atom
+        properties: ``(d_n, x, h, q, topo_p, at)``."""
+        m = self.model
+        td, pd = m.trunk_dtype, m.physics_dtype
+        z = self.z
+        unit, uq = self.unit, self.unit_charge
+        ai_n, aj_n, _, mk_n = near
+        d_n = self._pair_vec(R, cell, near)  # (Pn, 3) Angstrom, float64
+        d_n_t = d_n.to(td)
+        src = torch.cat([ai_n, aj_n])
+        dst = torch.cat([aj_n, ai_n])
+        edges = torch.stack([src, dst])
+        if m.use_charge_embed:
+            q_trunk, num_unp = uq, None
+        else:
+            z_sum = unit.new_zeros(uq.shape, dtype=torch.long).index_add(0, unit, z)
+            num_unp = (z_sum - uq.round().long()) & 1
+            q_trunk = torch.zeros_like(uq)
+        R_td = R.to(td)
+        x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
+                                       edge_vec=torch.cat([d_n_t, -d_n_t]),
+                                       mirrored_edges=self.mirrored_trunk)
+        tick("trunk")
+
+        U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
+        w_msg = m._msg_weights_vec(td)
+        r2_u = (d_n_t * d_n_t).sum(-1)
+        r_u = torch.sqrt(r2_u + 1e-30)
+        rt_len_u = torch.sqrt(r2_u + EPS_R**2)
+        rt_u = d_n_t / rt_len_u[:, None]
+        _, topo_p = m.topo_head(x, ev, R_td, ai_n, aj_n, U=U_ev, T=T_ev,
+                                rt_len=rt_len_u, rt=rt_u,
+                                split_linear=self.split_edge_linear)
+        fc_u = f_cut(r_u, m.r_cut_topo)
+        rbf_u = m.adapter.rbf(rt_len_u)
+        ew_u = fc_u * (topo_p * w_msg[None, :]).sum(-1)
+        edge_w = torch.cat([ew_u, ew_u])
+        rbf_e = torch.cat([rbf_u, rbf_u])
+        rt_e = torch.cat([rt_u, -rt_u])
+        h, u, Q_ten = m.adapter.project(x, ev, U=U_ev, T=T_ev)
+        for layer in m.adapter.layers:
+            h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_w,
+                                split_linear=self.split_edge_linear)
+        cn = torch.zeros(z.shape[0], dtype=pd, device=z.device).index_add(
+            0, src, edge_w.to(pd))
+        q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr)
+        at = m._properties(z, h, u, Q_ten, q, cn)
+        tick("topo_adapter_props")
+        return d_n, x, h, q, topo_p, at
 
     def _pair_group(self, mv, at, at_k, ai, aj, r_b, rhat, r_ang, w,
                     s_elst, s_exch, s_ct, g_pol, fac):
