@@ -324,3 +324,63 @@ def test_ff2_fused_compile_single_graph_and_forces(backbone):
     with torch.no_grad():
         comp_ref, _ = model(b0)
     assert torch.allclose(comp_pme, comp_ref[0], rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.parametrize("use_charge_embed", (False, True))
+def test_so3lr_trunk_forward_undirected_matches_forward_2nd_order(use_charge_embed):
+    """SO3LRTrunk.forward_undirected (+ init_node_features) matches directed forward
+    to machine precision across forward, 1st-order dR, and 2nd-order param grads."""
+    torch.manual_seed(17)
+    trunk = SO3LRTrunk(
+        cutoff=4.5,
+        num_layers=2,
+        num_features=32,
+        num_heads=4,
+        degrees=(1, 2),
+        num_rbf=12,
+    ).to(dtype=F64)
+    z = torch.tensor([8, 1, 1, 7, 1, 1, 1, 6, 8, 8], dtype=torch.long)
+    mon = torch.tensor([0, 0, 0, 1, 1, 1, 1, 2, 2, 2], dtype=torch.long)
+    q_mon = torch.tensor([0.0, 1.0, -1.0], dtype=F64) if use_charge_embed else torch.zeros(3, dtype=F64)
+    R0 = torch.tensor(
+        [
+            [0.0, 0.0, 0.0], [0.76, 0.0, 0.50], [-0.76, 0.0, 0.50],
+            [2.4, 0.1, 0.2], [3.3, 0.2, -0.1], [2.0, 0.9, 0.0], [2.0, -0.7, 0.4],
+            [0.2, 2.5, 0.1], [1.4, 2.7, 0.0], [-0.9, 2.6, 0.3],
+        ],
+        dtype=F64,
+    )
+    N = z.shape[0]
+    dist = (R0[:, None, :] - R0[None, :, :]).norm(dim=-1)
+    mask_u = (dist < 4.5) & (torch.arange(N)[:, None] < torch.arange(N)[None, :])
+    i_u, j_u = mask_u.nonzero(as_tuple=True)
+    edges = torch.stack([torch.cat([i_u, j_u]), torch.cat([j_u, i_u])], dim=0)
+
+    R1 = R0.clone().detach().requires_grad_(True)
+    R2 = R0.clone().detach().requires_grad_(True)
+    x_ref, ev_ref, q_ref = trunk(z, R1, edges, mon, q_mon)
+    x0 = trunk.init_node_features(z, mon, q_mon, dtype=F64, use_charge_embed=use_charge_embed)
+    x_fast, ev_fast, q_fast = trunk.forward_undirected(
+        z, R2, i_u, j_u, mon, q_mon, x0=x0, use_charge_embed=use_charge_embed
+    )
+    assert torch.allclose(x_fast, x_ref, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(ev_fast, ev_ref, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(q_fast, q_ref, atol=1e-13, rtol=1e-13)
+
+    wx = torch.randn_like(x_ref)
+    wev = torch.randn_like(ev_ref)
+    wq = torch.randn_like(q_ref)
+    (gr1,) = torch.autograd.grad((x_ref * wx).sum() + (ev_ref * wev).sum() + (q_ref * wq).sum(), (R1,), create_graph=True)
+    (gr2,) = torch.autograd.grad((x_fast * wx).sum() + (ev_fast * wev).sum() + (q_fast * wq).sum(), (R2,), create_graph=True)
+    assert torch.allclose(gr2, gr1, atol=1e-12, rtol=1e-12)
+
+    wr = torch.randn_like(R1)
+    p1 = torch.autograd.grad((gr1 * wr).sum(), list(trunk.parameters()), allow_unused=True)
+    p2 = torch.autograd.grad((gr2 * wr).sum(), list(trunk.parameters()), allow_unused=True)
+    for (name, _), g1, g2 in zip(trunk.named_parameters(), p1, p2):
+        if not use_charge_embed and name.startswith("charge_embed."):
+            assert g2 is None
+            continue
+        assert (g1 is None) == (g2 is None), f"grad presence mismatch on {name}"
+        if g1 is not None:
+            assert torch.allclose(g2, g1, atol=1e-11, rtol=1e-11), f"2nd-order grad mismatch {name}"

@@ -769,3 +769,163 @@ def test_norm_cap_float32_second_derivative_no_cancellation():
         g32_2 = torch.autograd.grad(ff2_norm_cap(x32_2, rho_t.float(), (1,)).sum(), x32_2, create_graph=True)[0]
         h32_2 = torch.autograd.grad((g32_2 * w.float().unsqueeze(-1)).sum(), x32_2)[0].squeeze(-1)
         assert torch.allclose(h32_2.double(), h64, atol=1e-6, rtol=1e-5), f"ff2 norm_cap mag={mag}: {h32_2} vs {h64}"
+
+
+def test_ff1_layer_forward_undirected_matches_forward_2nd_order():
+    """FF1Layer.forward_undirected matches directed forward across forward,
+    1st-order backward, and 2nd-order dR -> param grads to machine precision."""
+    from apnet_pt.ff1.trunk import FF1Layer, GaussianRBF, f_cut
+
+    torch.manual_seed(23)
+    F_dim, C, n_rbf, r_cut = 24, 6, 12, 4.5
+    layer = FF1Layer(n_feat=F_dim, n_chan=C, n_rbf=n_rbf, rho=4.0).double()
+    rbf_mod = GaussianRBF(n_rbf, r_cut).double()
+    N = 10
+    R0 = torch.randn(N, 3, dtype=torch.float64) * 1.8
+    dist = (R0[:, None, :] - R0[None, :, :]).norm(dim=-1)
+    while (dist + torch.eye(N, dtype=torch.float64) * 10.0).min() < 0.8:
+        R0 = R0 + torch.randn_like(R0) * 0.2
+        dist = (R0[:, None, :] - R0[None, :, :]).norm(dim=-1)
+    mask_u = (dist < r_cut) & (torch.arange(N)[:, None] < torch.arange(N)[None, :])
+    i_u, j_u = mask_u.nonzero(as_tuple=True)
+    src = torch.cat([i_u, j_u])
+    dst = torch.cat([j_u, i_u])
+
+    h0 = torch.randn(N, F_dim, dtype=torch.float64)
+    u0 = torch.randn(N, 3, C, dtype=torch.float64)
+    Q0 = torch.randn(N, 3, 3, C, dtype=torch.float64)
+    Q0 = 0.5 * (Q0 + Q0.transpose(-3, -2))
+    tr = Q0[:, 0, 0] + Q0[:, 1, 1] + Q0[:, 2, 2]
+    Q0 = Q0 - (tr[:, None, None, :] / 3.0) * torch.eye(3, dtype=torch.float64)[None, :, :, None]
+
+    def _geom(R, s, d):
+        dr = R[d] - R[s]
+        r = torch.sqrt((dr * dr).sum(-1) + 1e-12)
+        return dr / r[:, None], rbf_mod(r), f_cut(r, r_cut)
+
+    R1, R2 = R0.clone().requires_grad_(True), R0.clone().requires_grad_(True)
+    h1, h2 = h0.clone().requires_grad_(True), h0.clone().requires_grad_(True)
+    u1, u2 = u0.clone().requires_grad_(True), u0.clone().requires_grad_(True)
+    Q1, Q2 = Q0.clone().requires_grad_(True), Q0.clone().requires_grad_(True)
+
+    rt1, rbf1, fc1 = _geom(R1, src, dst)
+    rt2, rbf2, fc2 = _geom(R2, i_u, j_u)
+    ho1, uo1, Qo1 = layer(h1, u1, Q1, src, dst, rt1, rbf1, fc1)
+    ho2, uo2, Qo2 = layer.forward_undirected(h2, u2, Q2, i_u, j_u, rt2, rbf2, fc2)
+    assert torch.allclose(ho2, ho1, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(uo2, uo1, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(Qo2, Qo1, atol=1e-13, rtol=1e-13)
+
+    wh, wu, wQ = torch.randn_like(ho1), torch.randn_like(uo1), torch.randn_like(Qo1)
+    g1 = torch.autograd.grad((ho1 * wh).sum() + (uo1 * wu).sum() + (Qo1 * wQ).sum(), [R1, h1, u1, Q1], create_graph=True)
+    g2 = torch.autograd.grad((ho2 * wh).sum() + (uo2 * wu).sum() + (Qo2 * wQ).sum(), [R2, h2, u2, Q2], create_graph=True)
+    for a, b in zip(g1, g2):
+        assert torch.allclose(b, a, atol=1e-12, rtol=1e-12)
+
+    wR = torch.randn_like(R1)
+    p1 = torch.autograd.grad((g1[0] * wR).sum(), list(layer.parameters()), allow_unused=True)
+    p2 = torch.autograd.grad((g2[0] * wR).sum(), list(layer.parameters()), allow_unused=True)
+    for a, b in zip(p1, p2):
+        assert (a is None) == (b is None)
+        if a is not None:
+            assert torch.allclose(b, a, atol=1e-11, rtol=1e-11)
+
+
+def test_elst_point_pairs_and_isotropic_polarization_match_full():
+    """Exact point-limit electrostatics matches table2d for x > 40, and 1D isotropic
+    sqrt_alpha polarization matches full (N, 3, 3) polarization through autograd."""
+    torch.manual_seed(31)
+    P = 24
+    # Distance r in bohr with beta >= 2.0 so x = beta * r >= 44 > X_TAB=40
+    r = torch.linspace(22.0, 35.0, P, dtype=torch.float64, requires_grad=True)
+    rhat = torch.randn(P, 3, dtype=torch.float64)
+    rhat = rhat / rhat.norm(dim=-1, keepdim=True)
+    zi = torch.full((P,), 6.0, dtype=torch.float64)
+    zj = torch.full((P,), 8.0, dtype=torch.float64)
+    nci = torch.full((P,), 2.0, dtype=torch.float64)
+    ncj = torch.full((P,), 2.0, dtype=torch.float64)
+    qi = torch.randn(P, dtype=torch.float64) * 0.4
+    qj = torch.randn(P, dtype=torch.float64) * 0.4
+    ni = zi - nci - qi
+    nj = zj - ncj - qj
+    bci = torch.full((P,), 6.0, dtype=torch.float64)
+    bcj = torch.full((P,), 8.0, dtype=torch.float64)
+    bi = torch.full((P,), 2.1, dtype=torch.float64)
+    bj = torch.full((P,), 2.3, dtype=torch.float64)
+    Mi = torch.randn(P, 3, dtype=torch.float64) * 0.3
+    Mj = torch.randn(P, 3, dtype=torch.float64) * 0.3
+    Ti = torch.randn(P, 3, 3, dtype=torch.float64) * 0.2
+    Ti = 0.5 * (Ti + Ti.transpose(-1, -2))
+    Ti = Ti - Ti.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True).unsqueeze(-1) / 3.0 * torch.eye(3, dtype=torch.float64)
+    Tj = torch.randn(P, 3, 3, dtype=torch.float64) * 0.2
+    Tj = 0.5 * (Tj + Tj.transpose(-1, -2))
+    Tj = Tj - Tj.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True).unsqueeze(-1) / 3.0 * torch.eye(3, dtype=torch.float64)
+
+    src_i = {
+        "q": qi, "z": zi, "nc": nci, "n": ni, "bc": bci, "b": bi,
+        "bs": torch.stack([bi, bi], 1),
+        "M": torch.stack([Mi, torch.zeros_like(Mi)], 1),
+        "T": torch.stack([Ti, torch.zeros_like(Ti)], 1),
+    }
+    src_j = {
+        "q": qj, "z": zj, "nc": ncj, "n": nj, "bc": bcj, "b": bj,
+        "bs": torch.stack([bj, bj], 1),
+        "M": torch.stack([Mj, torch.zeros_like(Mj)], 1),
+        "T": torch.stack([Tj, torch.zeros_like(Tj)], 1),
+    }
+    e_tab = physics.elst_pairs_single(r, rhat, src_i, src_j, mode="table2d")
+    e_pt = physics.elst_point_pairs_single(r, rhat, qi, qj, Mi, Mj, Ti, Tj)
+    assert torch.allclose(e_pt, e_tab, atol=1e-13, rtol=1e-13)
+    (g_tab,) = torch.autograd.grad(e_tab.sum(), (r,), retain_graph=True)
+    (g_pt,) = torch.autograd.grad(e_pt.sum(), (r,))
+    assert torch.allclose(g_pt, g_tab, atol=1e-13, rtol=1e-13)
+
+    # Isotropic 1D sqrt_alpha polarization fast path vs full (N, 3, 3) tensor path
+    b_pol = tb.batch_from_records(
+        [_dimer_record(sep=2.8, seed=1), _dimer_record(sep=3.2, seed=2)],
+        r_cut=4.5,
+    )
+    N = b_pol["z"].shape[0]
+    R_b = (b_pol["R"] / 0.529177210903).detach().clone().requires_grad_(True)
+    s_iso = torch.rand(N, dtype=torch.float64) * 1.2 + 0.6
+    s_mat = s_iso[:, None, None] * torch.eye(3, dtype=torch.float64)[None, :, :]
+    beta_p = torch.full((N,), 1.5, dtype=torch.float64)
+    fp = torch.randn(N, 3, dtype=torch.float64) * 0.05
+
+    e_mat, p_mat = physics.polarization(
+        R_b, s_mat, beta_p, fp, b_pol, mode="table2d", check_spd=True, exact_2nd_order=True
+    )
+    e_iso, p_iso = physics.polarization(
+        R_b, s_iso, beta_p, fp, b_pol, mode="table2d", check_spd=True, exact_2nd_order=True
+    )
+    assert torch.allclose(e_iso, e_mat, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(p_iso, p_mat, atol=1e-13, rtol=1e-13)
+    (gr_mat,) = torch.autograd.grad(e_mat.sum(), (R_b,), retain_graph=True)
+    (gr_iso,) = torch.autograd.grad(e_iso.sum(), (R_b,))
+    assert torch.allclose(gr_iso, gr_mat, atol=1e-12, rtol=1e-12)
+
+
+def test_ff4_point_x_range_split_and_noce_compiled_parity():
+    """FF4FullEnergy with use_charge_embed=False and point_x=26 matches exact X_TAB=40
+    across short- and long-range pairs in both eager and compiled 2nd-order modes."""
+    torch.manual_seed(41)
+    model = _make_ff4(elst_screen="topo", use_nlh=True, double=True, perturb_zero_heads=True)
+    model.kernel_mode = "table2d"
+    model.use_charge_embed = False
+    b = tb.batch_from_records(
+        [_dimer_record(sep=18.0, seed=1), _dimer_record(sep=2.8, seed=2)],
+        r_cut=4.5,
+    )
+
+    model.point_x = None
+    o_exact = energy_and_forces(model, b, create_graph=False)
+    model.point_x = 26.0
+    o_pt = energy_and_forces(model, b, create_graph=False)
+    assert torch.allclose(o_pt["energy"], o_exact["energy"], atol=1e-4, rtol=1e-5)
+    assert torch.allclose(o_pt["forces"], o_exact["forces"], atol=1e-4, rtol=1e-5)
+
+    torch._dynamo.reset()
+    cmodel = compile_ff4(model, backend="aot_eager")
+    o_c = cmodel.forward_te_and_forces(b, compute_dipole_grad=False)
+    assert torch.allclose(o_c["energy"], o_pt["energy"], atol=1e-12, rtol=1e-12)
+    assert torch.allclose(o_c["forces"], o_pt["forces"], atol=1e-6, rtol=1e-6)

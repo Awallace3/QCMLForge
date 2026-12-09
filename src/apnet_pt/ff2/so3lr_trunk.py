@@ -282,6 +282,16 @@ class SO3kratesLayer(nn.Module):
         # Exchange block (linear mixing of [x, contract(ev)])
         self.exch = nn.Linear(f + nd, f + nd)
 
+        # Real spherical-harmonic inversion parity (-1)^l for undirected edges
+        parity = torch.cat(
+            [
+                torch.full((2 * d + 1,), -1.0 if (d % 2 == 1) else 1.0, dtype=torch.float32)
+                for d in self.degrees
+            ],
+            dim=0,
+        ).unsqueeze(0)
+        self.register_buffer("ylm_parity", parity, persistent=False)
+
         self._reset_qkv()
 
     def _reset_qkv(self) -> None:
@@ -369,6 +379,92 @@ class SO3kratesLayer(nn.Module):
         msg_x = (alpha1[:, :, None] * v1[dst]).reshape(-1, f)
         x = x + scatter_sum(msg_x, src, n)
         ev = ev + scatter_sum(self._degree_repeat(alpha2) * ylm_ij, src, n)
+
+        # Post-attention RMSNorm + Residual MLP 1
+        x = rms_norm(x)
+        x = x + self.res2(F.silu(self.res1(F.silu(x))))
+
+        # Exchange block
+        y = self.exch(torch.cat([x, self._contract(ev)], dim=-1))
+        cx, cev = y[:, :f], y[:, f:]
+        x = x + cx
+        ev = ev + self._degree_repeat(cev) * ev
+        return x, ev
+
+    def forward_undirected(
+        self,
+        x: Tensor,
+        ev: Tensor,
+        rbf_u: Tensor,
+        ylm_u: Tensor,
+        cut_u: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``
+        representing directed edges ``[i_u, j_u] + [j_u, i_u]``.
+
+        Evaluates all symmetric radial/spherical edge filters (``rf1``, ``rf2``,
+        ``sf1``, ``sf2``, ``dev_inv``) once per undirected pair (2x fewer edge
+        GEMMs and activations) while matching :meth:`forward` identically.
+        """
+        n = x.shape[0]
+        f = self.num_features
+        h = self.num_heads
+        nd = self.num_degrees
+
+        # Symmetric filters evaluated ONCE per undirected pair:
+        # rbf_ji == rbf_ij and _contract(ev[i] - ev[j]) == _contract(ev[j] - ev[i]).
+        # Fuse (rf1_1, rf2_1) and (sf1_1, sf2_1) into single GEMMs for higher V100 utilization.
+        dev_inv_u = self._contract(ev[j_u] - ev[i_u])
+        rf_h = F.silu(
+            F.linear(
+                rbf_u,
+                torch.cat([self.rf1_1.weight, self.rf2_1.weight], dim=0),
+                torch.cat([self.rf1_1.bias, self.rf2_1.bias], dim=0),
+            )
+        )
+        rf1_h, rf2_h = rf_h.chunk(2, dim=-1)
+        sf_h = F.silu(
+            F.linear(
+                dev_inv_u,
+                torch.cat([self.sf1_1.weight, self.sf2_1.weight], dim=0),
+                torch.cat([self.sf1_1.bias, self.sf2_1.bias], dim=0),
+            )
+        )
+        sf1_h, sf2_h = sf_h.chunk(2, dim=-1)
+        w1_u = (self.rf1_2(rf1_h) + self.sf1_2(sf1_h)).view(-1, h, self.d_head1)
+        w2_u = (self.rf2_2(rf2_h) + self.sf2_2(sf2_h)).view(-1, nd, self.d_head2)
+
+        # Node-level Q, K, V projections + QK RMSNorm
+        x1_h = x.view(n, h, self.d_head1)
+        x2_h = x.view(n, nd, self.d_head2)
+        q1 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wq1, x1_h))
+        k1 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wk1, x1_h))
+        v1 = torch.einsum("hij,nhj->nhi", self.Wv1, x1_h)
+        q2 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wq2, x2_h))
+        k2 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wk2, x2_h))
+
+        scale_u = (1.0 / self.avg_num_neighbors) * cut_u[:, None]
+        alpha1_ij = (q1[i_u] * w1_u * k1[j_u]).sum(dim=-1) * scale_u
+        alpha1_ji = (q1[j_u] * w1_u * k1[i_u]).sum(dim=-1) * scale_u
+        alpha2_ij = (q2[i_u] * w2_u * k2[j_u]).sum(dim=-1) * scale_u
+        alpha2_ji = (q2[j_u] * w2_u * k2[i_u]).sum(dim=-1) * scale_u
+
+        # Bidirectional message aggregation (no 2E edge concatenation)
+        dx = (
+            x.new_zeros((n, f))
+            .index_add(0, i_u, (alpha1_ij[:, :, None] * v1[j_u]).reshape(-1, f))
+            .index_add(0, j_u, (alpha1_ji[:, :, None] * v1[i_u]).reshape(-1, f))
+        )
+        x = x + dx
+        ylm_ji = ylm_u * self.ylm_parity.to(dtype=ylm_u.dtype)
+        dev = (
+            ev.new_zeros((n, ev.shape[1]))
+            .index_add(0, i_u, self._degree_repeat(alpha2_ij) * ylm_u)
+            .index_add(0, j_u, self._degree_repeat(alpha2_ji) * ylm_ji)
+        )
+        ev = ev + dev
 
         # Post-attention RMSNorm + Residual MLP 1
         x = rms_norm(x)
@@ -602,6 +698,83 @@ class SO3LRTrunk(nn.Module):
             else:
                 x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst,
                               mirrored=mirrored_edges)
+
+        q = self.partial_charges(x, z, monomer, monomer_charge)
+        return x, ev, q
+
+    def init_node_features(
+        self,
+        z: Tensor,
+        monomer: Tensor,
+        monomer_charge: Tensor,
+        num_unpaired_electrons: Tensor | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+        use_charge_embed: bool = True,
+    ) -> Tensor:
+        """Compute geometry-independent initial node embedding ``x0``."""
+        dt = self.atom_embed.weight.dtype if dtype is None else dtype
+        if num_unpaired_electrons is None:
+            z_sum = monomer.new_zeros(monomer_charge.shape, dtype=torch.long).index_add(
+                0, monomer, z
+            )
+            spin = ((z_sum - monomer_charge.round().long()) & 1).to(dt)
+        else:
+            spin = num_unpaired_electrons.to(dt)
+        e0 = self.atom_embed(z)
+        e2 = self.spin_embed(z, spin.to(e0.dtype), monomer)
+        if use_charge_embed:
+            e1 = self.charge_embed(z, monomer_charge.to(e0.dtype), monomer)
+            return (e0 + e1 + e2) * (1.0 / math.sqrt(3.0))
+        return (e0 + e2) * (1.0 / math.sqrt(3.0))
+
+    def forward_undirected(
+        self,
+        z: Tensor,
+        R: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+        monomer: Tensor,
+        monomer_charge: Tensor,
+        num_unpaired_electrons: Tensor | None = None,
+        *,
+        x0: Tensor | None = None,
+        use_charge_embed: bool = True,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``.
+
+        Mathematically identical to :meth:`forward` with directed edges
+        ``[cat(i_u, j_u), cat(j_u, i_u)]``, evaluating distance geometry,
+        Bernstein RBF, spherical harmonics, and all radial/spherical attention
+        filter MLPs once per undirected pair (2x fewer edge FLOPs/memory).
+        """
+        r_u = R[j_u] - R[i_u]
+        r2 = (r_u * r_u).sum(dim=-1)
+        nonzero = r2 > 0.0
+        d_safe = torch.sqrt(torch.where(nonzero, r2, torch.ones_like(r2)))
+        d_u = torch.where(nonzero, d_safe, torch.zeros_like(r2))
+        unit_r_u = torch.where(
+            nonzero[:, None],
+            r_u / d_safe[:, None],
+            torch.zeros_like(r_u),
+        )
+
+        cut_u = phys_cutoff(d_u, self.cutoff)
+        d_basis_u = floor_descriptor_distance(d_u, z, i_u, j_u, self.rmin_table)
+        rbf_u = self.rbf(d_basis_u)
+        ylm_u = real_sph_degrees(unit_r_u, self.degrees)
+
+        if x0 is None:
+            x0 = self.init_node_features(
+                z, monomer, monomer_charge, num_unpaired_electrons,
+                dtype=R.dtype, use_charge_embed=use_charge_embed,
+            )
+        x = x0
+        ev = x.new_zeros((z.shape[0], self.n_ev))
+
+        for n, layer in enumerate(self.layers):
+            x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
+            x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
 
         q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q
