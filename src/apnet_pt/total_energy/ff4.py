@@ -443,10 +443,13 @@ class TopologyHead(nn.Module):
         t_rr = ((t_sum * rt[:, :, None, None]).sum(1) * rt[:, :, None]).sum(1)
         ang_parts.append(torch.tanh(t_rr / 4.0))
 
-        feat = torch.cat(
-            [x[src] + x[dst], x[src] * x[dst], rbf, *ang_parts], dim=-1
-        )
-        raw = self.net(feat)
+        # Factor linear projection of (x[src] + x[dst]) to node level (N vs E)
+        lin0 = self.net[0]
+        W = lin0.weight
+        px = F.linear(x, W[:, : self.x_dim])
+        rest = torch.cat([x[src] * x[dst], rbf, *ang_parts], dim=-1)
+        h0 = F.linear(rest, W[:, self.x_dim :], lin0.bias) + px[src] + px[dst]
+        raw = self.net[1:](h0)
         cap = self.logit_cap
         logits = cap * torch.tanh(raw / cap)
         probs = torch.softmax(logits, dim=-1)
@@ -641,6 +644,16 @@ class FF4FullEnergy(nn.Module):
             self.register_buffer(
                 name, torch.tensor(elements.table(name), dtype=torch.float64)
             )
+        # Effective core exponent for range-splitting: ignore dummy beta_core where n_core == 0
+        self.register_buffer(
+            "_beta_core_eff",
+            torch.where(
+                self.n_core > 0.0,
+                self.beta_core,
+                torch.full_like(self.beta_core, 1e9),
+            ),
+            persistent=False,
+        )
         init = {**default_element_init(), **(element_init or {})}
         for name in GUESS_NAMES:
             self.register_buffer(
@@ -998,6 +1011,36 @@ class FF4FullEnergy(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         return self.so3lr_trunk(z, R_td, edges, mon, q_trunk, num_unpaired)
 
+    def _block_trunk_undir(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+        mon: Tensor,
+        q_trunk: Tensor,
+        num_unpaired: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return self.so3lr_trunk.forward_undirected(
+            z, R_td, i_u, j_u, mon, q_trunk, num_unpaired,
+            use_charge_embed=self.use_charge_embed,
+        )
+
+    def _block_trunk_undir_from_x0(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+        mon: Tensor,
+        q_trunk: Tensor,
+        x0: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return self.so3lr_trunk.forward_undirected(
+            z, R_td, i_u, j_u, mon, q_trunk, None,
+            x0=x0, use_charge_embed=self.use_charge_embed,
+        )
+
     def _block_topo_adapter_props(
         self,
         z: Tensor,
@@ -1028,15 +1071,17 @@ class FF4FullEnergy(nn.Module):
         fc_u = f_cut(r_u, self.r_cut_topo)
         rbf_u = self.adapter.rbf(rt_len_u)
         ew_u = fc_u * (topo_probs_near * w_msg_vec[None, :]).sum(-1)
-        edge_weight = torch.cat([ew_u, ew_u], dim=0)
-        rbf_e = torch.cat([rbf_u, rbf_u], dim=0)
-        rt_e = torch.cat([rt_u, -rt_u], dim=0)
 
         h, u, Q_ten = self.adapter.project(x, ev, U=U_ev, T=T_ev)
         for layer in self.adapter.layers:
-            h, u, Q_ten = layer(h, u, Q_ten, src, dst, rt_e, rbf_e, edge_weight)
-        cn = torch.zeros(z.shape[0], dtype=pd, device=z.device).index_add(
-            0, src, edge_weight.to(pd)
+            h, u, Q_ten = layer.forward_undirected(
+                h, u, Q_ten, i_n, j_n, rt_u, rbf_u, ew_u
+            )
+        ew_pd = ew_u.to(pd)
+        cn = (
+            torch.zeros(z.shape[0], dtype=pd, device=z.device)
+            .index_add(0, i_n, ew_pd)
+            .index_add(0, j_n, ew_pd)
         )
         q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
         at = self._properties(z, h, u, Q_ten, q, cn)
@@ -1079,16 +1124,33 @@ class FF4FullEnergy(nn.Module):
             "M": shell_M[j], "T": shell_T[j], "bs": shell_b[j],
         }
         elst_fn = physics.elst_pairs if self.sr_shell else physics.elst_pairs_single
-        elst_p = physics.by_range(
-            elst_fn,
-            r_b * torch.minimum(self._beta_min(si), self._beta_min(sj)),
-            self.point_x,
-            self.kernel_mode,
-            r_b, rhat, si, sj,
-        )
+        if torch.compiler.is_compiling():
+            elst_p = elst_fn(r_b, rhat, si, sj, mode=self.kernel_mode)
+        else:
+            elst_p = physics.by_range(
+                elst_fn,
+                r_b * torch.minimum(self._beta_min(si), self._beta_min(sj)),
+                self.point_x,
+                self.kernel_mode,
+                r_b, rhat, si, sj,
+            )
         if s_elst is not None:
             elst_p = elst_p * s_elst
         return elst_p
+
+    def _block_elst_point(
+        self,
+        r_b: Tensor,
+        rhat: Tensor,
+        i: Tensor,
+        j: Tensor,
+        q: Tensor,
+        mu: Tensor,
+        th: Tensor,
+    ) -> Tensor:
+        return physics.elst_point_pairs_single(
+            r_b, rhat, q[i], q[j], mu[i], mu[j], th[i], th[j]
+        )
 
     def _block_sr(
         self,
@@ -1201,15 +1263,23 @@ class FF4FullEnergy(nn.Module):
             c_dir = self.pol_field_scale()
             bp_f = beta_pol * c_dir
             bp_i, bp_j = bp_f[i], bp_f[j]
-            f_pair = physics.by_range(
-                physics.permanent_field_net_pair,
-                r_b * torch.minimum(bp_i, bp_j),
-                self.point_x,
-                self.kernel_mode,
-                r_b, rhat, bp_i, bp_j,
-                q[i], mu[i], th[i],
-                q[j], mu[j], th[j],
-            )
+            if torch.compiler.is_compiling():
+                f_pair = physics.permanent_field_net_pair(
+                    r_b, rhat, bp_i, bp_j,
+                    q[i], mu[i], th[i],
+                    q[j], mu[j], th[j],
+                    mode=self.kernel_mode,
+                )
+            else:
+                f_pair = physics.by_range(
+                    physics.permanent_field_net_pair,
+                    r_b * torch.minimum(bp_i, bp_j),
+                    self.point_x,
+                    self.kernel_mode,
+                    r_b, rhat, bp_i, bp_j,
+                    q[i], mu[i], th[i],
+                    q[j], mu[j], th[j],
+                )
         else:
             probe, source = torch.cat([i, j]), torch.cat([j, i])
             r2, rh2 = torch.cat([r_b, r_b]), torch.cat([-rhat, rhat])
@@ -1221,15 +1291,41 @@ class FF4FullEnergy(nn.Module):
                 "M": shell_M[source], "T": shell_T[source], "bs": shell_b[source],
             }
             bp = beta_pol[probe]
-            f2 = physics.by_range(
-                physics.permanent_field,
-                r2 * torch.minimum(bp, self._beta_min(src_s)),
-                self.point_x,
-                self.kernel_mode,
-                r2, rh2, bp, src_s,
-            )
+            if torch.compiler.is_compiling():
+                f2 = physics.permanent_field(
+                    r2, rh2, bp, src_s, mode=self.kernel_mode,
+                )
+            else:
+                f2 = physics.by_range(
+                    physics.permanent_field,
+                    r2 * torch.minimum(bp, self._beta_min(src_s)),
+                    self.point_x,
+                    self.kernel_mode,
+                    r2, rh2, bp, src_s,
+                )
             f_pair = torch.stack([f2[:n_pairs], f2[n_pairs:]], dim=1)
         return f_pair * g_pol[:, None, None]
+
+    def _block_pol_field_point(
+        self,
+        r_b: Tensor,
+        rhat: Tensor,
+        i: Tensor,
+        j: Tensor,
+        q: Tensor,
+        mu: Tensor,
+        th: Tensor,
+    ) -> Tensor:
+        return physics.permanent_field_net_pair_point(
+            r_b, rhat, q[i], mu[i], th[i], q[j], mu[j], th[j]
+        )
+
+    def _point_split_threshold(self) -> float | None:
+        if self.kernel_mode in ("table", "table2d"):
+            return min(float(self.point_x), K.X_TAB) if self.point_x is not None else K.X_TAB
+        if self.point_x is not None:
+            return float(self.point_x)
+        return None
 
     def _block_pol_solve(
         self,
@@ -1254,7 +1350,9 @@ class FF4FullEnergy(nn.Module):
         }
         e_pol_h, p_ind, pol_det = physics.polarization(
             R_b, sqrt_alpha, beta_pol, field, layout,
-            use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
+            use_cholesky=True,
+            point_x=None if torch.compiler.is_compiling() else self.point_x,
+            mode=self.kernel_mode,
             check_spd=False, dipole_ift=dipole_ift,
             exact_2nd_order=False, return_details=True,
         )
@@ -1331,16 +1429,26 @@ class FF4FullEnergy(nn.Module):
                 num_unpaired = (z_sum - q_mon.round().long()) & 1
             q_trunk = torch.zeros_like(q_mon)
 
-        edges_in = edges.t().contiguous().t() if use_compiled else edges
-        trunk_fn = _blocks["trunk"] if use_compiled else self._block_trunk
-        x, ev, q_so3lr = trunk_fn(z, R_td, edges_in, mon, q_trunk, num_unpaired)
-
         src, dst = edges
         if fast_near:
+            near_idx = batch["pair_near_idx"]
+            i_n, j_n = i[near_idx], j[near_idx]
+            if use_compiled and near_idx.shape[0] >= 2 and "trunk_undir" in _blocks:
+                x, ev, q_so3lr = _blocks["trunk_undir"](
+                    z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
+                )
+            elif not use_compiled:
+                x, ev, q_so3lr = self._block_trunk_undir(
+                    z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
+                )
+            else:
+                edges_in = edges.t().contiguous().t()
+                x, ev, q_so3lr = _blocks["trunk"](
+                    z, R_td, edges_in, mon, q_trunk, num_unpaired
+                )
             # Fast deduplicated path: edges == [ai[near], aj[near]] + [aj[near], ai[near]].
             # Evaluate edge geometry, RBF, cutoff, and symmetric TopologyHead ONCE on
             # undirected near pairs (1/3 FLOPs, zero host-sync torch.nonzero).
-            near_idx = batch["pair_near_idx"]
             tap_fn = (
                 _blocks["topo_adapter"]
                 if use_compiled
@@ -1352,6 +1460,9 @@ class FF4FullEnergy(nn.Module):
             h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
             at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
         else:
+            edges_in = edges.t().contiguous().t() if use_compiled else edges
+            trunk_fn = _blocks["trunk"] if use_compiled else self._block_trunk
+            x, ev, q_so3lr = trunk_fn(z, R_td, edges_in, mon, q_trunk, num_unpaired)
             U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
             w_msg_vec = self._msg_weights_vec(td)
             near_idx = None
@@ -1417,14 +1528,55 @@ class FF4FullEnergy(nn.Module):
                 self.screen_pol_logits, n_pairs, pd
             )
 
-            # Electrostatics
+            x_split = self._point_split_threshold()
+
+            # Electrostatics (range-split damped vs exact point-multipole for large pair batches)
             if self.use_elst:
                 elst_fn = _blocks["elst"] if use_compiled else self._block_elst
-                elst_p = elst_fn(
-                    r_b, rhat, z, zf, i, j, s_elst,
-                    at["n_act"], at["beta"], at["q"],
-                    at["shell_M"], at["shell_T"], at["shell_b"],
+                elst_pt_fn = (
+                    _blocks["elst_point"]
+                    if (use_compiled and "elst_point" in _blocks)
+                    else self._block_elst_point
                 )
+                did_split_elst = False
+                if x_split is not None and not self.sr_shell and n_pairs >= 65_536:
+                    b_atom_min = torch.minimum(
+                        torch.minimum(at["beta"].detach(), at["beta_def"].detach()),
+                        self._beta_core_eff[z].to(pd),
+                    )
+                    far_elst = (
+                        r_b.detach() * torch.minimum(b_atom_min[i], b_atom_min[j]) > x_split
+                    ) & (r_ang.detach() >= self.r_cut_topo)
+                    d_idx = torch.nonzero(~far_elst, as_tuple=True)[0]
+                    f_idx = torch.nonzero(far_elst, as_tuple=True)[0]
+                    if d_idx.shape[0] >= 2 and f_idx.shape[0] >= 2:
+                        s_elst_d = s_elst[d_idx] if s_elst is not None else None
+                        el_d = elst_fn(
+                            r_b[d_idx], rhat[d_idx], z, zf, i[d_idx], j[d_idx], s_elst_d,
+                            at["n_act"], at["beta"], at["q"],
+                            at["shell_M"], at["shell_T"], at["shell_b"],
+                        )
+                        el_f = elst_pt_fn(
+                            r_b[f_idx], rhat[f_idx], i[f_idx], j[f_idx],
+                            at["q"], at["mu"], at["th"],
+                        )
+                        elst_p = (
+                            r_b.new_zeros(n_pairs)
+                            .index_put((d_idx,), el_d)
+                            .index_put((f_idx,), el_f)
+                        )
+                        did_split_elst = True
+                    elif d_idx.shape[0] == 0 and f_idx.shape[0] >= 2:
+                        elst_p = elst_pt_fn(
+                            r_b, rhat, i, j, at["q"], at["mu"], at["th"],
+                        )
+                        did_split_elst = True
+                if not did_split_elst:
+                    elst_p = elst_fn(
+                        r_b, rhat, z, zf, i, j, s_elst,
+                        at["n_act"], at["beta"], at["q"],
+                        at["shell_M"], at["shell_T"], at["shell_b"],
+                    )
             else:
                 elst_p = r_b.new_zeros(n_pairs)
 
@@ -1453,6 +1605,7 @@ class FF4FullEnergy(nn.Module):
                     .index_add(0, i, f_pair[:, 0])
                     .index_add(0, j, f_pair[:, 1])
                 )
+                sa_pol = at["sqrt_alpha"] if self.alpha_anisotropy else at["sqrt_alpha"][:, 0, 0]
                 if (
                     use_compiled
                     and batch["pol_k"].shape[0] >= 2
@@ -1460,7 +1613,7 @@ class FF4FullEnergy(nn.Module):
                     and batch["slots"].shape[1] >= 2
                 ):
                     e_pol_h, p_ind, p_for_dip = _blocks["pol_solve"](
-                        R_b, at["sqrt_alpha"], at["beta_pol"], field,
+                        R_b, sa_pol, at["beta_pol"], field,
                         batch["pol_k"], batch["pol_l"], batch["pol_dimer"],
                         batch["pol_lk"], batch["pol_ll"],
                         batch["atom_local"], batch["atom_dimer"], batch["slots"],
@@ -1469,7 +1622,7 @@ class FF4FullEnergy(nn.Module):
                     n_spd_fb = 0
                 else:
                     e_pol_h, p_ind, pol_det = physics.polarization(
-                        R_b, at["sqrt_alpha"], at["beta_pol"], field, batch,
+                        R_b, sa_pol, at["beta_pol"], field, batch,
                         use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
                         check_spd=self.check_spd, dipole_ift=compute_dipole_grad,
                         exact_2nd_order=need_2nd, return_details=True,
@@ -1674,6 +1827,7 @@ class FF4FullEnergy(nn.Module):
                 .index_add(0, ai, f_same[:, 0])
                 .index_add(0, aj, f_same[:, 1])
             )
+            sa_pol = at["sqrt_alpha"] if self.alpha_anisotropy else at["sqrt_alpha"][:, 0, 0]
             if (
                 _blocks is not None
                 and mon_layout["pol_k"].shape[0] >= 2
@@ -1681,7 +1835,7 @@ class FF4FullEnergy(nn.Module):
                 and mon_layout["slots"].shape[1] >= 2
             ):
                 e_pol_mon_h, _, _ = _blocks["pol_solve"](
-                    R_b, at["sqrt_alpha"], at["beta_pol"], field_mon,
+                    R_b, sa_pol, at["beta_pol"], field_mon,
                     mon_layout["pol_k"], mon_layout["pol_l"], mon_layout["pol_dimer"],
                     mon_layout["pol_lk"], mon_layout["pol_ll"],
                     mon_layout["atom_local"], mon_layout["atom_dimer"], mon_layout["slots"],
@@ -1689,7 +1843,7 @@ class FF4FullEnergy(nn.Module):
                 )
             else:
                 e_pol_mon_h, _ = physics.polarization(
-                    R_b, at["sqrt_alpha"], at["beta_pol"], field_mon, mon_layout,
+                    R_b, sa_pol, at["beta_pol"], field_mon, mon_layout,
                     use_cholesky=True, point_x=self.point_x, mode=self.kernel_mode,
                     check_spd=self.check_spd,
                 )
@@ -1864,10 +2018,17 @@ class CompiledFF4(nn.Module):
             "trunk": _wrap_dynamic_block(
                 model._block_trunk, dim1_args=(2,), dim0_skip=(2,), **options
             ),
+            "trunk_undir": _wrap_dynamic_block(
+                model._block_trunk_undir, **options
+            ),
+            "trunk_undir_from_x0": _wrap_dynamic_block(
+                model._block_trunk_undir_from_x0, **options
+            ),
             "topo_adapter": _wrap_dynamic_block(
                 model._block_topo_adapter_props, **options
             ),
             "elst": _wrap_dynamic_block(model._block_elst, **options),
+            "elst_point": _wrap_dynamic_block(model._block_elst_point, **options),
             "sr": _wrap_dynamic_block(model._block_sr, **options),
             "pol_field": _wrap_dynamic_block(model._block_pol_field, **options),
             # slots (arg 11) has shape (n, m): both dims 0 and 1 are dynamic
@@ -1950,6 +2111,15 @@ class CompiledFF4(nn.Module):
                 )(r_b, rhat, n_act, beta, q, shell_M, shell_T, shell_b)
                 return (ep, *grads)
 
+        def _elst_point_vjp(r_b, rhat, i, j, q, mu, th):
+            def f(rb, rh, qq, mm, tt):
+                ep = m._block_elst_point(rb, rh, i, j, qq, mm, tt)
+                return (ep * scale_h).sum(), ep
+            grads, (_, ep) = torch.func.grad_and_value(
+                f, argnums=(0, 1, 2, 3, 4), has_aux=True
+            )(r_b, rhat, q, mu, th)
+            return (ep, *grads)
+
         def _sr_vjp(
             r_b, rhat, r_ang, z, zf, i, j, s_exch, s_ct,
             A, B, D, C, eta_B, vecs, tens, alpha_iso, eta,
@@ -1977,7 +2147,9 @@ class CompiledFF4(nn.Module):
             def f(rb, sa, bp, fl):
                 ep, p_ind, det = physics.polarization(
                     rb, sa, bp, fl, layout,
-                    use_cholesky=True, point_x=m.point_x, mode=m.kernel_mode,
+                    use_cholesky=True,
+                    point_x=None if torch.compiler.is_compiling() else m.point_x,
+                    mode=m.kernel_mode,
                     check_spd=False, dipole_ift=False, exact_2nd_order=True,
                     return_details=True,
                 )
@@ -1996,11 +2168,10 @@ class CompiledFF4(nn.Module):
                 fp = m._block_pol_field(
                     rb, rh, z, zf, i, j, gp, bp, na, bt, qq, mu_, th_, sm, st, sb
                 )
-                return (fp * cot_fp).sum(), fp
-            grads, (_, fp) = torch.func.grad_and_value(
-                f, argnums=tuple(range(12)), has_aux=True
+                return (fp * cot_fp).sum()
+            return torch.func.grad(
+                f, argnums=tuple(range(12))
             )(r_b, rhat, g_pol, beta_pol, n_act, beta, q, mu, th, shell_M, shell_T, shell_b)
-            return (fp, *grads)
 
         def _tap_vjp(
             z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
@@ -2022,8 +2193,15 @@ class CompiledFF4(nn.Module):
                 return (x * cot_x).sum() + (ev * cot_ev).sum() + (qs * cot_qs).sum()
             return torch.func.grad(f)(R_td)
 
+        def _trunk_undir_vjp(z, R_td, i_u, j_u, mon, q_trunk, x0, cot_x, cot_ev, cot_qs):
+            def f(rt):
+                x, ev, qs = m._block_trunk_undir_from_x0(z, rt, i_u, j_u, mon, q_trunk, x0)
+                return (x * cot_x).sum() + (ev * cot_ev).sum() + (qs * cot_qs).sum()
+            return torch.func.grad(f)(R_td)
+
         self._vjp_blocks = {
             "elst_vjp": _wrap_dynamic_block(_elst_vjp, **opts),
+            "elst_point_vjp": _wrap_dynamic_block(_elst_point_vjp, **opts),
             "sr_vjp": _wrap_dynamic_block(_sr_vjp, **opts),
             "pol_solve_vjp": (
                 _wrap_dynamic_block(_pol_solve_vjp, dim1_args=(11,), **opts)
@@ -2035,6 +2213,7 @@ class CompiledFF4(nn.Module):
             "trunk_vjp": _wrap_dynamic_block(
                 _trunk_vjp, dim1_args=(2,), dim0_skip=(2,), **opts
             ),
+            "trunk_undir_vjp": _wrap_dynamic_block(_trunk_undir_vjp, **opts),
         }
         return self._vjp_blocks
 
@@ -2119,7 +2298,21 @@ class CompiledFF4(nn.Module):
         with fx_config.patch(use_duck_shape=False), \
                 torch._dynamo.config.patch(specialize_float=True), \
                 torch.backends.opt_einsum.flags(enabled=False):
-            x, ev, q_so3lr = fwd["trunk"](z, R_td, edges_in, mon, q_trunk, num_unpaired)
+            use_undir = near_idx.shape[0] >= 2
+            x0_trunk = None
+            if use_undir:
+                i_n, j_n = i[near_idx], j[near_idx]
+                x0_trunk = m.so3lr_trunk.init_node_features(
+                    z, mon, q_trunk, num_unpaired,
+                    dtype=td, use_charge_embed=m.use_charge_embed,
+                )
+                x, ev, q_so3lr = fwd["trunk_undir_from_x0"](
+                    z, R_td, i_n, j_n, mon, q_trunk, x0_trunk
+                )
+            else:
+                x, ev, q_so3lr = fwd["trunk"](
+                    z, R_td, edges_in, mon, q_trunk, num_unpaired
+                )
             tap_out = fwd["topo_adapter"](
                 z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
             )
@@ -2129,6 +2322,7 @@ class CompiledFF4(nn.Module):
             R_b = R.to(pd) * ANG2BOHR
             zf = z.to(pd)
             topo_elst = m.elst_screen == "topo"
+            x_split = m._point_split_threshold()
 
             def _geom_screen(Rb_in, tp_in):
                 r_b_, rhat_ = K.safe_unit(Rb_in[j] - Rb_in[i])
@@ -2149,28 +2343,95 @@ class CompiledFF4(nn.Module):
 
             cot_at = {k: torch.zeros_like(at[k]) for k in _ATOM_PROP_KEYS}
 
-            # 1. Electrostatics + VJP
-            if topo_elst:
-                el_out = vjp["elst_vjp"](
-                    r_b, rhat, z, zf, i, j, s_elst,
-                    at["n_act"], at["beta"], at["q"],
-                    at["shell_M"], at["shell_T"], at["shell_b"],
+            # 1. Electrostatics + VJP (range-split damped vs exact point-multipole for large batches)
+            did_split_elst = False
+            if x_split is not None and not m.sr_shell and n_pairs >= 32_768:
+                b_atom_min = torch.minimum(
+                    torch.minimum(at["beta"].detach(), at["beta_def"].detach()),
+                    m._beta_core_eff[z].to(pd),
                 )
-                elst_p = el_out[0]
-                cot_rb, cot_rh, cot_se = el_out[1], el_out[2], el_out[3]
-                el_at_grads = el_out[4:]
-            else:
-                el_out = vjp["elst_vjp"](
-                    r_b, rhat, z, zf, i, j,
-                    at["n_act"], at["beta"], at["q"],
-                    at["shell_M"], at["shell_T"], at["shell_b"],
-                )
-                elst_p = el_out[0]
-                cot_rb, cot_rh = el_out[1], el_out[2]
-                cot_se = torch.zeros_like(s_elst)
-                el_at_grads = el_out[3:]
-            for k, g in zip(("n_act", "beta", "q", "shell_M", "shell_T", "shell_b"), el_at_grads):
-                cot_at[k] = cot_at[k] + g
+                far_elst = (
+                    r_b.detach() * torch.minimum(b_atom_min[i], b_atom_min[j]) > x_split
+                ) & (r_ang.detach() >= m.r_cut_topo)
+                d_idx = torch.nonzero(~far_elst, as_tuple=True)[0]
+                f_idx = torch.nonzero(far_elst, as_tuple=True)[0]
+                if d_idx.shape[0] >= 2 and f_idx.shape[0] >= 2:
+                    if topo_elst:
+                        el_d = vjp["elst_vjp"](
+                            r_b[d_idx], rhat[d_idx], z, zf, i[d_idx], j[d_idx], s_elst[d_idx],
+                            at["n_act"], at["beta"], at["q"],
+                            at["shell_M"], at["shell_T"], at["shell_b"],
+                        )
+                        cot_se = r_b.new_zeros(n_pairs).index_put((d_idx,), el_d[3])
+                        el_d_grads = el_d[4:]
+                    else:
+                        el_d = vjp["elst_vjp"](
+                            r_b[d_idx], rhat[d_idx], z, zf, i[d_idx], j[d_idx],
+                            at["n_act"], at["beta"], at["q"],
+                            at["shell_M"], at["shell_T"], at["shell_b"],
+                        )
+                        cot_se = torch.zeros_like(s_elst)
+                        el_d_grads = el_d[3:]
+                    el_f = vjp["elst_point_vjp"](
+                        r_b[f_idx], rhat[f_idx], i[f_idx], j[f_idx],
+                        at["q"], at["mu"], at["th"],
+                    )
+                    elst_p = (
+                        r_b.new_zeros(n_pairs)
+                        .index_put((d_idx,), el_d[0])
+                        .index_put((f_idx,), el_f[0])
+                    )
+                    cot_rb = (
+                        r_b.new_zeros(n_pairs)
+                        .index_put((d_idx,), el_d[1])
+                        .index_put((f_idx,), el_f[1])
+                    )
+                    cot_rh = (
+                        rhat.new_zeros(rhat.shape)
+                        .index_put((d_idx,), el_d[2])
+                        .index_put((f_idx,), el_f[2])
+                    )
+                    for k, g in zip(
+                        ("n_act", "beta", "q", "shell_M", "shell_T", "shell_b"), el_d_grads
+                    ):
+                        cot_at[k] = cot_at[k] + g
+                    for k, g in zip(("q", "mu", "th"), el_f[3:]):
+                        cot_at[k] = cot_at[k] + g
+                    did_split_elst = True
+                elif d_idx.shape[0] == 0 and f_idx.shape[0] >= 2:
+                    el_f = vjp["elst_point_vjp"](
+                        r_b, rhat, i, j, at["q"], at["mu"], at["th"],
+                    )
+                    elst_p, cot_rb, cot_rh = el_f[0], el_f[1], el_f[2]
+                    cot_se = torch.zeros_like(s_elst)
+                    for k, g in zip(("q", "mu", "th"), el_f[3:]):
+                        cot_at[k] = cot_at[k] + g
+                    did_split_elst = True
+
+            if not did_split_elst:
+                if topo_elst:
+                    el_out = vjp["elst_vjp"](
+                        r_b, rhat, z, zf, i, j, s_elst,
+                        at["n_act"], at["beta"], at["q"],
+                        at["shell_M"], at["shell_T"], at["shell_b"],
+                    )
+                    elst_p = el_out[0]
+                    cot_rb, cot_rh, cot_se = el_out[1], el_out[2], el_out[3]
+                    el_at_grads = el_out[4:]
+                else:
+                    el_out = vjp["elst_vjp"](
+                        r_b, rhat, z, zf, i, j,
+                        at["n_act"], at["beta"], at["q"],
+                        at["shell_M"], at["shell_T"], at["shell_b"],
+                    )
+                    elst_p = el_out[0]
+                    cot_rb, cot_rh = el_out[1], el_out[2]
+                    cot_se = torch.zeros_like(s_elst)
+                    el_at_grads = el_out[3:]
+                for k, g in zip(
+                    ("n_act", "beta", "q", "shell_M", "shell_T", "shell_b"), el_at_grads
+                ):
+                    cot_at[k] = cot_at[k] + g
 
             # 2. Short-range (exch + CT + disp + NLH) + VJP
             sr_out = vjp["sr_vjp"](
@@ -2201,15 +2462,20 @@ class CompiledFF4(nn.Module):
                 .index_add(0, i, f_pair[:, 0])
                 .index_add(0, j, f_pair[:, 1])
             )
+            sa_pol = at["sqrt_alpha"] if m.alpha_anisotropy else at["sqrt_alpha"][:, 0, 0]
             ps_out = vjp["pol_solve_vjp"](
-                R_b, at["sqrt_alpha"], at["beta_pol"], field,
+                R_b, sa_pol, at["beta_pol"], field,
                 batch["pol_k"], batch["pol_l"], batch["pol_dimer"],
                 batch["pol_lk"], batch["pol_ll"],
                 batch["atom_local"], batch["atom_dimer"], batch["slots"],
             )
             e_pol_h, p_ind, p_for_dip = ps_out[:3]
             cot_Rb_pol, g_sa, g_bp_ps, cot_field = ps_out[3:]
-            cot_at["sqrt_alpha"] = cot_at["sqrt_alpha"] + g_sa
+            if m.alpha_anisotropy:
+                cot_at["sqrt_alpha"] = cot_at["sqrt_alpha"] + g_sa
+            else:
+                eye3 = torch.eye(3, dtype=pd, device=z.device)
+                cot_at["sqrt_alpha"] = cot_at["sqrt_alpha"] + (g_sa * (1.0 / 3.0))[:, None, None] * eye3
             cot_at["beta_pol"] = cot_at["beta_pol"] + g_bp_ps
 
             pf_out = vjp["pol_field_vjp"](
@@ -2219,12 +2485,12 @@ class CompiledFF4(nn.Module):
                 at["shell_M"], at["shell_T"], at["shell_b"],
                 cot_field,
             )
-            cot_rb = cot_rb + pf_out[1]
-            cot_rh = cot_rh + pf_out[2]
-            cot_gp = pf_out[3]
+            cot_rb = cot_rb + pf_out[0]
+            cot_rh = cot_rh + pf_out[1]
+            cot_gp = pf_out[2]
             for k, g in zip(
                 ("beta_pol", "n_act", "beta", "q", "mu", "th", "shell_M", "shell_T", "shell_b"),
-                pf_out[4:],
+                pf_out[3:],
             ):
                 cot_at[k] = cot_at[k] + g
 
@@ -2265,10 +2531,17 @@ class CompiledFF4(nn.Module):
                 z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
                 cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
             )
-            cot_R_td_trunk = vjp["trunk_vjp"](
-                z, R_td, edges_in, mon, q_trunk, num_unpaired,
-                cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
-            )
+            if use_undir:
+                assert x0_trunk is not None
+                cot_R_td_trunk = vjp["trunk_undir_vjp"](
+                    z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
+                    cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                )
+            else:
+                cot_R_td_trunk = vjp["trunk_vjp"](
+                    z, R_td, edges_in, mon, q_trunk, num_unpaired,
+                    cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                )
 
         elst_p_kcal = elst_p * H2KCAL
         exch_p_kcal = exch_p * H2KCAL

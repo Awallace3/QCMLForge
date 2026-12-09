@@ -23,7 +23,8 @@ from . import kernels as K
 
 __all__ = ["A_POL", "beta_pol", "charge_transfer_pairs", "dispersion_pairs",
            "exchange_pairs", "elst_pairs", "elst_pairs_single",
-           "permanent_field", "permanent_field_net", "permanent_field_net_pair",
+           "elst_point_pairs_single", "permanent_field", "permanent_field_net",
+           "permanent_field_net_pair", "permanent_field_net_pair_point",
            "transverse_invariants", "polarization", "polarization_system",
            "solve_spd_cholesky", "cg_solve", "by_range", "expm_sym"]
 
@@ -206,6 +207,48 @@ def elst_pairs_single(r: Tensor, rhat: Tensor, i: dict, j: dict,
     return energy + mm
 
 
+def elst_point_pairs_single(
+    r: Tensor,
+    rhat: Tensor,
+    qi: Tensor,
+    qj: Tensor,
+    Mi: Tensor,
+    Mj: Tensor,
+    Ti: Tensor,
+    Tj: Tensor,
+) -> Tensor:
+    """Exact undamped point-multipole Coulomb energy (E_h) per pair.
+
+    Mathematically identical to :func:`elst_pairs_single` in the point limit
+    (``x_min > X_TAB`` where ``BAR1 = 0``, ``CHARGE_SHELL = (R^-2, R^-3)``,
+    ``MM = (R^-3, ..., R^-5)``, and ``z - n_core - n_act == q``), using pure
+    register arithmetic with zero kernel table lookups or exponent gradients.
+    """
+    inv_r = 1.0 / r
+    inv_r2 = inv_r * inv_r
+    inv_r3 = inv_r2 * inv_r
+    inv_r4 = inv_r2 * inv_r2
+    inv_r5 = inv_r4 * inv_r
+
+    ui, uj = _dot(Mi, rhat), _dot(Mj, rhat)
+    Ri, Rj = _mat_vec(Ti, rhat), _mat_vec(Tj, rhat)
+    ti, tj = _dot(Ri, rhat), _dot(Rj, rhat)
+
+    e1 = qi * qj * inv_r
+    e2 = (-qi * uj + qj * ui) * inv_r2
+    e3 = (qi * tj + qj * ti - (3.0 * ui * uj - _dot(Mi, Mj))) * inv_r3
+    e4 = (
+        5.0 * (ui * tj - uj * ti)
+        - 2.0 * (_dot(Mi, Rj) - _dot(Mj, Ri))
+    ) * inv_r4
+    e5 = (
+        (35.0 / 3.0) * ti * tj
+        - (20.0 / 3.0) * _dot(Ri, Rj)
+        + (2.0 / 3.0) * (Ti * Tj).sum((-1, -2))
+    ) * inv_r5
+    return e1 + e2 + e3 + e4 + e5
+
+
 def permanent_field(r: Tensor, rhat: Tensor, beta_probe: Tensor, src: dict,
                     mode: str = "exact") -> Tensor:
     """Field (E_h/(e bohr)) of ``src``'s two-shell density on a
@@ -284,6 +327,43 @@ def permanent_field_net_pair(
     return torch.stack([f_on_i, f_on_j], dim=1)
 
 
+def permanent_field_net_pair_point(
+    r: Tensor,
+    rhat: Tensor,
+    qi: Tensor,
+    mui: Tensor,
+    thi: Tensor,
+    qj: Tensor,
+    muj: Tensor,
+    thj: Tensor,
+) -> Tensor:
+    """Exact point-multipole limit of :func:`permanent_field_net_pair`
+    (``x_min > X_TAB``), with zero table lookups or exponent gradients."""
+    inv_r = 1.0 / r
+    inv_r2 = inv_r * inv_r
+    inv_r3 = inv_r2 * inv_r
+    inv_r4 = inv_r2 * inv_r2
+
+    ur_j = _dot(muj, rhat)
+    th_r_j = _mat_vec(thj, rhat)
+    tr_j = _dot(th_r_j, rhat)
+    f_on_i = (
+        (-inv_r2 * qj + 3.0 * inv_r3 * ur_j - 5.0 * inv_r4 * tr_j)[:, None] * rhat
+        - inv_r3[:, None] * muj
+        + 2.0 * inv_r4[:, None] * th_r_j
+    )
+
+    ur_i = _dot(mui, rhat)
+    th_r_i = _mat_vec(thi, rhat)
+    tr_i = _dot(th_r_i, rhat)
+    f_on_j = (
+        (inv_r2 * qi + 3.0 * inv_r3 * ur_i + 5.0 * inv_r4 * tr_i)[:, None] * rhat
+        - inv_r3[:, None] * mui
+        - 2.0 * inv_r4[:, None] * th_r_i
+    )
+    return torch.stack([f_on_i, f_on_j], dim=1)
+
+
 def transverse_invariants(rhat: Tensor, ui: Tensor, Qi: Tensor, uj: Tensor,
                           Qj: Tensor) -> Tensor:
     """FF-1's swap-symmetric SO(2) invariants omega (P, 4), elementwise."""
@@ -353,6 +433,13 @@ def cg_solve(A: Tensor, rhs: Tensor, n_iter: int) -> Tensor:
     return x
 
 
+def _scale_vec(sqrt_alpha: Tensor, v: Tensor) -> Tensor:
+    """Apply ``sqrt_alpha @ v`` supporting both isotropic ``(N,)`` and tensor ``(N, 3, 3)``."""
+    if sqrt_alpha.ndim == 1:
+        return sqrt_alpha[:, None] * v
+    return _mat_vec(sqrt_alpha, v)
+
+
 def polarization_system(sqrt_alpha: Tensor, rhat: Tensor, l33: Tensor, l53: Tensor,
                         rhs: Tensor, b: dict) -> tuple[Tensor, Tensor]:
     """The dense whitened system ``A = I + K`` (n, 3m, 3m) and its right-hand
@@ -361,11 +448,20 @@ def polarization_system(sqrt_alpha: Tensor, rhat: Tensor, l33: Tensor, l53: Tens
     k, l, d = b["pol_k"], b["pol_l"], b["pol_dimer"]
     lk, ll, local, adim = b["pol_lk"], b["pol_ll"], b["atom_local"], b["atom_dimer"]
     n, m = b["slots"].shape
-    S_k, S_l = sqrt_alpha[k].detach(), sqrt_alpha[l].detach()
-    sk, sl = _mat_vec(S_k, rhat.detach()), _mat_vec(S_l, rhat.detach())
-    SS = (S_k[..., :, :, None] * S_l[..., None, :, :]).sum(-2)
-    Kkl = (l33.detach()[:, None, None] * SS
-           - 3.0 * l53.detach()[:, None, None] * sk[:, :, None] * sl[:, None, :])
+    rh_d = rhat.detach()
+    if sqrt_alpha.ndim == 1:
+        s_kl = (sqrt_alpha[k].detach() * sqrt_alpha[l].detach())[:, None, None]
+        eye3 = torch.eye(3, dtype=rh_d.dtype, device=rh_d.device)
+        Kkl = s_kl * (
+            l33.detach()[:, None, None] * eye3
+            - 3.0 * l53.detach()[:, None, None] * rh_d[:, :, None] * rh_d[:, None, :]
+        )
+    else:
+        S_k, S_l = sqrt_alpha[k].detach(), sqrt_alpha[l].detach()
+        sk, sl = _mat_vec(S_k, rh_d), _mat_vec(S_l, rh_d)
+        SS = (S_k[..., :, :, None] * S_l[..., None, :, :]).sum(-2)
+        Kkl = (l33.detach()[:, None, None] * SS
+               - 3.0 * l53.detach()[:, None, None] * sk[:, :, None] * sl[:, None, :])
     blocks = rhs.new_zeros((n, m, m, 3, 3))
     blocks = blocks.index_put((d, lk, ll), Kkl).index_put((d, ll, lk),
                                                            Kkl.transpose(1, 2))
@@ -467,7 +563,7 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
                    r * torch.minimum(beta_p[k], beta_p[l]), point_x, mode,
                    beta_p[k], beta_p[l], r)
     l33, l53 = lam[:, 0], lam[:, 1]
-    rhs = _mat_vec(sqrt_alpha, field)                            # (N, 3)
+    rhs = _scale_vec(sqrt_alpha, field)                          # (N, 3)
     L_chol: Tensor | None = None
     A_eff: Tensor | None = None
     n_spd_fallback = 0
@@ -494,12 +590,12 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
         #   - since dU/dw(w*) = 0 and d/dtheta[dU/dw(w_ift)] = 0 identically,
         #     U(w_ift) yields exact 1st-order forces AND exact 2nd-order
         #     d(-dU/dR)/dtheta without differentiating through Cholesky.
-        p_star = _mat_vec(sqrt_alpha, w_star)
+        p_star = _scale_vec(sqrt_alpha, w_star)
         pk0, pl0 = p_star[k], p_star[l]
         tp_k = l33[:, None] * pl0 - 3.0 * l53[:, None] * _dot(pl0, rhat)[:, None] * rhat
         tp_l = l33[:, None] * pk0 - 3.0 * l53[:, None] * _dot(pk0, rhat)[:, None] * rhat
         tp = R_b.new_zeros(R_b.shape).index_add(0, k, tp_k).index_add(0, l, tp_l)
-        r_grad = rhs - _mat_vec(sqrt_alpha, tp)
+        r_grad = rhs - _scale_vec(sqrt_alpha, tp)
         delta_r = r_grad - r_grad.detach()
         delta_dense = (rhs.new_zeros((n, m, 3))
                        .index_put((adim, local), delta_r)
@@ -512,13 +608,13 @@ def polarization(R_b: Tensor, sqrt_alpha: Tensor, beta_p: Tensor, field: Tensor,
             dw_dense = torch.linalg.solve(A_eff, delta_dense)
         dw = dw_dense.reshape(n, m, 3)[adim, local]
         w_ift = w_star + dw
-        p_dipole = _mat_vec(sqrt_alpha, w_ift)
+        p_dipole = _scale_vec(sqrt_alpha, w_ift)
     else:
         w_ift = w_star
         p_dipole = None
 
     w_e = w_ift if exact_2nd_order else w_star
-    p = p_dipole if (exact_2nd_order and p_dipole is not None) else _mat_vec(sqrt_alpha, w_e)
+    p = p_dipole if (exact_2nd_order and p_dipole is not None) else _scale_vec(sqrt_alpha, w_e)
     per_atom = 0.5 * _dot(w_e, w_e) - _dot(p, field)
     pk, pl = p[k], p[l]
     per_pair = l33 * _dot(pk, pl) - 3.0 * l53 * _dot(pk, rhat) * _dot(pl, rhat)
