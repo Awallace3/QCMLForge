@@ -349,11 +349,16 @@ class SO3kratesLayer(nn.Module):
         # Node-level Q, K, V projections + QK RMSNorm (identical to edge-level, faster)
         x1_h = x.view(n, h, self.d_head1)
         x2_h = x.view(n, nd, self.d_head2)
-        q1 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wq1, x1_h))
-        k1 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wk1, x1_h))
-        v1 = torch.einsum("hij,nhj->nhi", self.Wv1, x1_h)
-        q2 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wq2, x2_h))
-        k2 = rms_norm(torch.einsum("hij,nhj->nhi", self.Wk2, x2_h))
+        # one batched matmul per head family (q/k/v stacked on the output axis)
+        d1, d2 = self.d_head1, self.d_head2
+        qkv1 = torch.einsum("hij,nhj->nhi",
+                            torch.cat([self.Wq1, self.Wk1, self.Wv1], dim=1), x1_h)
+        qk2 = torch.einsum("hij,nhj->nhi", torch.cat([self.Wq2, self.Wk2], dim=1), x2_h)
+        q1 = rms_norm(qkv1[..., :d1])
+        k1 = rms_norm(qkv1[..., d1:2 * d1])
+        v1 = qkv1[..., 2 * d1:]
+        q2 = rms_norm(qk2[..., :d2])
+        k2 = rms_norm(qk2[..., d2:])
 
         inv_nbar = 1.0 / self.avg_num_neighbors
         alpha1 = (q1[src] * w1 * k1[dst]).sum(dim=-1) * inv_nbar * cut[:, None]
