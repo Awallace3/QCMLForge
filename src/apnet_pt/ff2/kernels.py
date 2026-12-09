@@ -165,7 +165,11 @@ def _reduced_table(x: Tensor, specs, two_center: bool) -> Tensor:
     """:func:`_reduced` from the cubic Hermite table (C1 in x), with the
     point limit past X_TAB."""
     tab = _table(specs, two_center, x.dtype, x.device)
-    xc = x.clamp(0.0, X_TAB)
+    # each branch gets its argument by where, not clamp (see _reduced): clamp has
+    # a zero gradient exactly at its bound, and x == X_TAB is hit in float32
+    is_far = x >= X_TAB
+    xc = torch.where(is_far, torch.full_like(x, X_TAB), x).clamp_min(0.0)
+    xf = torch.where(is_far, x, torch.full_like(x, X_TAB))
     s = xc / H_TAB
     idx = s.detach().floor().clamp_max(tab.shape[0] - 1)
     t = (s - idx)[..., None]
@@ -173,8 +177,8 @@ def _reduced_table(x: Tensor, specs, two_center: bool) -> Tensor:
     g = ((c[..., 3] * t + c[..., 2]) * t + c[..., 1]) * t + c[..., 0]
     near = g / _weight(xc.clamp_min(1e-300), specs)
     far = torch.stack([torch.zeros_like(x) if n == "bar1" else
-                       x.clamp_min(X_TAB) ** -p for n, p in specs], -1)
-    return torch.where((x > X_TAB)[..., None], far, near)
+                       xf ** -p for n, p in specs], -1)
+    return torch.where(is_far[..., None], far, near)
 
 
 def one_center_table(beta: Tensor, r: Tensor, specs) -> Tensor:
@@ -317,7 +321,11 @@ def two_center_table2d(beta_i: Tensor, beta_j: Tensor, r: Tensor, specs) -> Tens
     b, rho, r = torch.broadcast_tensors(b, rho, r)
     x = b * r
     tab = _table2d(specs, x.dtype, x.device)
-    su = torch.log1p(x.clamp(0.0, X_TAB)) * (N_U2 / _LU)
+    # near-branch argument by where, not clamp: clamp's gradient is zero exactly
+    # at X_TAB, which float32 x hits (a pair then lost its radial force)
+    is_far = x >= X_TAB
+    xn = torch.where(is_far, torch.full_like(x, X_TAB), x).clamp_min(0.0)
+    su = torch.log1p(xn) * (N_U2 / _LU)
     ss = torch.log(rho / RHO_TAB) * (N_S2 / _LS)
     iu = su.detach().floor().clamp(0, N_U2 - 1)
     i_s = ss.detach().floor().clamp(0, N_S2 - 1)
@@ -331,9 +339,9 @@ def two_center_table2d(beta_i: Tensor, beta_j: Tensor, r: Tensor, specs) -> Tens
             fs, ds_ = hs[..., 2 * ds, None], hs[..., 2 * ds + 1, None]
             g = g + (fu * fs * c[..., 0] + du_ * fs * c[..., 1]
                      + fu * ds_ * c[..., 2] + du_ * ds_ * c[..., 3])
-    near = g / _weight(x.clamp(1e-300, X_TAB), specs) * _powers(b, specs)
+    near = g / _weight(xn.clamp_min(1e-300), specs) * _powers(b, specs)
     far = point(r, x.shape, specs)
-    return torch.where((x > X_TAB)[..., None], far, near)
+    return torch.where(is_far[..., None], far, near)
 
 
 def safe_unit(vec: Tensor, eps: float = 1e-300) -> tuple[Tensor, Tensor]:

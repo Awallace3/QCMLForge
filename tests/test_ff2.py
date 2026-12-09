@@ -1276,3 +1276,30 @@ def test_ff2_charge_equilibration_fragment_qeq():
         pc, _ = comp(b)
         assert torch.allclose(pe, pc, rtol=0, atol=1e-10)
     assert counters["stats"]["unique_graphs"] == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_table_kernels_keep_radial_slope_at_x_tab(dtype):
+    """x = beta R exactly X_TAB (hit by float32 pairs near 8.8 A) must keep the
+    radial derivative; clamp at its bound used to zero it."""
+    from apnet_pt.ff2 import kernels as K
+
+    b = torch.tensor(2.5, dtype=dtype)
+    r0 = K.X_TAB / 2.5                              # x == X_TAB exactly
+    specs = K.MM
+
+    def slope(fn, r):
+        rr = torch.tensor(r, dtype=dtype, requires_grad=True)
+        g, = torch.autograd.grad(fn(rr).sum(), rr)
+        return float(g)
+
+    fns = {
+        "table2d": lambda rr: K.two_center_table2d(b, b * 1.25, rr, specs),
+        "table": lambda rr: K.two_center_table(b, b * 1.25, rr, specs),
+        "one_center": lambda rr: K.one_center_table(b, rr, K.CHARGE_SHELL),
+    }
+    for name, fn in fns.items():
+        at = slope(fn, r0)
+        side = 0.5 * (slope(fn, r0 * (1 - 1e-5)) + slope(fn, r0 * (1 + 1e-5)))
+        assert at != 0.0, name
+        assert abs(at - side) <= 1e-3 * abs(side), (name, at, side)
