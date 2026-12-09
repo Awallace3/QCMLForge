@@ -1,0 +1,18 @@
+# Server + compute manager + psi4 in one env, for a local test instance.
+#   conda env create -f examples/qca/environment.yml
+#   conda activate qcml-qca
+#   pip install --no-deps -e .        # from the repository root
+# --no-deps: qcmlforge.qca_datasets needs only the packages below, and the
+# full qcmlforge dependency list would pull in PyTorch.
+name: qcml-qca
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - qcfractal>=0.59       # server; also installs qcportal (the client)
+  - qcfractalcompute>=0.59  # compute manager
+  - postgresql            # qcfractal-server and FractalSnowflake run their own
+  - psi4                  # the QC program the workers call through QCEngine
+  - qcmanybody            # needed by manybody records
+  - pandas
+  - pyyaml

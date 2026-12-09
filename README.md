@@ -76,6 +76,27 @@ A QCArchive+QCMLForge+Cybershuttle workshop demo is available
 demonstrates a complete workflow of using QCArchive to generate QM data and
 then training AP-Net models with QCMLForge.
 
+## QCArchive dataset examples
+`qcmlforge.qca_datasets` has worked QCArchive examples on small S22 dimers:
+
+- PBE0 energies, gradients, and MBIS charges
+- SAPT(DFT)
+- qcmanybody counterpoise interaction energies
+- QM/MM interaction energies, with a CDK2 protein-ligand variant
+
+Each example takes a dataset through creation, submission, a status check,
+and collection into a pandas DataFrame. The specifications are copied from
+the group's production datasets. See
+[`examples/qca/`](examples/qca/README.md) for the conda env, a runner script,
+and the subtleties. An end-to-end STO-3G test on a throwaway local server
+runs in about 50 s:
+
+```bash
+conda env create -f examples/qca/environment.yml && conda activate qcml-qca
+pip install --no-deps -e .
+python -m pytest tests/test_qca_examples_snowflake.py
+```
+
 ## Inference
 ### Pretrained weights
 Pretrained weights are not shipped with the package. They are downloaded from
