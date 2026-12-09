@@ -2,9 +2,9 @@
 
 Throwaway local server (FractalSnowflake: its own PostgreSQL plus compute
 workers in this process; everything is deleted on exit). STO-3G with
-upstream-psi4 settings finishes in a minute or two:
+the default stock-psi4 settings finishes in a minute or two:
 
-    python examples/qca/run_examples.py --snowflake --basis sto-3g --upstream-psi4 \
+    python examples/qca/run_examples.py --snowflake --basis sto-3g \
         dft saptdft manybody qmmm
 
 Existing server (QCF_URL, QCF_USERNAME, QCF_PASSWORD in the environment).
@@ -12,12 +12,14 @@ This submits and prints the status table; run the same command again after
 the compute managers finish to collect the DataFrames:
 
     python examples/qca/run_examples.py dft manybody --tag my_cpu_tag
-    python examples/qca/run_examples.py saptdft qmmm --tag my_gpu_tag
-    python examples/qca/run_examples.py cdk2 --tag my_gpu_tag \
+    python examples/qca/run_examples.py saptdft qmmm --no-upstream-psi4 \
+        --tag my_gpu_tag
+    python examples/qca/run_examples.py cdk2 --no-upstream-psi4 --tag my_gpu_tag \
         --cdk2-systems path/to/systems/cdk2_0000 path/to/systems/cdk2_0001
 
-Without --upstream-psi4, `saptdft`, `qmmm` and `cdk2` request cuEST and the
-group-only SAPT keywords, so they need the group's psi4 build on a GPU worker.
+With --no-upstream-psi4, `saptdft`, `qmmm` and `cdk2` request cuEST and the
+group-only SAPT keywords, so they need psi4 built from the `saptdft_cuest`
+branch of github.com/Awallace3/psi4 on a GPU worker.
 """
 
 import argparse
@@ -51,8 +53,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--upstream-psi4",
-        action="store_true",
-        help="stock conda-forge psi4: no cuEST or group-only SAPT keywords",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="stock conda-forge psi4 (default); --no-upstream-psi4 adds cuEST "
+        "and the saptdft_cuest-branch SAPT keywords",
     )
     parser.add_argument(
         "--cdk2-systems",

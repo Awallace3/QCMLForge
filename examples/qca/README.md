@@ -11,15 +11,25 @@ keywords are copied from the group's production datasets.
 | Example | Function | Systems | Specification |
 |---|---|---|---|
 | `dft` | `dft_singlepoint_example` | water dimer, benzene | PBE0 energy + MBIS charges, and gradient |
-| `saptdft` | `saptdft_singlepoint_example` | water, ammonia dimers | SAPT(PBE0) with iterative GRAC; `-D4(I)`, CPKS, and cuEST unless `upstream_psi4` |
+| `saptdft` | `saptdft_singlepoint_example` | water, ammonia dimers | SAPT(PBE0) with iterative GRAC; `-D4(I)`, CPKS, and cuEST with `upstream_psi4=False` |
 | `manybody` | `manybody_ie_example` | water, ammonia dimers | wB97M-V counterpoise interaction energy (qcmanybody) |
 | `qmmm` | `qmmm_example` | water, benzene dimers + a TIP3P MM water | B3LYP QM/MM IE = E(cx) - E(lig) - E(prot) |
 | `cdk2` | `cdk2_qmmm_example` | CDK2 protein-ligand systems from SPARCLE-QC | `qmmm_example` on real systems |
 
 Every example takes `basis`. The default is the production basis, and
-`basis="sto-3g"` gives a quick check. `saptdft`, `qmmm` and `cdk2` default
-to cuEST and SAPT options that exist only in the group's psi4 builds; pass
-`upstream_psi4=True` for stock conda-forge psi4.
+`basis="sto-3g"` gives a quick check.
+
+`saptdft`, `qmmm` and `cdk2` take `upstream_psi4`, which defaults to `True`.
+The specs then run on stock conda-forge psi4. `upstream_psi4=False`
+(`--no-upstream-psi4` in `run_examples.py`) gives the production specs:
+
+- `saptdft` becomes SAPT(PBE0)-D4(I) with CPKS induction, einsums and cuEST.
+- `qmmm` and `cdk2` build J/K on the GPU through cuEST.
+
+Those specs need psi4 built with cuEST from the
+[`saptdft_cuest`](https://github.com/Awallace3/psi4/tree/saptdft_cuest) branch
+of Awallace3/psi4, served by a GPU compute manager. Stock psi4 rejects the
+keywords. cuEST does not run on V100s.
 
 ## Setup
 
@@ -45,7 +55,7 @@ python -m pytest tests/test_qca_examples_snowflake.py -v
 The same run from the command line prints the DataFrames:
 
 ```bash
-python examples/qca/run_examples.py --snowflake --basis sto-3g --upstream-psi4 \
+python examples/qca/run_examples.py --snowflake --basis sto-3g \
     --workers 20 dft saptdft manybody qmmm
 ```
 

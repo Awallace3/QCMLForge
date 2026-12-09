@@ -102,6 +102,7 @@ def test_saptdft_lifecycle_components_in_kcal():
     ds, df = _run(
         qd.saptdft_singlepoint_example,
         lambda entry, spec: SimpleNamespace(properties=props),
+        upstream_psi4=False,
     )
     (spec,) = ds.specifications.values()
     assert spec.method == "sapt(dft)-d4(i)"
@@ -120,7 +121,6 @@ def test_saptdft_upstream_psi4_drops_group_keywords():
         qd.saptdft_singlepoint_example,
         lambda entry, spec: None,
         basis="sto-3g",
-        upstream_psi4=True,
     )
     ((name, spec),) = ds.specifications.items()
     assert name == "saptdft_dhf/sto-3g" and spec.method == "sapt(dft)"
@@ -155,7 +155,7 @@ def test_manybody_before_completion_returns_empty_frame():
 
 def test_qmmm_default_systems_ghosts_and_tip3p_field():
     ds, df = _run(
-        qd.qmmm_example, lambda entry, spec: None, basis="sto-3g", upstream_psi4=True
+        qd.qmmm_example, lambda entry, spec: None, basis="sto-3g"
     )
     entries = {e.name: e for e in ds.entries}
     assert sorted(entries) == sorted(
@@ -214,7 +214,9 @@ def test_qmmm_lifecycle_field_placement_and_ie(tmp_path):
             return None
         return SimpleNamespace(properties={"return_energy": energies[entry.name]})
 
-    ds, df = _run(qd.cdk2_qmmm_example, make_record, system_dirs=dirs)
+    ds, df = _run(
+        qd.cdk2_qmmm_example, make_record, system_dirs=dirs, upstream_psi4=False
+    )
     assert [e.name for e in ds.entries] == [
         f"{s}-{r}" for s in ("sysA", "sysB") for r in ("cx", "lig", "prot")
     ]
