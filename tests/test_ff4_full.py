@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import numpy as np
 import pytest
 import torch
@@ -12,6 +13,7 @@ from apnet_pt.ff2 import physics
 from apnet_pt.ff2 import total_batching as tb
 from apnet_pt.total_energy import (
     FF4FullEnergy,
+    GlobalQEqLayer,
     LossConfig,
     TrainConfig,
     Trainer,
@@ -190,7 +192,7 @@ def test_exact_finite_difference_forces_and_2nd_order_trunk_grads(elst_screen, u
         assert out_eval["forces"][atom_idx, axis].item() == pytest.approx(fd, rel=1e-5, abs=1e-7)
 
 
-@pytest.mark.parametrize("qeq_prior", ["so3lr_q", "none"])
+@pytest.mark.parametrize("qeq_prior", ["so3lr_q", "so3lr_q_local", "none"])
 def test_global_qeq_exact_charge_conservation(qeq_prior):
     model = _make_ff4(qeq_prior=qeq_prior, perturb_zero_heads=True)
     recs = [
@@ -929,3 +931,83 @@ def test_ff4_point_x_range_split_and_noce_compiled_parity():
     o_c = cmodel.forward_te_and_forces(b, compute_dipole_grad=False)
     assert torch.allclose(o_c["energy"], o_pt["energy"], atol=1e-12, rtol=1e-12)
     assert torch.allclose(o_c["forces"], o_pt["forces"], atol=1e-6, rtol=1e-6)
+
+
+def test_so3lr_q_local_spectator_invariance_and_compiled_qeq_grad_parity():
+    """qeq_prior='so3lr_q_local' + qeq_eta_log_cap gives strictly local q_unc & eta
+    (invariant to distant charged/neutral spectators), bounded eta, exact charge
+    conservation, and eager == compiled 2nd-order gradients through chi & eta_qeq."""
+    torch.manual_seed(53)
+    model = _make_ff4(
+        elst_screen="topo",
+        use_nlh=True,
+        double=True,
+        qeq_prior="so3lr_q_local",
+        perturb_zero_heads=True,
+    )
+    model.qeq = GlobalQEqLayer(
+        n_feat=model.n_feat, prior="so3lr_q_local", eta_log_cap=4.6
+    ).to(model.trunk_dtype)
+    with torch.no_grad():
+        for p in model.qeq.parameters():
+            p.normal_(0.0, 0.25)
+    model.use_charge_embed = False
+    model.kernel_mode = "table2d"
+    model.point_x = 26.0
+
+    # 1. Strict locality of q_unc = -chi/eta and eta_qeq when adding a distant Na+ ion (50 A away)
+    w_only = _dimer_record(sep=2.9, seed=7)
+    w_plus_ion = {
+        **w_only,
+        "atomic_numbers": np.concatenate([w_only["atomic_numbers"], np.array([11], dtype=np.int64)]),
+        "positions": np.concatenate([w_only["positions"], np.array([[50.0, 0.0, 0.0]])], axis=0),
+        "charge": 1,
+        "forces": np.zeros((len(w_only["atomic_numbers"]) + 1, 3)),
+    }
+    b_w = tb.batch_from_records([w_only], r_cut=4.5)
+    b_wi = tb.batch_from_records([w_plus_ion], r_cut=4.5)
+    with torch.no_grad():
+        o_w = model(b_w)
+        o_wi = model(b_wi)
+    n_w = len(w_only["atomic_numbers"])
+    qunc_w = -o_w["chi"] / o_w["eta_qeq"]
+    qunc_wi = -o_wi["chi"][:n_w] / o_wi["eta_qeq"][:n_w]
+    assert torch.allclose(qunc_wi, qunc_w, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(o_wi["eta_qeq"][:n_w], o_w["eta_qeq"], atol=1e-13, rtol=1e-13)
+    assert float(o_wi["eta_qeq"].min()) >= math.exp(-4.6) - 1e-12
+    assert float(o_wi["eta_qeq"].max()) <= math.exp(4.6) + 1e-12
+    assert abs(float(o_wi["q"].sum()) - 1.0) < 1e-13
+
+    # 2. Eager vs compiled 2nd-order gradient parity when loss includes chi & eta_qeq
+    b = tb.batch_from_records(
+        [_dimer_record(sep=2.9, seed=1), _ion_water_record(z_ion=11, charge=1, sep=2.6)],
+        r_cut=4.5,
+    )
+
+    def _loss_with_qeq(out_d: dict) -> torch.Tensor:
+        qunc = -out_d["chi"] / out_d["eta_qeq"]
+        inv_eta = 1.0 / out_d["eta_qeq"]
+        q_sum_s = qunc.new_zeros(2).index_add(0, b["atom_dimer"], qunc)
+        c_sum_s = inv_eta.new_zeros(2).index_add(0, b["atom_dimer"], inv_eta)
+        l_qunc = ((q_sum_s - b["monomer_charge"]) ** 2).mean()
+        # Synthetic cross-structure QEq loss exercising eta_qeq gradient directly
+        lam_pair = (b["monomer_charge"].sum() - q_sum_s.sum()) / c_sum_s.sum()
+        q0_pair = q_sum_s[0] + c_sum_s[0] * lam_pair
+        l_asym = (q0_pair - b["monomer_charge"][0]) ** 2
+        return out_d["energy"].sum() + (out_d["forces"] ** 2).mean() + 2.0 * l_qunc + 2.0 * l_asym
+
+    model.zero_grad(set_to_none=True)
+    o_e = energy_and_forces(model, b, create_graph=True)
+    _loss_with_qeq(o_e).backward()
+    g_eager = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    torch._dynamo.reset()
+    cmodel = compile_ff4(model, backend="aot_eager")
+    model.zero_grad(set_to_none=True)
+    o_c = cmodel.forward_te_and_forces(b, compute_dipole_grad=False)
+    _loss_with_qeq(o_c).backward()
+    g_comp = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    assert set(g_eager) == set(g_comp)
+    for name in g_eager:
+        assert torch.allclose(g_comp[name], g_eager[name], atol=1e-7, rtol=1e-6), f"grad mismatch on {name}"

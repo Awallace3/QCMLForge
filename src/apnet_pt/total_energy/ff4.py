@@ -68,7 +68,7 @@ BOHR2ANG = 1.0 / ANG2BOHR
 TOPO_CLASSES = ("1-2", "1-3", "1-4", "1-5+/inter")
 ELST_SCREEN_MODES = ("none", "topo")
 MSG_GATE_MODES = ("learned_123", "p12_only")
-QEQ_PRIORS = ("so3lr_q", "none")
+QEQ_PRIORS = ("so3lr_q", "so3lr_q_local", "none")
 
 # Default initial screening factors for classes (1-2, 1-3, 1-4); class 3 (inter) is fixed at 1.0.
 DEFAULT_SCREEN_EXCH = (0.005, 0.02, 0.30)
@@ -465,6 +465,7 @@ class GlobalQEqLayer(nn.Module):
         n_feat: int = 128,
         prior: str = "so3lr_q",
         eta_min: float = 0.1,
+        eta_log_cap: float | None = None,
         max_z: int = elements.MAX_Z,
     ):
         super().__init__()
@@ -472,10 +473,16 @@ class GlobalQEqLayer(nn.Module):
             raise ValueError(f"prior {prior!r} not in {QEQ_PRIORS}")
         self.prior = str(prior)
         self.eta_min = float(eta_min)
+        self.eta_log_cap = None if eta_log_cap is None else float(eta_log_cap)
+        if self.eta_log_cap is not None and self.eta_log_cap <= 0.0:
+            raise ValueError(f"eta_log_cap must be positive, got {self.eta_log_cap}")
         self.chi0 = nn.Embedding(max_z + 1, 1)
         self.eta0 = nn.Embedding(max_z + 1, 1)
         nn.init.zeros_(self.chi0.weight)
-        nn.init.constant_(self.eta0.weight, _softplus_inv(1.0 - self.eta_min))
+        if self.eta_log_cap is not None:
+            nn.init.zeros_(self.eta0.weight)
+        else:
+            nn.init.constant_(self.eta0.weight, _softplus_inv(1.0 - self.eta_min))
         self.chi_mlp = mlp(n_feat, n_feat, 1, n_layers=2)
         self.eta_mlp = mlp(n_feat, n_feat, 1, n_layers=2)
         for head in (self.chi_mlp[-1], self.eta_mlp[-1]):
@@ -494,15 +501,28 @@ class GlobalQEqLayer(nn.Module):
         z_idx = z.clamp(0, self.chi0.num_embeddings - 1)
         dchi = self.chi_mlp(h).squeeze(-1).double()
         deta = self.eta_mlp(h).squeeze(-1).double()
-        eta = self.eta_min + F.softplus(self.eta0(z_idx).squeeze(-1).double() + deta)
+        raw_eta = self.eta0(z_idx).squeeze(-1).double() + deta
+        if self.eta_log_cap is not None:
+            cap = self.eta_log_cap
+            eta = torch.exp(cap * torch.tanh(raw_eta / cap))
+        else:
+            eta = self.eta_min + F.softplus(raw_eta)
+        inv_eta = 1.0 / eta
+        n_units = unit_charge.shape[0]
+        sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
+        if self.prior == "so3lr_q_local" and q_prior is not None:
+            # Strictly local unconstrained charge q_unc decoupled from hardness eta
+            q_unc = q_prior.double() + self.chi0(z_idx).squeeze(-1).double() + dchi
+            chi = -eta * q_unc
+            sum_qunc = q_unc.new_zeros(n_units).index_add(0, unit, q_unc)
+            lam = (unit_charge.double() - sum_qunc) / sum_inv
+            q = q_unc + lam[unit] * inv_eta
+            return q, chi, eta
         if self.prior == "so3lr_q" and q_prior is not None:
             chi = -eta * q_prior.double() + dchi
         else:
             chi = self.chi0(z_idx).squeeze(-1).double() + dchi
-        inv_eta = 1.0 / eta
         chi_over_eta = chi * inv_eta
-        n_units = unit_charge.shape[0]
-        sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
         sum_ce = inv_eta.new_zeros(n_units).index_add(0, unit, chi_over_eta)
         lam = (unit_charge.double() + sum_ce) / sum_inv
         q = (lam[unit] - chi) * inv_eta
@@ -539,6 +559,7 @@ class FF4FullEnergy(nn.Module):
         topo_logit_cap: float = 6.0,
         msg_gate_mode: str = "learned_123",
         qeq_prior: str = "so3lr_q",
+        qeq_eta_log_cap: float | None = None,
         use_charge_embed: bool = True,
         freeze_trunk: bool = False,
         elst_screen: str = "none",
@@ -636,8 +657,9 @@ class FF4FullEnergy(nn.Module):
 
         # 4. Closed-form global QEq
         self.qeq = GlobalQEqLayer(
-            n_feat=n_feat, prior=qeq_prior
+            n_feat=n_feat, prior=qeq_prior, eta_log_cap=qeq_eta_log_cap
         ).to(trunk_dtype)
+        self._local_q = self.qeq.prior == "so3lr_q_local"
 
         # 5. FF-3 element tables and atomic property heads
         for name in elements.TABLE_NAMES:
@@ -1009,7 +1031,11 @@ class FF4FullEnergy(nn.Module):
         q_trunk: Tensor,
         num_unpaired: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        return self.so3lr_trunk(z, R_td, edges, mon, q_trunk, num_unpaired)
+        return self.so3lr_trunk(
+            z, R_td, edges, mon, q_trunk, num_unpaired,
+            use_charge_embed=self.use_charge_embed,
+            local_q=self._local_q,
+        )
 
     def _block_trunk_undir(
         self,
@@ -1024,6 +1050,7 @@ class FF4FullEnergy(nn.Module):
         return self.so3lr_trunk.forward_undirected(
             z, R_td, i_u, j_u, mon, q_trunk, num_unpaired,
             use_charge_embed=self.use_charge_embed,
+            local_q=self._local_q,
         )
 
     def _block_trunk_undir_from_x0(
@@ -1038,7 +1065,9 @@ class FF4FullEnergy(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         return self.so3lr_trunk.forward_undirected(
             z, R_td, i_u, j_u, mon, q_trunk, None,
-            x0=x0, use_charge_embed=self.use_charge_embed,
+            x0=x0,
+            use_charge_embed=self.use_charge_embed,
+            local_q=self._local_q,
         )
 
     def _block_topo_adapter_props(
@@ -1761,6 +1790,8 @@ class FF4FullEnergy(nn.Module):
             "dipole_eA": phys["dipole_eA"],
             "q": phys["q"],
             "q_so3lr": phys["q_so3lr"],
+            "chi": phys["chi"],
+            "eta_qeq": phys["eta_qeq"],
             "topo_pair_idx": phys["topo_pair_idx"],
             "topo_logits_near": phys["topo_logits_near"],
             "topo_probs_near": phys["topo_probs_near"],
@@ -2583,6 +2614,8 @@ class CompiledFF4(nn.Module):
             "dipole_eA": dipole_eA,
             "q": q.to(torch.float64),
             "q_so3lr": q_so3lr,
+            "chi": chi,
+            "eta_qeq": eta_qeq,
             "topo_pair_idx": near_idx,
             "topo_logits_near": topo_logits_near,
             "topo_probs_near": topo_probs_near,
@@ -2631,6 +2664,8 @@ class CompiledFF4(nn.Module):
                 )
         return {
             **sapt,
+            "chi": phys["chi"],
+            "eta_qeq": phys["eta_qeq"],
             "topo_pair_idx": phys["topo_pair_idx"],
             "topo_logits_near": phys["topo_logits_near"],
             "topo_probs_near": phys["topo_probs_near"],
