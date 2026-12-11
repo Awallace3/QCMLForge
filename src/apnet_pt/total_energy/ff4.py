@@ -68,7 +68,7 @@ BOHR2ANG = 1.0 / ANG2BOHR
 TOPO_CLASSES = ("1-2", "1-3", "1-4", "1-5+/inter")
 ELST_SCREEN_MODES = ("none", "topo")
 MSG_GATE_MODES = ("learned_123", "p12_only")
-QEQ_PRIORS = ("so3lr_q", "so3lr_q_local", "none")
+QEQ_PRIORS = ("so3lr_q", "so3lr_q_local", "topo_bond_flow", "none")
 
 # Default initial screening factors for classes (1-2, 1-3, 1-4); class 3 (inter) is fixed at 1.0.
 DEFAULT_SCREEN_EXCH = (0.005, 0.02, 0.30)
@@ -458,7 +458,23 @@ class TopologyHead(nn.Module):
 
 class GlobalQEqLayer(nn.Module):
     """Closed-form O(N) global charge equilibration conserving total charge Q
-    in float64 without monomer boundaries (Q4A / Q10B)."""
+    in float64 without monomer boundaries (Q4A / Q10B).
+
+    Supports four charge priors:
+    - ``"so3lr_q"``: globally shifted SO3LR partial-charge anchor (Wave A-E).
+    - ``"so3lr_q_local"``: strictly local unshifted SO3LR charge prior decoupled
+      from hardness ``eta`` (Wave F).
+    - ``"topo_bond_flow"``: topology-gated antisymmetric covalent bond flux
+      (exact zero sum on every covalent component) plus sparse local formal-charge
+      head ``q_formal`` (Wave G).
+    - ``"none"``: element + local electronegativity head only.
+
+    Optional ``signed_eta=True`` predicts separate bounded log-hardnesses
+    ``(eta_pos, eta_neg)`` smoothly switched by ``sigmoid(dQ / signed_eta_tau)``
+    so positive residual charge flows to basic/cationic sites and negative
+    residual charge flows to acidic/anionic sites while staying C-infinity smooth
+    and exactly conserving ``sum_{i in s} q_i = Q_s`` in float64.
+    """
 
     def __init__(
         self,
@@ -466,28 +482,124 @@ class GlobalQEqLayer(nn.Module):
         prior: str = "so3lr_q",
         eta_min: float = 0.1,
         eta_log_cap: float | None = None,
+        n_rbf: int = 16,
+        flow_cap: float = 1.5,
+        signed_eta: bool = False,
+        signed_eta_tau: float = 0.02,
         max_z: int = elements.MAX_Z,
     ):
         super().__init__()
         if prior not in QEQ_PRIORS:
             raise ValueError(f"prior {prior!r} not in {QEQ_PRIORS}")
+        self.n_feat = int(n_feat)
         self.prior = str(prior)
         self.eta_min = float(eta_min)
         self.eta_log_cap = None if eta_log_cap is None else float(eta_log_cap)
         if self.eta_log_cap is not None and self.eta_log_cap <= 0.0:
             raise ValueError(f"eta_log_cap must be positive, got {self.eta_log_cap}")
+        self.flow_cap = float(flow_cap)
+        if self.flow_cap <= 0.0:
+            raise ValueError(f"flow_cap must be positive, got {self.flow_cap}")
+        self.signed_eta = bool(signed_eta)
+        self.signed_eta_tau = float(signed_eta_tau)
+        if self.signed_eta_tau <= 0.0:
+            raise ValueError(f"signed_eta_tau must be positive, got {self.signed_eta_tau}")
+        if self.signed_eta and self.eta_log_cap is None:
+            self.eta_log_cap = 4.6
+
+        eta_dim = 2 if self.signed_eta else 1
         self.chi0 = nn.Embedding(max_z + 1, 1)
-        self.eta0 = nn.Embedding(max_z + 1, 1)
+        self.eta0 = nn.Embedding(max_z + 1, eta_dim)
         nn.init.zeros_(self.chi0.weight)
         if self.eta_log_cap is not None:
             nn.init.zeros_(self.eta0.weight)
         else:
             nn.init.constant_(self.eta0.weight, _softplus_inv(1.0 - self.eta_min))
         self.chi_mlp = mlp(n_feat, n_feat, 1, n_layers=2)
-        self.eta_mlp = mlp(n_feat, n_feat, 1, n_layers=2)
+        self.eta_mlp = mlp(n_feat, n_feat, eta_dim, n_layers=2)
         for head in (self.chi_mlp[-1], self.eta_mlp[-1]):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
+
+        if self.prior == "topo_bond_flow":
+            self.flow_mlp: nn.Module | None = mlp(2 * n_feat + int(n_rbf), n_feat, 1, n_layers=2)
+            nn.init.zeros_(self.flow_mlp[-1].weight)
+            nn.init.zeros_(self.flow_mlp[-1].bias)
+        else:
+            self.flow_mlp = None
+
+    @staticmethod
+    def unpack_qunc_inv_eta(
+        chi: Tensor,
+        eta_qeq: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return float64 ``(q_unc, inv_eta_pos, inv_eta_neg)`` from ``(chi, eta_qeq)``."""
+        eta_d = eta_qeq.to(torch.float64)
+        if eta_d.ndim == 2:
+            eta_pos = eta_d[:, 0]
+            eta_neg = eta_d[:, 1]
+            q_unc = (-chi.to(torch.float64)) / eta_pos
+            return q_unc, 1.0 / eta_pos, 1.0 / eta_neg
+        q_unc = (-chi.to(torch.float64)) / eta_d
+        inv_eta = 1.0 / eta_d
+        return q_unc, inv_eta, inv_eta
+
+    def _compute_bond_flow(
+        self,
+        n_atoms: int,
+        h: Tensor,
+        edge_i: Tensor | None,
+        edge_j: Tensor | None,
+        edge_rbf: Tensor | None,
+        edge_gate: Tensor | None,
+    ) -> Tensor:
+        assert self.flow_mlp is not None
+        if edge_i is None or edge_j is None or edge_rbf is None or edge_gate is None:
+            return torch.zeros(n_atoms, dtype=torch.float64, device=h.device)
+        if not torch.compiler.is_compiling() and edge_i.numel() == 0:
+            return torch.zeros(n_atoms, dtype=torch.float64, device=h.device)
+        lin0 = self.flow_mlp[0]
+        W = lin0.weight
+        nf = self.n_feat
+        pa = F.linear(h, W[:, :nf])
+        pb = F.linear(h, W[:, nf : 2 * nf])
+        pr = F.linear(edge_rbf, W[:, 2 * nf :], lin0.bias)
+        h_ij = pa[edge_i] + pb[edge_j] + pr
+        h_ji = pa[edge_j] + pb[edge_i] + pr
+        f_ij = self.flow_mlp[1:](h_ij).squeeze(-1).double()
+        f_ji = self.flow_mlp[1:](h_ji).squeeze(-1).double()
+        cap = self.flow_cap
+        phi_ij = edge_gate.double() * (cap * torch.tanh((f_ij - f_ji) / cap))
+        return (
+            phi_ij.new_zeros(n_atoms)
+            .index_add(0, edge_i, phi_ij)
+            .index_add(0, edge_j, -phi_ij)
+        )
+
+    def _equilibrate_signed(
+        self,
+        q_unc: Tensor,
+        eta_pos: Tensor,
+        eta_neg: Tensor,
+        unit: Tensor,
+        unit_charge: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        n_units = unit_charge.shape[0]
+        sum_qunc = q_unc.new_zeros(n_units).index_add(0, unit, q_unc)
+        dQ = unit_charge.double() - sum_qunc
+        sig = torch.sigmoid(dQ / self.signed_eta_tau)
+        inv_pos = 1.0 / eta_pos
+        inv_neg = 1.0 / eta_neg
+        c_pos = inv_pos.new_zeros(n_units).index_add(0, unit, inv_pos)
+        c_neg = inv_neg.new_zeros(n_units).index_add(0, unit, inv_neg)
+        c_eff_u = (sig * c_pos + (1.0 - sig) * c_neg).clamp_min(1e-30)
+        sig_a = sig[unit]
+        inv_eff = sig_a * inv_pos + (1.0 - sig_a) * inv_neg
+        lam = dQ / c_eff_u
+        q = q_unc + lam[unit] * inv_eff
+        chi = -eta_pos * q_unc
+        eta_pair = torch.stack([eta_pos, eta_neg], dim=-1)
+        return q, chi, eta_pair
 
     def forward(
         self,
@@ -496,28 +608,75 @@ class GlobalQEqLayer(nn.Module):
         unit: Tensor,
         unit_charge: Tensor,
         q_prior: Tensor | None = None,
+        *,
+        edge_i: Tensor | None = None,
+        edge_j: Tensor | None = None,
+        edge_rbf: Tensor | None = None,
+        edge_gate: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return float64 ``(q, chi, eta)`` per atom with exact ``sum_{i in s} q_i = Q_s``."""
+        """Return float64 ``(q, chi, eta)`` per atom with exact ``sum_{i in s} q_i = Q_s``.
+
+        When ``signed_eta=True``, ``eta`` has shape ``(N, 2)`` holding
+        ``[eta_pos, eta_neg]`` and ``chi = -eta_pos * q_unc``.
+        """
         z_idx = z.clamp(0, self.chi0.num_embeddings - 1)
         dchi = self.chi_mlp(h).squeeze(-1).double()
-        deta = self.eta_mlp(h).squeeze(-1).double()
-        raw_eta = self.eta0(z_idx).squeeze(-1).double() + deta
+        raw_eta = self.eta0(z_idx).double() + self.eta_mlp(h).double()
         if self.eta_log_cap is not None:
             cap = self.eta_log_cap
-            eta = torch.exp(cap * torch.tanh(raw_eta / cap))
+            eta_full = torch.exp(cap * torch.tanh(raw_eta / cap))
         else:
-            eta = self.eta_min + F.softplus(raw_eta)
-        inv_eta = 1.0 / eta
+            eta_full = self.eta_min + F.softplus(raw_eta)
+
         n_units = unit_charge.shape[0]
-        sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
-        if self.prior == "so3lr_q_local" and q_prior is not None:
-            # Strictly local unconstrained charge q_unc decoupled from hardness eta
-            q_unc = q_prior.double() + self.chi0(z_idx).squeeze(-1).double() + dchi
-            chi = -eta * q_unc
+
+        if self.prior == "topo_bond_flow":
+            q_flow = self._compute_bond_flow(
+                z.shape[0], h, edge_i, edge_j, edge_rbf, edge_gate
+            )
+            q_formal = self.chi0(z_idx).squeeze(-1).double() + dchi
+            q_unc = q_flow + q_formal
+            if self.signed_eta:
+                return self._equilibrate_signed(
+                    q_unc, eta_full[:, 0], eta_full[:, 1], unit, unit_charge
+                )
+            eta = eta_full.squeeze(-1)
+            inv_eta = 1.0 / eta
+            sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
             sum_qunc = q_unc.new_zeros(n_units).index_add(0, unit, q_unc)
             lam = (unit_charge.double() - sum_qunc) / sum_inv
             q = q_unc + lam[unit] * inv_eta
+            chi = -eta * q_unc
             return q, chi, eta
+
+        if self.prior == "so3lr_q_local" and q_prior is not None:
+            q_unc = q_prior.double() + self.chi0(z_idx).squeeze(-1).double() + dchi
+            if self.signed_eta:
+                return self._equilibrate_signed(
+                    q_unc, eta_full[:, 0], eta_full[:, 1], unit, unit_charge
+                )
+            eta = eta_full.squeeze(-1)
+            inv_eta = 1.0 / eta
+            sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
+            sum_qunc = q_unc.new_zeros(n_units).index_add(0, unit, q_unc)
+            lam = (unit_charge.double() - sum_qunc) / sum_inv
+            q = q_unc + lam[unit] * inv_eta
+            chi = -eta * q_unc
+            return q, chi, eta
+
+        if self.signed_eta:
+            q_unc = (
+                q_prior.double() + dchi
+                if (self.prior == "so3lr_q" and q_prior is not None)
+                else self.chi0(z_idx).squeeze(-1).double() + dchi
+            )
+            return self._equilibrate_signed(
+                q_unc, eta_full[:, 0], eta_full[:, 1], unit, unit_charge
+            )
+
+        eta = eta_full.squeeze(-1)
+        inv_eta = 1.0 / eta
+        sum_inv = inv_eta.new_zeros(n_units).index_add(0, unit, inv_eta).clamp_min(1e-30)
         if self.prior == "so3lr_q" and q_prior is not None:
             chi = -eta * q_prior.double() + dchi
         else:
@@ -560,6 +719,9 @@ class FF4FullEnergy(nn.Module):
         msg_gate_mode: str = "learned_123",
         qeq_prior: str = "so3lr_q",
         qeq_eta_log_cap: float | None = None,
+        qeq_flow_cap: float = 1.5,
+        qeq_signed_eta: bool = False,
+        qeq_signed_eta_tau: float = 0.02,
         use_charge_embed: bool = True,
         freeze_trunk: bool = False,
         elst_screen: str = "none",
@@ -657,9 +819,16 @@ class FF4FullEnergy(nn.Module):
 
         # 4. Closed-form global QEq
         self.qeq = GlobalQEqLayer(
-            n_feat=n_feat, prior=qeq_prior, eta_log_cap=qeq_eta_log_cap
+            n_feat=n_feat,
+            prior=qeq_prior,
+            eta_log_cap=qeq_eta_log_cap,
+            n_rbf=n_rbf,
+            flow_cap=qeq_flow_cap,
+            signed_eta=qeq_signed_eta,
+            signed_eta_tau=qeq_signed_eta_tau,
         ).to(trunk_dtype)
-        self._local_q = self.qeq.prior == "so3lr_q_local"
+        self._local_q = self.qeq.prior in ("so3lr_q_local", "topo_bond_flow")
+        self._use_q_so3lr = self.qeq.prior in ("so3lr_q", "so3lr_q_local")
 
         # 5. FF-3 element tables and atomic property heads
         for name in elements.TABLE_NAMES:
@@ -1035,6 +1204,7 @@ class FF4FullEnergy(nn.Module):
             z, R_td, edges, mon, q_trunk, num_unpaired,
             use_charge_embed=self.use_charge_embed,
             local_q=self._local_q,
+            compute_q=self._use_q_so3lr,
         )
 
     def _block_trunk_undir(
@@ -1051,6 +1221,7 @@ class FF4FullEnergy(nn.Module):
             z, R_td, i_u, j_u, mon, q_trunk, num_unpaired,
             use_charge_embed=self.use_charge_embed,
             local_q=self._local_q,
+            compute_q=self._use_q_so3lr,
         )
 
     def _block_trunk_undir_from_x0(
@@ -1068,6 +1239,7 @@ class FF4FullEnergy(nn.Module):
             x0=x0,
             use_charge_embed=self.use_charge_embed,
             local_q=self._local_q,
+            compute_q=self._use_q_so3lr,
         )
 
     def _block_topo_adapter_props(
@@ -1112,7 +1284,14 @@ class FF4FullEnergy(nn.Module):
             .index_add(0, i_n, ew_pd)
             .index_add(0, j_n, ew_pd)
         )
-        q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
+        if self.qeq.prior == "topo_bond_flow":
+            g_cov = fc_u * (topo_probs_near[:, 0] ** 2)
+            q, chi, eta_qeq = self.qeq(
+                z, h, mon, q_mon, q_prior=q_so3lr,
+                edge_i=i_n, edge_j=j_n, edge_rbf=rbf_u, edge_gate=g_cov,
+            )
+        else:
+            q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
         at = self._properties(z, h, u, Q_ten, q, cn)
         return (
             h,
@@ -1516,7 +1695,20 @@ class FF4FullEnergy(nn.Module):
             cn = torch.zeros(N, dtype=pd, device=z.device).index_add(
                 0, src, edge_weight.to(pd)
             )
-            q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
+            if self.qeq.prior == "topo_bond_flow":
+                if e_near.numel() > 0:
+                    keep_u = src[e_near] < dst[e_near]
+                    e_u = e_near[keep_u]
+                    g_cov_u = fc_e[e_u] * (p_e_near[keep_u, 0] ** 2)
+                    q, chi, eta_qeq = self.qeq(
+                        z, h, mon, q_mon, q_prior=q_so3lr,
+                        edge_i=src[e_u], edge_j=dst[e_u],
+                        edge_rbf=rbf_e[e_u], edge_gate=g_cov_u,
+                    )
+                else:
+                    q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
+            else:
+                q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
             at = self._properties(z, h, u, Q_ten, q, cn)
 
         # All-pairs float64 physics with smooth topology screening
@@ -2218,16 +2410,20 @@ class CompiledFF4(nn.Module):
                 return s
             return torch.func.grad(f, argnums=(0, 1, 2, 3))(R_td, x, ev, q_so3lr)
 
+        use_qs = m.qeq.prior in ("so3lr_q", "so3lr_q_local")
+
         def _trunk_vjp(z, R_td, edges_in, mon, q_trunk, num_u, cot_x, cot_ev, cot_qs):
             def f(rt):
                 x, ev, qs = m._block_trunk(z, rt, edges_in, mon, q_trunk, num_u)
-                return (x * cot_x).sum() + (ev * cot_ev).sum() + (qs * cot_qs).sum()
+                s = (x * cot_x).sum() + (ev * cot_ev).sum()
+                return s + (qs * cot_qs).sum() if use_qs else s
             return torch.func.grad(f)(R_td)
 
         def _trunk_undir_vjp(z, R_td, i_u, j_u, mon, q_trunk, x0, cot_x, cot_ev, cot_qs):
             def f(rt):
                 x, ev, qs = m._block_trunk_undir_from_x0(z, rt, i_u, j_u, mon, q_trunk, x0)
-                return (x * cot_x).sum() + (ev * cot_ev).sum() + (qs * cot_qs).sum()
+                s = (x * cot_x).sum() + (ev * cot_ev).sum()
+                return s + (qs * cot_qs).sum() if use_qs else s
             return torch.func.grad(f)(R_td)
 
         self._vjp_blocks = {

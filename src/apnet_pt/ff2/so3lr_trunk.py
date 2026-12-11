@@ -605,6 +605,7 @@ class SO3LRTrunk(nn.Module):
         *,
         use_charge_embed: bool = True,
         local_q: bool = False,
+        compute_q: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -664,7 +665,9 @@ class SO3LRTrunk(nn.Module):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
             x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst)
 
-        if local_q:
+        if not compute_q:
+            q = x.new_zeros(z.shape[0])
+        elif local_q:
             q = self.partial_charges.raw_charges(x, z)
         else:
             q = self.partial_charges(x, z, monomer, monomer_charge)
@@ -709,6 +712,7 @@ class SO3LRTrunk(nn.Module):
         x0: Tensor | None = None,
         use_charge_embed: bool = True,
         local_q: bool = False,
+        compute_q: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``.
 
@@ -745,7 +749,9 @@ class SO3LRTrunk(nn.Module):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
             x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
 
-        if local_q:
+        if not compute_q:
+            q = x.new_zeros(z.shape[0])
+        elif local_q:
             q = self.partial_charges.raw_charges(x, z)
         else:
             q = self.partial_charges(x, z, monomer, monomer_charge)
