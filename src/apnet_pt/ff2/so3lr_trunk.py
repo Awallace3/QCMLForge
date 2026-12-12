@@ -492,6 +492,12 @@ class PartialChargesHead(nn.Module):
         self.dense1 = nn.Linear(num_features, regression_dim)
         self.dense2 = nn.Linear(regression_dim, 1)
 
+    def raw_charges(self, x: Tensor, z: Tensor) -> Tensor:
+        """Strictly local unshifted atomic charges before global charge shift."""
+        q_bias = self.elem_bias(z).squeeze(-1)
+        q_nn = self.dense2(F.silu(self.dense1(x))).squeeze(-1)
+        return q_nn + q_bias
+
     def forward(
         self,
         x: Tensor,
@@ -499,9 +505,7 @@ class PartialChargesHead(nn.Module):
         monomer: Tensor,
         monomer_charge: Tensor,
     ) -> Tensor:
-        q_bias = self.elem_bias(z).squeeze(-1)
-        q_nn = self.dense2(F.silu(self.dense1(x))).squeeze(-1)
-        x_q = q_nn + q_bias
+        x_q = self.raw_charges(x, z)
         q_sum = x_q.new_zeros(monomer_charge.shape).index_add(0, monomer, x_q)
         counts = (
             x_q.new_zeros(monomer_charge.shape)
@@ -622,6 +626,10 @@ class SO3LRTrunk(nn.Module):
         edge_vec: Tensor | None = None,
         mirrored_edges: bool = False,
         checkpoint_layers: bool = False,
+        *,
+        use_charge_embed: bool = True,
+        local_q: bool = False,
+        compute_q: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -683,9 +691,12 @@ class SO3LRTrunk(nn.Module):
             spin = num_unpaired_electrons.to(R.dtype)
 
         e0 = self.atom_embed(z)
-        e1 = self.charge_embed(z, monomer_charge.to(e0.dtype), monomer)
         e2 = self.spin_embed(z, spin.to(e0.dtype), monomer)
-        x = (e0 + e1 + e2) * (1.0 / math.sqrt(3.0))
+        if use_charge_embed:
+            e1 = self.charge_embed(z, monomer_charge.to(e0.dtype), monomer)
+            x = (e0 + e1 + e2) * (1.0 / math.sqrt(3.0))
+        else:
+            x = (e0 + e2) * (1.0 / math.sqrt(3.0))
         x0 = x
         ev = x.new_zeros((z.shape[0], self.n_ev))
 
@@ -699,7 +710,12 @@ class SO3LRTrunk(nn.Module):
                 x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst,
                               mirrored=mirrored_edges)
 
-        q = self.partial_charges(x, z, monomer, monomer_charge)
+        if not compute_q:
+            q = x.new_zeros(z.shape[0])
+        elif local_q:
+            q = self.partial_charges.raw_charges(x, z)
+        else:
+            q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q
 
     def init_node_features(
@@ -742,6 +758,8 @@ class SO3LRTrunk(nn.Module):
         use_charge_embed: bool = True,
         edge_vec_u: Tensor | None = None,
         checkpoint_layers: bool = False,
+        local_q: bool = False,
+        compute_q: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``.
 
@@ -787,7 +805,12 @@ class SO3LRTrunk(nn.Module):
             else:
                 x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
 
-        q = self.partial_charges(x, z, monomer, monomer_charge)
+        if not compute_q:
+            q = x.new_zeros(z.shape[0])
+        elif local_q:
+            q = self.partial_charges.raw_charges(x, z)
+        else:
+            q = self.partial_charges(x, z, monomer, monomer_charge)
         return x, ev, q
 
     # -- Flax params.pkl import ----------------------------------------------
