@@ -606,6 +606,7 @@ class SO3LRTrunk(nn.Module):
         use_charge_embed: bool = True,
         local_q: bool = False,
         compute_q: bool = True,
+        edge_gate: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute ``(x, ev, q)`` for a batch of monomers.
 
@@ -639,6 +640,8 @@ class SO3LRTrunk(nn.Module):
         )
 
         cut = phys_cutoff(d_ij, self.cutoff)
+        if edge_gate is not None:
+            cut = cut * edge_gate.to(cut.dtype)
         d_basis = floor_descriptor_distance(d_ij, z, src, dst, self.rmin_table)
         rbf_ij = self.rbf(d_basis)
         ylm_ij = real_sph_degrees(unit_r_ij, self.degrees)
@@ -713,6 +716,7 @@ class SO3LRTrunk(nn.Module):
         use_charge_embed: bool = True,
         local_q: bool = False,
         compute_q: bool = True,
+        edge_gate: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Exact deduplicated forward for undirected edge pairs ``(i_u, j_u)``.
 
@@ -733,6 +737,8 @@ class SO3LRTrunk(nn.Module):
         )
 
         cut_u = phys_cutoff(d_u, self.cutoff)
+        if edge_gate is not None:
+            cut_u = cut_u * edge_gate.to(cut_u.dtype)
         d_basis_u = floor_descriptor_distance(d_u, z, i_u, j_u, self.rmin_table)
         rbf_u = self.rbf(d_basis_u)
         ylm_u = real_sph_degrees(unit_r_u, self.degrees)

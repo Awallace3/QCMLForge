@@ -16,20 +16,20 @@ Batches come from :func:`apnet_pt.ff2.total_batching.batch_from_records`
 (``mode="continuous"``: one unit per structure, no topology).
 """
 
-from .ff4 import (CompiledFF4, FF4FullEnergy, GlobalQEqLayer, TopologyHead,
-                  compile_ff4, continuous_dimer_batch, sapt_monomer_layout,
-                  smooth_switch, topology_targets_from_batch,
-                  zbl_switched_pairs)
+from .ff4 import (BondTopoModule, CompiledFF4, FF4FullEnergy, GlobalQEqLayer,
+                  TopologyHead, compile_ff4, continuous_dimer_batch,
+                  sapt_monomer_layout, smooth_switch,
+                  topology_targets_from_batch, zbl_switched_pairs)
 from .models import (FF2Energy, ElementShift, SO3LRAtomHead, SumEnergy,
                      check_model_inputs)
 from .packing import pack_records, pack_records_bucketed, pair_count
 from .trainer import (LossConfig, TrainConfig, Trainer, energy_and_forces,
                       evaluate, loss_terms)
 
-__all__ = ["CompiledFF4", "FF2Energy", "FF4FullEnergy", "GlobalQEqLayer",
-           "TopologyHead", "ElementShift", "SO3LRAtomHead", "SumEnergy",
-           "check_model_inputs", "compile_ff4", "continuous_dimer_batch",
-           "sapt_monomer_layout", "smooth_switch",
+__all__ = ["BondTopoModule", "CompiledFF4", "FF2Energy", "FF4FullEnergy",
+           "GlobalQEqLayer", "TopologyHead", "ElementShift", "SO3LRAtomHead",
+           "SumEnergy", "check_model_inputs", "compile_ff4",
+           "continuous_dimer_batch", "sapt_monomer_layout", "smooth_switch",
            "topology_targets_from_batch", "zbl_switched_pairs",
            "pack_records", "pack_records_bucketed", "pair_count",
            "LossConfig", "TrainConfig", "Trainer", "energy_and_forces",

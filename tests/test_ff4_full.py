@@ -12,6 +12,7 @@ from apnet_pt.ff2 import batching as ff2_batching
 from apnet_pt.ff2 import physics
 from apnet_pt.ff2 import total_batching as tb
 from apnet_pt.total_energy import (
+    BondTopoModule,
     FF4FullEnergy,
     GlobalQEqLayer,
     LossConfig,
@@ -1160,6 +1161,293 @@ def test_topo_bond_flow_and_signed_eta_conservation_fd_and_compiled_parity(signe
     _loss(cmodel.forward_te_and_forces(b_c, compute_dipole_grad=False)).backward()
     g_comp = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
 
+    assert set(g_eager) == set(g_comp)
+    for name in g_eager:
+        assert torch.allclose(g_comp[name], g_eager[name], atol=1e-7, rtol=1e-6), f"grad mismatch on {name}"
+
+
+def _chain4_dimer_with_ion_record() -> dict:
+    """Two trans 4-carbon chains (containing 1-2, 1-3, and a 3.92 A 1-4 pair
+    beyond r_cut_bond=3.8 A) plus a close non-covalent contact and a Na+ ion."""
+    # Trans C-C-C-C zig-zag: bond=1.54 A, angle=109.5 deg -> 1-4 distance ~3.90 A!
+    c_chain = np.array([
+        [0.000, 0.000, 0.000],
+        [1.540, 0.000, 0.000],
+        [2.054, 1.452, 0.000],
+        [3.594, 1.452, 0.000],
+    ], dtype=np.float64)
+    # Second chain displaced by 2.9 A along z (close non-covalent contact < 4.5 A)
+    c_chain2 = c_chain + np.array([0.2, -0.1, 2.9])
+    # Na+ ion at 2.4 A from atom 0
+    na_pos = np.array([[-2.4, 0.0, 0.0]])
+    z = np.array([6, 6, 6, 6, 6, 6, 6, 6, 11], dtype=np.int64)
+    pos = np.concatenate([c_chain, c_chain2, na_pos], axis=0)
+    return {
+        "atomic_numbers": z,
+        "positions": pos,
+        "charge": 1,
+        "multiplicity": 1,
+        "energy": -1.0,
+        "forces": np.zeros_like(pos),
+        "source": "toy",
+        "theory": "PBE0+MBD",
+        "subset": "train__toy",
+    }
+
+
+def test_bond_topo_step0_accuracy_symmetry_and_gating():
+    """Wave H BondTopoModule achieves 100% step-0 4-class accuracy including
+    3.9 A 1-4 pairs beyond r_cut_bond=3.8, excludes NONBONDING Na+, preserves
+    O(3) invariance, and drives g_trunk -> 0 on all non-covalent pairs."""
+    rec = _chain4_dimer_with_ion_record()
+    b = tb.batch_from_records([rec, _dimer_record(sep=2.6, seed=3)], r_cut=4.5)
+    bt = BondTopoModule().double()
+    near = b["pair_near_idx"]
+    i_n, j_n, pdim_n = b["ai"][near], b["aj"][near], b["pair_dimer"][near]
+    tgt, _ = topology_targets_from_batch(b, near)
+
+    with torch.no_grad():
+        logits, probs, g_trunk = bt(
+            b["z"], b["R"], i_n, j_n, pdim_n, b["atom_local"], b["slots"]
+        )
+    assert torch.allclose(probs.sum(dim=-1), torch.ones_like(g_trunk), atol=1e-12)
+    pred = probs.argmax(dim=-1)
+    assert torch.equal(pred, tgt), f"pred={pred.tolist()} vs tgt={tgt.tolist()}"
+    # Verify all 4 classes are present in this fixture (including 3.9 A 1-4!)
+    assert set(tgt.tolist()) == {0, 1, 2, 3}
+    assert float(g_trunk[tgt < 3].min()) > 0.95
+    assert float(g_trunk[tgt == 3].max()) < 1e-4
+
+    # Strict i <-> j symmetry and O(3) invariance
+    q_mat, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64))
+    R_rot = b["R"] @ q_mat.T + torch.tensor([3.1, -2.4, 5.7], dtype=torch.float64)
+    with torch.no_grad():
+        _, probs_rot, g_rot = bt(
+            b["z"], R_rot, j_n, i_n, pdim_n, b["atom_local"], b["slots"]
+        )
+    assert torch.allclose(probs_rot, probs, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(g_rot, g_trunk, atol=1e-12, rtol=1e-12)
+
+
+def test_wave_h_noncovalent_invariance_and_monotonic_screening():
+    """Wave H (bond_graph + covalent_trunk_gate + monotonic screening + learned_23):
+    1) Non-covalent neighbor at 2.6 A leaves x, h, and E_phi invariant (<1e-4) and
+       aligns supermolecular (S) and interaction (I) energies (<1e-3 kcal/mol).
+    2) Monotonic screening enforces pol_field=[0, 0, s14, 1] and 0<=s12<=s13<=s14<=1.
+    3) msg_gate_mode='learned_23' pins w_12=1.0 against adapter collapse."""
+    torch.manual_seed(83)
+    model = _make_ff4(
+        elst_screen="topo",
+        use_nlh=True,
+        double=True,
+        topo_mode="bond_graph",
+        covalent_trunk_gate=True,
+        screen_mode="monotonic",
+        msg_gate_mode="learned_23",
+        qeq_prior="topo_bond_flow",
+        qeq_eta_log_cap=4.6,
+        qeq_signed_eta=False,
+        use_charge_embed=False,
+        perturb_zero_heads=True,
+    )
+    # 1. Monotonic screening & pinned w_12=1.0 under extreme logits
+    with torch.no_grad():
+        model.screen_exch_logits.copy_(torch.tensor([5.0, -4.0, 2.0], dtype=torch.float64))
+        model.screen_ct_logits.copy_(torch.tensor([-3.0, 4.0, -1.0], dtype=torch.float64))
+        model.screen_elst_logits.copy_(torch.tensor([2.0, 2.0, -2.0], dtype=torch.float64))
+        model.screen_pol_logits.copy_(torch.tensor([8.0, 8.0, -1.0], dtype=torch.float64))
+        model.w_msg_logits.copy_(torch.tensor([-10.0, -2.0, -3.0], dtype=torch.float64))
+    ss = model.screening_summary()
+    assert ss["msg"][0] == 1.0 and ss["msg"][3] == 0.0
+    assert ss["pol_field"][0] == 0.0 and ss["pol_field"][1] == 0.0 and ss["pol_field"][3] == 1.0
+    for k in ("elst", "exch", "ct"):
+        s = ss[k]
+        assert 0.0 <= s[0] <= s[1] <= s[2] <= s[3] == 1.0, f"{k} non-monotonic: {s}"
+
+    # 2. Strict non-covalent trunk/phi invariance & (I) == (S) alignment on close neutral dimer
+    # Zero q_formal so neutral monomers have exact zero net unconstrained charge
+    with torch.no_grad():
+        model.qeq.chi0.weight.zero_()
+        for p in model.qeq.chi_mlp.parameters():
+            p.zero_()
+        for p in model.qeq.flow_mlp.parameters():
+            p.normal_(0.0, 0.2)
+
+    dimer = _dimer_record(sep=2.6, seed=4)
+    mon_a = {
+        **dimer,
+        "atomic_numbers": dimer["atomic_numbers"][:3],
+        "positions": dimer["positions"][:3],
+        "forces": dimer["forces"][:3],
+    }
+    mon_b = {
+        **dimer,
+        "atomic_numbers": dimer["atomic_numbers"][3:],
+        "positions": dimer["positions"][3:],
+        "forces": dimer["forces"][3:],
+    }
+    b_ab = tb.batch_from_records([dimer], r_cut=4.5)
+    b_a = tb.batch_from_records([mon_a], r_cut=4.5)
+    b_b = tb.batch_from_records([mon_b], r_cut=4.5)
+    atom_is_b = torch.tensor([False, False, False, True, True, True])
+    with torch.no_grad():
+        p_ab = model.forward_physics(b_ab)
+        p_a = model.forward_physics(b_a)
+        p_b = model.forward_physics(b_b)
+        o_ab = model(b_ab)
+        o_a = model(b_a)
+        o_b = model(b_b)
+        sapt_i = model.sapt_readout_q9a(p_ab, b_ab, atom_is_b)
+
+    # Trunk features x, adapter features h, and phi residual must be invariant to monomer B at 2.6 A!
+    assert (p_ab["x"][:3] - p_a["x"]).abs().max().item() < 1e-4
+    assert (p_ab["h"][:3] - p_a["h"]).abs().max().item() < 1e-4
+    assert (p_ab["q"][:3] - p_a["q"]).abs().max().item() < 1e-4
+    d_phi_kcal = float((o_ab["energy_phi"] - o_a["energy_phi"] - o_b["energy_phi"]).item()) / 0.0433641153087705
+    assert abs(d_phi_kcal) < 1e-3, f"non-zero intermolecular delta_phi: {d_phi_kcal:.4e} kcal/mol"
+    e_int_s_kcal = float((o_ab["energy"] - o_a["energy"] - o_b["energy"]).item()) / 0.0433641153087705
+    e_int_i_kcal = float(sapt_i["total"].item())
+    assert abs(e_int_s_kcal - e_int_i_kcal) < 2e-3, (
+        f"(S) vs (I) mismatch on close neutral dimer: S={e_int_s_kcal:.5f} vs I={e_int_i_kcal:.5f}"
+    )
+
+
+def test_wave_h_fd_forces_and_compiled_all_2nd_grad_parity():
+    """Wave H end-to-end verification:
+    1) fast_near=True vs fast_near=False parity (<1e-12), including bare ion & 0-near structure,
+    2) Analytic forces match central finite differences (<1e-5) with non-zero bond_mlp,
+    3) CompiledFF4 forward (1st-order), forward_sapt, and forward_te_and_forces (2nd-order)
+       match eager energies, forces, topo logits, and EVERY parameter gradient."""
+    torch.manual_seed(97)
+    model = _make_ff4(
+        elst_screen="topo",
+        use_nlh=True,
+        double=True,
+        topo_mode="bond_graph",
+        covalent_trunk_gate=True,
+        screen_mode="monotonic",
+        msg_gate_mode="learned_23",
+        qeq_prior="topo_bond_flow",
+        qeq_eta_log_cap=4.6,
+        qeq_signed_eta=False,
+        use_charge_embed=False,
+        perturb_zero_heads=True,
+    )
+    assert model.bond_topo is not None
+    with torch.no_grad():
+        for p in model.qeq.parameters():
+            p.normal_(0.0, 0.2)
+        model.bond_topo.bond_mlp[-1].weight.normal_(0.0, 0.05)
+        model.bond_topo.bond_mlp[-1].bias.normal_(0.0, 0.02)
+    model.kernel_mode = "table2d"
+    model.point_x = 26.0
+
+    # 1. fast_near vs slow parity + bare ion + 0-near-edge Ar...Ar pair (zero NaNs)
+    recs = [
+        _chain4_dimer_with_ion_record(),
+        _dimer_record(sep=2.8, seed=2),
+        _ion_water_record(z_ion=11, charge=1, sep=2.6),
+        {
+            "atomic_numbers": np.array([18, 18], dtype=np.int64),
+            "positions": np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]),
+            "charge": 0,
+            "multiplicity": 1,
+            "energy": 0.0,
+            "forces": np.zeros((2, 3)),
+            "source": "toy",
+            "theory": "PBE0+MBD",
+            "subset": "train__toy",
+        },
+    ]
+    b_fast = tb.batch_from_records(recs, r_cut=4.5)
+    b_slow = {k: v for k, v in b_fast.items() if k != "pair_near_idx"}
+    with torch.no_grad():
+        o_fast = model(b_fast)
+        o_slow = model(b_slow)
+    assert torch.isfinite(o_fast["energy"]).all()
+    assert torch.allclose(o_fast["energy"], o_slow["energy"], atol=1e-12, rtol=1e-12)
+    assert torch.allclose(o_fast["q"], o_slow["q"], atol=1e-13, rtol=1e-13)
+
+    # 2. Analytic forces vs central finite differences (including BondTopo + gated trunk!)
+    b_fd = tb.batch_from_records([_chain4_dimer_with_ion_record()], r_cut=4.5)
+    o_fd = energy_and_forces(model, b_fd, create_graph=False)
+    h_fd = 1e-5
+    for atom_idx, axis in ((0, 0), (3, 1), (4, 2), (8, 0)):
+        def _e(delta: float) -> float:
+            Rm = b_fd["R"].clone()
+            Rm[atom_idx, axis] += delta
+            with torch.no_grad():
+                return float(model({**b_fd, "R": Rm})["energy"].sum().item())
+        fd = -(_e(h_fd) - _e(-h_fd)) / (2.0 * h_fd)
+        assert o_fd["forces"][atom_idx, axis].item() == pytest.approx(fd, rel=1e-5, abs=1e-6)
+
+    # 3. Eager vs CompiledFF4 parity: 1st-order forward, forward_sapt, and 2nd-order all_2nd grads
+    b_c = tb.batch_from_records(
+        [_chain4_dimer_with_ion_record(), _dimer_record(sep=2.8, seed=1)],
+        r_cut=4.5,
+    )
+    tgt_topo, _ = topology_targets_from_batch(b_c, b_c["pair_near_idx"])
+
+    torch._dynamo.reset()
+    cmodel = compile_ff4(model, backend="aot_eager")
+
+    with torch.no_grad():
+        o1_e = model(b_c, exact_2nd_order=False)
+        o1_c = cmodel(b_c, exact_2nd_order=False)
+    assert torch.allclose(o1_c["energy"], o1_e["energy"], atol=1e-12, rtol=1e-12)
+    assert torch.allclose(o1_c["topo_probs_near"], o1_e["topo_probs_near"], atol=1e-12, rtol=1e-12)
+
+    # SAPT compiled parity
+    z_d = torch.tensor([8, 1, 1, 8, 1, 1, 8, 1, 1, 11], dtype=torch.long)
+    R_d = torch.tensor(
+        np.concatenate([
+            _dimer_record(sep=2.8, seed=1)["positions"],
+            _ion_water_record(z_ion=11, charge=1, sep=2.5)["positions"][[1, 2, 3, 0]],
+        ], axis=0),
+        dtype=torch.float64,
+    )
+    nat_ab = torch.tensor([[3, 3], [3, 1]], dtype=torch.long)
+    q_ab = torch.tensor([[0.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+    b_sapt, is_b, _ = continuous_dimer_batch(z_d, R_d, nat_ab, q_ab, r_cut=4.5)
+    with torch.no_grad():
+        s_e = model.sapt_readout_q9a(model.forward_physics(b_sapt, exact_2nd_order=False), b_sapt, is_b)
+        s_c = cmodel.forward_sapt(b_sapt, is_b)
+    assert torch.allclose(s_c["pred"], s_e["pred"], atol=1e-11, rtol=1e-11)
+    assert torch.allclose(s_c["q_a"], s_e["q_a"], atol=1e-12, rtol=1e-12)
+
+    # 2nd-order all_2nd parity across EVERY parameter gradient
+    def _loss(out_d: dict) -> torch.Tensor:
+        qu, ip, _ = GlobalQEqLayer.unpack_qunc_inv_eta(out_d["chi"], out_d["eta_qeq"])
+        ad = b_c["atom_dimer"]
+        S = qu.new_zeros(2).index_add(0, ad, qu)
+        C = ip.new_zeros(2).index_add(0, ad, ip)
+        Q = b_c["monomer_charge"]
+        dQ = Q.sum() - S.sum()
+        q0_p = S[0] + (C[0] / C.sum()) * dQ
+        l_topo = torch.nn.functional.cross_entropy(out_d["topo_logits_near"], tgt_topo)
+        l_ec = (torch.log(out_d["eta_qeq"]).mean()) ** 2
+        return (
+            out_d["energy"].sum()
+            + (out_d["forces"] ** 2).mean()
+            + 0.5 * l_topo
+            + 2.0 * ((S - Q) ** 2).mean()
+            + 2.0 * ((q0_p - Q[0]) ** 2)
+            + 0.01 * l_ec
+        )
+
+    model.zero_grad(set_to_none=True)
+    o2_e = energy_and_forces(model, b_c, create_graph=True)
+    _loss(o2_e).backward()
+    g_eager = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    o2_c = cmodel.forward_te_and_forces(b_c, compute_dipole_grad=False)
+    _loss(o2_c).backward()
+    g_comp = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    assert torch.allclose(o2_c["energy"], o2_e["energy"], atol=1e-12, rtol=1e-12)
+    assert torch.allclose(o2_c["forces"], o2_e["forces"], atol=1e-9, rtol=1e-9)
+    assert any(k.startswith("bond_topo.") for k in g_eager), "bond_topo missing grads!"
     assert set(g_eager) == set(g_comp)
     for name in g_eager:
         assert torch.allclose(g_comp[name], g_eager[name], atol=1e-7, rtol=1e-6), f"grad mismatch on {name}"

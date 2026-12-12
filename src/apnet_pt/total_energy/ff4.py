@@ -67,7 +67,9 @@ from .models import (EV_PER_KCAL, ElementShift, check_model_inputs,
 BOHR2ANG = 1.0 / ANG2BOHR
 TOPO_CLASSES = ("1-2", "1-3", "1-4", "1-5+/inter")
 ELST_SCREEN_MODES = ("none", "topo")
-MSG_GATE_MODES = ("learned_123", "p12_only")
+MSG_GATE_MODES = ("learned_123", "learned_23", "p12_only")
+SCREEN_MODES = ("free", "monotonic")
+TOPO_MODES = ("trunk_head", "bond_graph")
 QEQ_PRIORS = ("so3lr_q", "so3lr_q_local", "topo_bond_flow", "none")
 
 # Default initial screening factors for classes (1-2, 1-3, 1-4); class 3 (inter) is fixed at 1.0.
@@ -456,6 +458,162 @@ class TopologyHead(nn.Module):
         return logits, probs
 
 
+class BondTopoModule(nn.Module):
+    """Differentiable covalent bond-graph predictor producing ``(1-2, 1-3, 1-4, 1-5+/inter)``
+    probabilities BEFORE the SO3LR trunk so non-covalent edges can be strictly gated out.
+
+    Predicts a smooth, O(3)-invariant, ``i <-> j`` symmetric 1-2 bond probability
+    ``b_ij in [0, 1)`` from purely local covalent-range geometry (``r < r_cut_bond``),
+    initialised to the analytical covalent-radius prior (step-0 accuracy >99%), then
+    computes smooth 2-hop and 3-hop covalent reachability via batched adjacency powers
+    ``B^2`` and ``B^3`` on the padded structure slots. Because ``b_ij^2`` vanishes on
+    non-covalent contacts, disconnected monomers never leak into each other's 1-3 / 1-4
+    classes or trunk edge gates ``g_trunk = (1 - p_inter)^2``.
+    """
+
+    def __init__(
+        self,
+        r_cut_bond: float = 3.8,
+        r_on_bond: float | None = None,
+        n_rbf: int = 16,
+        embed_dim: int = 32,
+        hidden: int = 64,
+        logit_cap: float = 12.0,
+        hop_sharpness: float = 8.0,
+        max_z: int = elements.MAX_Z,
+    ):
+        super().__init__()
+        self.r_cut_bond = float(r_cut_bond)
+        self.r_on_bond = (
+            min(3.0, self.r_cut_bond - 0.5)
+            if r_on_bond is None
+            else float(r_on_bond)
+        )
+        self.n_rbf = int(n_rbf)
+        self.embed_dim = int(embed_dim)
+        self.hidden = int(hidden)
+        self.logit_cap = float(logit_cap)
+        self.hop_sharpness = float(hop_sharpness)
+        self.max_z = int(max_z)
+
+        r_cov = np.zeros(self.max_z + 1, dtype=np.float32)
+        n_copy = min(len(_R_COV_NP), self.max_z + 1)
+        r_cov[:n_copy] = np.clip(_R_COV_NP[:n_copy], 0.2, None).astype(np.float32)
+        nonbond = np.zeros(self.max_z + 1, dtype=bool)
+        nb_copy = min(len(_NONBONDING_NP), self.max_z + 1)
+        nonbond[:nb_copy] = _NONBONDING_NP[:nb_copy]
+        self.register_buffer("r_cov", torch.from_numpy(r_cov), persistent=False)
+        self.register_buffer("nonbonding", torch.from_numpy(nonbond), persistent=False)
+
+        self.rbf = GaussianRBF(self.n_rbf, self.r_cut_bond)
+        self.z_embed = nn.Embedding(self.max_z + 1, self.embed_dim)
+        nn.init.normal_(self.z_embed.weight, std=0.1)
+        n_in = 2 * self.embed_dim + self.n_rbf + 3
+        self.bond_mlp = mlp(n_in, self.hidden, 1, n_layers=2)
+        nn.init.zeros_(self.bond_mlp[-1].weight)
+        nn.init.zeros_(self.bond_mlp[-1].bias)
+
+    def forward(
+        self,
+        z: Tensor,
+        R: Tensor,
+        i_n: Tensor,
+        j_n: Tensor,
+        pdim_n: Tensor,
+        atom_local: Tensor,
+        slots: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return ``(topo_logits (E, 4), topo_probs (E, 4), g_trunk (E,))``."""
+        dt = R.dtype
+        if not torch.compiler.is_compiling() and i_n.numel() == 0:
+            empty4 = R.new_zeros((0, len(TOPO_CLASSES)))
+            empty1 = R.new_zeros((0,))
+            return empty4, empty4, empty1
+
+        d_u = R[j_n] - R[i_n]
+        r2_u = (d_u * d_u).sum(-1)
+        r_u = torch.sqrt(r2_u + 1e-30)
+        rt_len_u = torch.sqrt(r2_u + EPS_R**2)
+
+        z_idx = z.clamp(0, self.max_z)
+        zi, zj = z_idx[i_n], z_idx[j_n]
+        r_cov_t = self.r_cov.to(dt)
+        r_cov_sum = (r_cov_t[zi] + r_cov_t[zj]).clamp_min(0.4)
+        r_norm = rt_len_u / r_cov_sum
+        nb_pair = self.nonbonding[zi] | self.nonbonding[zj]
+
+        cap = self.logit_cap
+        l0 = torch.where(
+            nb_pair,
+            r_norm.new_full(r_norm.shape, -cap),
+            20.0 * (tb.BOND_SCALE - r_norm),
+        )
+        fc_bond = smooth_switch(r_u, self.r_on_bond, self.r_cut_bond).to(dt)
+        b0 = fc_bond * torch.sigmoid(cap * torch.tanh(l0 / cap))
+        b0_deg = b0 * b0
+        deg = (
+            b0_deg.new_zeros(z.shape[0])
+            .index_add(0, i_n, b0_deg)
+            .index_add(0, j_n, b0_deg)
+        )
+
+        ez = self.z_embed(z_idx).to(dt)
+        rbf_b = self.rbf(rt_len_u)
+        feat = torch.cat(
+            [
+                ez[i_n] + ez[j_n],
+                ez[i_n] * ez[j_n],
+                rbf_b,
+                torch.tanh(r_norm * 0.25)[:, None],
+                (deg[i_n] + deg[j_n])[:, None],
+                (deg[i_n] * deg[j_n])[:, None],
+            ],
+            dim=-1,
+        )
+        dl = self.bond_mlp(feat).squeeze(-1)
+        logit_12 = cap * torch.tanh((l0 + dl) / cap)
+        b_ij = fc_bond * torch.sigmoid(logit_12)
+
+        n_s, m_s = slots.shape
+        li = atom_local[i_n]
+        lj = atom_local[j_n]
+        pdim2 = torch.cat([pdim_n, pdim_n], dim=0)
+        l1 = torch.cat([li, lj], dim=0)
+        l2 = torch.cat([lj, li], dim=0)
+        B = b_ij.new_zeros((n_s, m_s, m_s)).index_put(
+            (pdim2, l1, l2), torch.cat([b_ij, b_ij], dim=0)
+        )
+        # Exact symmetric 2-hop and simple 3-hop non-backtracking walk counts:
+        # B3_simple[i,j] = (B^3)[i,j] - (D_i + D_j) B[i,j] + B[i,j]^3 >= 0 (i != j),
+        # where D_i = (B^2)[i,i] = sum_k B[i,k]^2.
+        B2 = torch.bmm(B, B)
+        B3 = torch.bmm(B2, B)
+        diag2 = torch.diagonal(B2, dim1=-2, dim2=-1)
+        b2_ij = B2[pdim_n, li, lj]
+        b3_ij = (
+            B3[pdim_n, li, lj]
+            - (diag2[pdim_n, li] + diag2[pdim_n, lj]) * b_ij
+            + (b_ij * b_ij) * b_ij
+        )
+
+        k_hop = self.hop_sharpness
+        a1 = b_ij
+        a2 = -torch.expm1(-k_hop * (b2_ij * b2_ij))
+        a3 = -torch.expm1(-k_hop * (b3_ij * b3_ij))
+        o1 = 1.0 - a1
+        o2 = 1.0 - a2
+        o3 = 1.0 - a3
+
+        p12 = a1
+        p13 = o1 * a2
+        p14 = o1 * o2 * a3
+        p_inter = o1 * o2 * o3
+        probs = torch.stack([p12, p13, p14, p_inter], dim=-1)
+        logits = torch.log(probs + 1e-7)
+        g_trunk = (1.0 - p_inter) * (1.0 - p_inter)
+        return logits, probs, g_trunk
+
+
 class GlobalQEqLayer(nn.Module):
     """Closed-form O(N) global charge equilibration conserving total charge Q
     in float64 without monomer boundaries (Q4A / Q10B).
@@ -716,7 +874,15 @@ class FF4FullEnergy(nn.Module):
         rho_tr: float = 4.0,
         topo_hidden: int = 128,
         topo_logit_cap: float = 6.0,
+        topo_mode: str = "trunk_head",
+        covalent_trunk_gate: bool = False,
+        r_cut_bond: float = 3.8,
+        bond_topo_hidden: int = 64,
+        bond_topo_embed: int = 32,
+        bond_topo_logit_cap: float = 12.0,
+        bond_topo_hop_sharpness: float = 8.0,
         msg_gate_mode: str = "learned_123",
+        screen_mode: str = "free",
         qeq_prior: str = "so3lr_q",
         qeq_eta_log_cap: float | None = None,
         qeq_flow_cap: float = 1.5,
@@ -754,6 +920,12 @@ class FF4FullEnergy(nn.Module):
             raise ValueError(f"elst_screen {elst_screen!r} not in {ELST_SCREEN_MODES}")
         if msg_gate_mode not in MSG_GATE_MODES:
             raise ValueError(f"msg_gate_mode {msg_gate_mode!r} not in {MSG_GATE_MODES}")
+        if screen_mode not in SCREEN_MODES:
+            raise ValueError(f"screen_mode {screen_mode!r} not in {SCREEN_MODES}")
+        if topo_mode not in TOPO_MODES:
+            raise ValueError(f"topo_mode {topo_mode!r} not in {TOPO_MODES}")
+        if covalent_trunk_gate and topo_mode != "bond_graph":
+            raise ValueError("covalent_trunk_gate=True requires topo_mode='bond_graph'")
         if pol_field not in ("net_multipole", "charge_penetration"):
             raise ValueError(f"unsupported pol_field {pol_field!r}")
         if kernel_mode not in physics.MODES:
@@ -764,7 +936,11 @@ class FF4FullEnergy(nn.Module):
         self.n_chan = int(n_chan)
         self.r_cut_topo = float(r_cut_topo)
         self.r_on_topo = float(r_on_topo)
+        self.topo_mode = str(topo_mode)
+        self.covalent_trunk_gate = bool(covalent_trunk_gate)
+        self.r_cut_bond = float(r_cut_bond)
         self.msg_gate_mode = str(msg_gate_mode)
+        self.screen_mode = str(screen_mode)
         self.use_charge_embed = bool(use_charge_embed)
         self.elst_screen = str(elst_screen)
         self.use_nlh = bool(use_nlh)
@@ -795,15 +971,27 @@ class FF4FullEnergy(nn.Module):
         x_dim = self.so3lr_trunk.num_features
         degrees = self.so3lr_trunk.degrees
 
-        # 2. Smooth bounded-logit edge topology head
-        self.topo_head = TopologyHead(
-            x_dim=x_dim,
-            degrees=degrees,
-            n_rbf=n_rbf,
-            r_cut=self.r_cut_topo,
-            hidden=topo_hidden,
-            logit_cap=topo_logit_cap,
-        ).to(trunk_dtype)
+        # 2. Smooth edge topology module (either post-trunk TopologyHead or pre-trunk BondTopoModule)
+        if self.topo_mode == "bond_graph":
+            self.topo_head: TopologyHead | None = None
+            self.bond_topo: BondTopoModule | None = BondTopoModule(
+                r_cut_bond=self.r_cut_bond,
+                n_rbf=n_rbf,
+                embed_dim=bond_topo_embed,
+                hidden=bond_topo_hidden,
+                logit_cap=bond_topo_logit_cap,
+                hop_sharpness=bond_topo_hop_sharpness,
+            ).to(trunk_dtype)
+        else:
+            self.topo_head = TopologyHead(
+                x_dim=x_dim,
+                degrees=degrees,
+                n_rbf=n_rbf,
+                r_cut=self.r_cut_topo,
+                hidden=topo_hidden,
+                logit_cap=topo_logit_cap,
+            ).to(trunk_dtype)
+            self.bond_topo = None
 
         # 3. Topology-gated FF1Layer physics adapter
         self.adapter = SO3LRFeatureTrunk(
@@ -902,21 +1090,22 @@ class FF4FullEnergy(nn.Module):
             self.register_parameter("a_pol_field_raw", None)
 
         # 6. Smooth per-class gating parameters (classes 0=1-2, 1=1-3, 2=1-4; class 3 fixed)
+        def _init_screen_logits(vals: tuple[float, float, float]) -> Tensor:
+            p0, p1, p2 = vals
+            if self.screen_mode == "monotonic":
+                r2 = p2
+                r1 = p1 / max(p2, 1e-6)
+                r0 = p0 / max(p1, 1e-6)
+                return torch.tensor([_logit(r0), _logit(r1), _logit(r2)], dtype=torch.float64)
+            return torch.tensor([_logit(p0), _logit(p1), _logit(p2)], dtype=torch.float64)
+
         self.w_msg_logits = nn.Parameter(
             torch.tensor([_logit(p) for p in DEFAULT_MSG_WEIGHTS], dtype=torch.float64)
         )
-        self.screen_exch_logits = nn.Parameter(
-            torch.tensor([_logit(p) for p in DEFAULT_SCREEN_EXCH], dtype=torch.float64)
-        )
-        self.screen_ct_logits = nn.Parameter(
-            torch.tensor([_logit(p) for p in DEFAULT_SCREEN_CT], dtype=torch.float64)
-        )
-        self.screen_pol_logits = nn.Parameter(
-            torch.tensor([_logit(p) for p in DEFAULT_SCREEN_POL], dtype=torch.float64)
-        )
-        self.screen_elst_logits = nn.Parameter(
-            torch.tensor([_logit(p) for p in DEFAULT_SCREEN_ELST], dtype=torch.float64)
-        )
+        self.screen_exch_logits = nn.Parameter(_init_screen_logits(DEFAULT_SCREEN_EXCH))
+        self.screen_ct_logits = nn.Parameter(_init_screen_logits(DEFAULT_SCREEN_CT))
+        self.screen_pol_logits = nn.Parameter(_init_screen_logits(DEFAULT_SCREEN_POL))
+        self.screen_elst_logits = nn.Parameter(_init_screen_logits(DEFAULT_SCREEN_ELST))
 
         # 7. Short-range per-atom residual energy head phi^(t)(x_i, h_i, q_i) + ElementShift
         if self.use_phi and self.groups:
@@ -999,10 +1188,25 @@ class FF4FullEnergy(nn.Module):
         if self.msg_gate_mode == "p12_only":
             return torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=dtype, device=self.w_msg_logits.device)
         w3 = torch.sigmoid(self.w_msg_logits.to(dtype))
+        if self.msg_gate_mode == "learned_23":
+            one = w3.new_ones(1)
+            zero = w3.new_zeros(1)
+            return torch.cat([one, w3[1:3], zero], dim=0)
         return torch.cat([w3, w3.new_zeros(1)], dim=0)
 
-    def _screen_weights_vec(self, logits: Tensor, dtype: torch.dtype) -> Tensor:
+    def _screen_weights_vec(
+        self, logits: Tensor, dtype: torch.dtype, *, kind: str = "general"
+    ) -> Tensor:
         w3 = torch.sigmoid(logits.to(dtype))
+        if self.screen_mode == "monotonic":
+            one = w3.new_ones(1)
+            if kind == "pol_field":
+                zero2 = w3.new_zeros(2)
+                return torch.cat([zero2, w3[2:3], one], dim=0)
+            s14 = w3[2]
+            s13 = s14 * w3[1]
+            s12 = s13 * w3[0]
+            return torch.stack([s12, s13, s14, one[0]], dim=0)
         return torch.cat([w3, w3.new_ones(1)], dim=0)
 
     def screening_summary(self) -> dict[str, list[float]]:
@@ -1010,12 +1214,12 @@ class FF4FullEnergy(nn.Module):
         with torch.no_grad():
             out = {
                 "msg": [round(float(x), 4) for x in self._msg_weights_vec(torch.float64).tolist()],
-                "exch": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_exch_logits, torch.float64).tolist()],
-                "ct": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_ct_logits, torch.float64).tolist()],
-                "pol_field": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_pol_logits, torch.float64).tolist()],
+                "exch": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_exch_logits, torch.float64, kind="exch").tolist()],
+                "ct": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_ct_logits, torch.float64, kind="ct").tolist()],
+                "pol_field": [round(float(x), 4) for x in self._screen_weights_vec(self.screen_pol_logits, torch.float64, kind="pol_field").tolist()],
             }
             if self.elst_screen == "topo":
-                out["elst"] = [round(float(x), 4) for x in self._screen_weights_vec(self.screen_elst_logits, torch.float64).tolist()]
+                out["elst"] = [round(float(x), 4) for x in self._screen_weights_vec(self.screen_elst_logits, torch.float64, kind="elst").tolist()]
             return out
 
     def gammas(self) -> tuple[Tensor, Tensor]:
@@ -1181,16 +1385,45 @@ class FF4FullEnergy(nn.Module):
         logits: Tensor,
         n_pairs: int,
         dtype: torch.dtype,
+        *,
+        kind: str = "general",
     ) -> Tensor:
         if not torch.compiler.is_compiling() and near_idx.numel() == 0:
             return torch.ones(n_pairs, dtype=dtype, device=logits.device)
-        w = self._screen_weights_vec(logits, dtype)
+        w = self._screen_weights_vec(logits, dtype, kind=kind)
         s_near = 1.0 + fsw_near * ((p_near.to(dtype) * w[None, :]).sum(-1) - 1.0)
         return torch.ones(n_pairs, dtype=dtype, device=logits.device).index_put(
             (near_idx,), s_near
         )
 
+    @staticmethod
+    def _ensure_slots(batch: dict, n_struct: int) -> tuple[Tensor, Tensor]:
+        if "slots" in batch and "atom_local" in batch:
+            return batch["atom_local"], batch["slots"]
+        adim = batch["atom_dimer"]
+        counts = torch.bincount(adim, minlength=n_struct)
+        offsets = torch.cumsum(counts, 0) - counts
+        local = torch.arange(adim.shape[0], device=adim.device, dtype=torch.long) - offsets[adim]
+        m_max = int(counts.max().item()) if counts.numel() > 0 else 0
+        slots = torch.zeros((n_struct, max(m_max, 1)), dtype=torch.bool, device=adim.device)
+        if adim.numel() > 0:
+            slots[adim, local] = True
+        return local, slots
+
     # -- modular compute blocks (shared by eager and CompiledFF4) --------------
+    def _block_bond_topo(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        i_n: Tensor,
+        j_n: Tensor,
+        pdim_n: Tensor,
+        atom_local: Tensor,
+        slots: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        assert self.bond_topo is not None
+        return self.bond_topo(z, R_td, i_n, j_n, pdim_n, atom_local, slots)
+
     def _block_trunk(
         self,
         z: Tensor,
@@ -1224,6 +1457,25 @@ class FF4FullEnergy(nn.Module):
             compute_q=self._use_q_so3lr,
         )
 
+    def _block_trunk_undir_gated(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+        mon: Tensor,
+        q_trunk: Tensor,
+        num_unpaired: Tensor | None,
+        edge_gate: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return self.so3lr_trunk.forward_undirected(
+            z, R_td, i_u, j_u, mon, q_trunk, num_unpaired,
+            use_charge_embed=self.use_charge_embed,
+            local_q=self._local_q,
+            compute_q=self._use_q_so3lr,
+            edge_gate=edge_gate,
+        )
+
     def _block_trunk_undir_from_x0(
         self,
         z: Tensor,
@@ -1240,6 +1492,79 @@ class FF4FullEnergy(nn.Module):
             use_charge_embed=self.use_charge_embed,
             local_q=self._local_q,
             compute_q=self._use_q_so3lr,
+        )
+
+    def _block_trunk_undir_from_x0_gated(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        i_u: Tensor,
+        j_u: Tensor,
+        mon: Tensor,
+        q_trunk: Tensor,
+        x0: Tensor,
+        edge_gate: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return self.so3lr_trunk.forward_undirected(
+            z, R_td, i_u, j_u, mon, q_trunk, None,
+            x0=x0,
+            use_charge_embed=self.use_charge_embed,
+            local_q=self._local_q,
+            compute_q=self._use_q_so3lr,
+            edge_gate=edge_gate,
+        )
+
+    def _block_adapter_props_from_topo(
+        self,
+        z: Tensor,
+        R_td: Tensor,
+        x: Tensor,
+        ev: Tensor,
+        q_so3lr: Tensor,
+        topo_probs_near: Tensor,
+        mon: Tensor,
+        q_mon: Tensor,
+        i_n: Tensor,
+        j_n: Tensor,
+    ) -> tuple[Tensor, ...]:
+        td, pd = self.trunk_dtype, self.physics_dtype
+        U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
+        w_msg_vec = self._msg_weights_vec(td)
+        d_u = R_td[j_n] - R_td[i_n]
+        r2_u = (d_u * d_u).sum(-1)
+        r_u = torch.sqrt(r2_u + 1e-30)
+        rt_len_u = torch.sqrt(r2_u + EPS_R**2)
+        rt_u = d_u / rt_len_u[:, None]
+        fc_u = f_cut(r_u, self.r_cut_topo)
+        rbf_u = self.adapter.rbf(rt_len_u)
+        ew_u = fc_u * (topo_probs_near * w_msg_vec[None, :]).sum(-1)
+
+        h, u, Q_ten = self.adapter.project(x, ev, U=U_ev, T=T_ev)
+        for layer in self.adapter.layers:
+            h, u, Q_ten = layer.forward_undirected(
+                h, u, Q_ten, i_n, j_n, rt_u, rbf_u, ew_u
+            )
+        ew_pd = ew_u.to(pd)
+        cn = (
+            torch.zeros(z.shape[0], dtype=pd, device=z.device)
+            .index_add(0, i_n, ew_pd)
+            .index_add(0, j_n, ew_pd)
+        )
+        if self.qeq.prior == "topo_bond_flow":
+            g_cov = fc_u * (topo_probs_near[:, 0] ** 2)
+            q, chi, eta_qeq = self.qeq(
+                z, h, mon, q_mon, q_prior=q_so3lr,
+                edge_i=i_n, edge_j=j_n, edge_rbf=rbf_u, edge_gate=g_cov,
+            )
+        else:
+            q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
+        at = self._properties(z, h, u, Q_ten, q, cn)
+        return (
+            h,
+            q,
+            chi,
+            eta_qeq,
+            *(at[k] for k in _ATOM_PROP_KEYS),
         )
 
     def _block_topo_adapter_props(
@@ -1638,7 +1963,50 @@ class FF4FullEnergy(nn.Module):
             q_trunk = torch.zeros_like(q_mon)
 
         src, dst = edges
-        if fast_near:
+        if self.topo_mode == "bond_graph":
+            if fast_near:
+                near_idx = batch["pair_near_idx"]
+            elif n_pairs > 0:
+                r_all = (R_td[j] - R_td[i]).norm(dim=-1)
+                near_idx = torch.nonzero(r_all < self.r_cut_topo, as_tuple=True)[0]
+            else:
+                near_idx = torch.empty((0,), dtype=torch.long, device=z.device)
+            i_n, j_n, pdim_n = i[near_idx], j[near_idx], pdim[near_idx]
+            atom_local, slots = self._ensure_slots(batch, n_struct)
+            can_comp_near = use_compiled and near_idx.shape[0] >= 2 and slots.shape[0] >= 2 and slots.shape[1] >= 2
+            bt_fn = _blocks["bond_topo"] if (can_comp_near and "bond_topo" in _blocks) else self._block_bond_topo
+            topo_logits_near, topo_probs_near, g_trunk_near = bt_fn(
+                z, R_td, i_n, j_n, pdim_n, atom_local, slots
+            )
+            if self.covalent_trunk_gate:
+                if can_comp_near and "trunk_undir_gated" in _blocks:
+                    x, ev, q_so3lr = _blocks["trunk_undir_gated"](
+                        z, R_td, i_n, j_n, mon, q_trunk, num_unpaired, g_trunk_near
+                    )
+                else:
+                    x, ev, q_so3lr = self._block_trunk_undir_gated(
+                        z, R_td, i_n, j_n, mon, q_trunk, num_unpaired, g_trunk_near
+                    )
+            else:
+                if can_comp_near and "trunk_undir" in _blocks:
+                    x, ev, q_so3lr = _blocks["trunk_undir"](
+                        z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
+                    )
+                else:
+                    x, ev, q_so3lr = self._block_trunk_undir(
+                        z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
+                    )
+            ap_fn = (
+                _blocks["adapter_props"]
+                if (can_comp_near and "adapter_props" in _blocks)
+                else self._block_adapter_props_from_topo
+            )
+            ap_out = ap_fn(
+                z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n
+            )
+            h, q, chi, eta_qeq = ap_out[:4]
+            at = dict(zip(_ATOM_PROP_KEYS, ap_out[4:]))
+        elif fast_near:
             near_idx = batch["pair_near_idx"]
             i_n, j_n = i[near_idx], j[near_idx]
             if use_compiled and near_idx.shape[0] >= 2 and "trunk_undir" in _blocks:
@@ -1718,7 +2086,7 @@ class FF4FullEnergy(nn.Module):
         if n_pairs > 0:
             r_b, rhat = K.safe_unit(R_b[j] - R_b[i])
             r_ang = r_b * BOHR2ANG
-            if not fast_near:
+            if not fast_near and self.topo_mode != "bond_graph":
                 near_idx = torch.nonzero(r_ang < self.r_cut_topo, as_tuple=True)[0]
                 topo_logits_near, topo_probs_near = self.topo_head(
                     x, ev, R_td, i[near_idx], j[near_idx], U=U_ev, T=T_ev
@@ -1731,22 +2099,22 @@ class FF4FullEnergy(nn.Module):
             s_elst = (
                 self._apply_screen(
                     near_idx, fsw_near, topo_probs_near,
-                    self.screen_elst_logits, n_pairs, pd
+                    self.screen_elst_logits, n_pairs, pd, kind="elst"
                 )
                 if self.elst_screen == "topo"
                 else None
             )
             s_exch = self._apply_screen(
                 near_idx, fsw_near, topo_probs_near,
-                self.screen_exch_logits, n_pairs, pd
+                self.screen_exch_logits, n_pairs, pd, kind="exch"
             )
             s_ct = self._apply_screen(
                 near_idx, fsw_near, topo_probs_near,
-                self.screen_ct_logits, n_pairs, pd
+                self.screen_ct_logits, n_pairs, pd, kind="ct"
             )
             g_pol = self._apply_screen(
                 near_idx, fsw_near, topo_probs_near,
-                self.screen_pol_logits, n_pairs, pd
+                self.screen_pol_logits, n_pairs, pd, kind="pol_field"
             )
 
             x_split = self._point_split_threshold()
@@ -2263,6 +2631,20 @@ class CompiledFF4(nn.Module):
                 else model._block_pol_solve
             ),
         }
+        if model.topo_mode == "bond_graph":
+            # slots (arg 6) has shape (n, m): both dims 0 and 1 are dynamic
+            self.compiled_blocks["bond_topo"] = _wrap_dynamic_block(
+                model._block_bond_topo, dim1_args=(6,), **options
+            )
+            self.compiled_blocks["trunk_undir_gated"] = _wrap_dynamic_block(
+                model._block_trunk_undir_gated, **options
+            )
+            self.compiled_blocks["trunk_undir_from_x0_gated"] = _wrap_dynamic_block(
+                model._block_trunk_undir_from_x0_gated, **options
+            )
+            self.compiled_blocks["adapter_props"] = _wrap_dynamic_block(
+                model._block_adapter_props_from_topo, **options
+            )
 
     def _can_compile_batch(self, batch: dict) -> bool:
         n_struct = (
@@ -2442,6 +2824,54 @@ class CompiledFF4(nn.Module):
             ),
             "trunk_undir_vjp": _wrap_dynamic_block(_trunk_undir_vjp, **opts),
         }
+        if m.topo_mode == "bond_graph":
+            def _adapter_props_vjp(
+                z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n,
+                cot_h, cot_q, *cot_at,
+            ):
+                def f(rt, xx, evv, qs, tp):
+                    out = m._block_adapter_props_from_topo(
+                        z, rt, xx, evv, qs, tp, mon, q_mon, i_n, j_n
+                    )
+                    s = (out[0] * cot_h).sum() + (out[1] * cot_q).sum()
+                    for v, cv in zip(out[4:], cot_at):
+                        s = s + (v * cv).sum()
+                    return s
+                return torch.func.grad(f, argnums=(0, 1, 2, 3, 4))(
+                    R_td, x, ev, q_so3lr, topo_probs_near
+                )
+
+            def _trunk_undir_gated_vjp(
+                z, R_td, i_u, j_u, mon, q_trunk, x0, edge_gate, cot_x, cot_ev, cot_qs,
+            ):
+                def f(rt, eg):
+                    x, ev, qs = m._block_trunk_undir_from_x0_gated(
+                        z, rt, i_u, j_u, mon, q_trunk, x0, eg
+                    )
+                    s = (x * cot_x).sum() + (ev * cot_ev).sum()
+                    return s + (qs * cot_qs).sum() if use_qs else s
+                return torch.func.grad(f, argnums=(0, 1))(R_td, edge_gate)
+
+            def _bond_topo_vjp(
+                z, R_td, i_n, j_n, pdim_n, atom_local, slots, cot_tp, cot_g_trunk,
+            ):
+                def f(rt):
+                    _, tp, gt = m._block_bond_topo(
+                        z, rt, i_n, j_n, pdim_n, atom_local, slots
+                    )
+                    s = (tp * cot_tp).sum()
+                    return s + (gt * cot_g_trunk).sum() if m.covalent_trunk_gate else s
+                return torch.func.grad(f)(R_td)
+
+            self._vjp_blocks["adapter_props_vjp"] = _wrap_dynamic_block(
+                _adapter_props_vjp, **opts
+            )
+            self._vjp_blocks["trunk_undir_gated_vjp"] = _wrap_dynamic_block(
+                _trunk_undir_gated_vjp, **opts
+            )
+            self._vjp_blocks["bond_topo_vjp"] = _wrap_dynamic_block(
+                _bond_topo_vjp, dim1_args=(6,), **opts
+            )
         return self._vjp_blocks
 
     def _can_compile_te_2nd(self, batch: dict, compute_dipole_grad: bool) -> bool:
@@ -2453,6 +2883,8 @@ class CompiledFF4(nn.Module):
             and abs(float(batch.get("edges_r_cut", -1.0)) - m.r_cut_topo) < 1e-9
         )
         if not fast_near:
+            return False
+        if m.topo_mode == "bond_graph" and batch["pair_near_idx"].shape[0] < 2:
             return False
         if not (m.use_elst and m.use_pol and (m.use_exch or m.use_ct or m.use_disp or m.use_nlh)):
             return False
@@ -2527,24 +2959,52 @@ class CompiledFF4(nn.Module):
                 torch.backends.opt_einsum.flags(enabled=False):
             use_undir = near_idx.shape[0] >= 2
             x0_trunk = None
-            if use_undir:
-                i_n, j_n = i[near_idx], j[near_idx]
+            g_trunk_near = None
+            atom_local = None
+            slots = None
+            pdim_n = None
+            if m.topo_mode == "bond_graph":
+                i_n, j_n, pdim_n = i[near_idx], j[near_idx], pdim[near_idx]
+                atom_local, slots = m._ensure_slots(batch, n_struct)
+                topo_logits_near, topo_probs_near, g_trunk_near = fwd["bond_topo"](
+                    z, R_td, i_n, j_n, pdim_n, atom_local, slots
+                )
                 x0_trunk = m.so3lr_trunk.init_node_features(
                     z, mon, q_trunk, num_unpaired,
                     dtype=td, use_charge_embed=m.use_charge_embed,
                 )
-                x, ev, q_so3lr = fwd["trunk_undir_from_x0"](
-                    z, R_td, i_n, j_n, mon, q_trunk, x0_trunk
+                if m.covalent_trunk_gate:
+                    x, ev, q_so3lr = fwd["trunk_undir_from_x0_gated"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk, g_trunk_near
+                    )
+                else:
+                    x, ev, q_so3lr = fwd["trunk_undir_from_x0"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk
+                    )
+                ap_out = fwd["adapter_props"](
+                    z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n
                 )
+                h, q, chi, eta_qeq = ap_out[:4]
+                at = dict(zip(_ATOM_PROP_KEYS, ap_out[4:]))
             else:
-                x, ev, q_so3lr = fwd["trunk"](
-                    z, R_td, edges_in, mon, q_trunk, num_unpaired
+                if use_undir:
+                    i_n, j_n = i[near_idx], j[near_idx]
+                    x0_trunk = m.so3lr_trunk.init_node_features(
+                        z, mon, q_trunk, num_unpaired,
+                        dtype=td, use_charge_embed=m.use_charge_embed,
+                    )
+                    x, ev, q_so3lr = fwd["trunk_undir_from_x0"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk
+                    )
+                else:
+                    x, ev, q_so3lr = fwd["trunk"](
+                        z, R_td, edges_in, mon, q_trunk, num_unpaired
+                    )
+                tap_out = fwd["topo_adapter"](
+                    z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
                 )
-            tap_out = fwd["topo_adapter"](
-                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
-            )
-            h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
-            at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
+                h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
+                at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
 
             R_b = R.to(pd) * ANG2BOHR
             zf = z.to(pd)
@@ -2556,13 +3016,21 @@ class CompiledFF4(nn.Module):
                 r_ang_ = r_b_ * BOHR2ANG
                 fsw = smooth_switch(r_ang_[near_idx], m.r_on_topo, m.r_cut_topo).to(pd)
                 se = (
-                    m._apply_screen(near_idx, fsw, tp_in, m.screen_elst_logits, n_pairs, pd)
+                    m._apply_screen(
+                        near_idx, fsw, tp_in, m.screen_elst_logits, n_pairs, pd, kind="elst"
+                    )
                     if topo_elst
                     else r_b_.new_ones(n_pairs)
                 )
-                sx = m._apply_screen(near_idx, fsw, tp_in, m.screen_exch_logits, n_pairs, pd)
-                sc = m._apply_screen(near_idx, fsw, tp_in, m.screen_ct_logits, n_pairs, pd)
-                gp = m._apply_screen(near_idx, fsw, tp_in, m.screen_pol_logits, n_pairs, pd)
+                sx = m._apply_screen(
+                    near_idx, fsw, tp_in, m.screen_exch_logits, n_pairs, pd, kind="exch"
+                )
+                sc = m._apply_screen(
+                    near_idx, fsw, tp_in, m.screen_ct_logits, n_pairs, pd, kind="ct"
+                )
+                gp = m._apply_screen(
+                    near_idx, fsw, tp_in, m.screen_pol_logits, n_pairs, pd, kind="pol_field"
+                )
                 return r_b_, rhat_, r_ang_, se, sx, sc, gp
 
             gs_out, gs_vjp = torch.func.vjp(_geom_screen, R_b, topo_probs_near)
@@ -2753,22 +3221,47 @@ class CompiledFF4(nn.Module):
             else:
                 e_shift = R_b.new_zeros(n_struct)
 
-            # 6. Topology+adapter+QEq+properties VJP -> SO3LR trunk VJP
-            cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap = vjp["tap_vjp"](
-                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
-                cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
-            )
-            if use_undir:
-                assert x0_trunk is not None
-                cot_R_td_trunk = vjp["trunk_undir_vjp"](
-                    z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
-                    cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+            # 6. Topology+adapter+QEq+properties VJP -> SO3LR trunk VJP (-> BondTopo VJP)
+            if m.topo_mode == "bond_graph":
+                assert x0_trunk is not None and g_trunk_near is not None
+                assert atom_local is not None and slots is not None and pdim_n is not None
+                cot_R_td_ap, cot_x_ap, cot_ev_ap, cot_qs_ap, cot_tp_ap = vjp["adapter_props_vjp"](
+                    z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n,
+                    cot_h_phi, cot_q_phi, *(cot_at[k] for k in _ATOM_PROP_KEYS),
                 )
+                if m.covalent_trunk_gate:
+                    cot_R_td_trunk, cot_g_trunk = vjp["trunk_undir_gated_vjp"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk, g_trunk_near,
+                        cot_x_phi + cot_x_ap, cot_ev_ap, cot_qs_ap,
+                    )
+                else:
+                    cot_R_td_trunk = vjp["trunk_undir_vjp"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
+                        cot_x_phi + cot_x_ap, cot_ev_ap, cot_qs_ap,
+                    )
+                    cot_g_trunk = torch.zeros_like(g_trunk_near)
+                cot_R_td_bt = vjp["bond_topo_vjp"](
+                    z, R_td, i_n, j_n, pdim_n, atom_local, slots,
+                    cot_tp + cot_tp_ap, cot_g_trunk,
+                )
+                cot_R_td_total = cot_R_td_ap + cot_R_td_trunk + cot_R_td_bt
             else:
-                cot_R_td_trunk = vjp["trunk_vjp"](
-                    z, R_td, edges_in, mon, q_trunk, num_unpaired,
-                    cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap = vjp["tap_vjp"](
+                    z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+                    cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
                 )
+                if use_undir:
+                    assert x0_trunk is not None
+                    cot_R_td_trunk = vjp["trunk_undir_vjp"](
+                        z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
+                        cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                    )
+                else:
+                    cot_R_td_trunk = vjp["trunk_vjp"](
+                        z, R_td, edges_in, mon, q_trunk, num_unpaired,
+                        cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                    )
+                cot_R_td_total = cot_R_td_tap + cot_R_td_trunk
 
         elst_p_kcal = elst_p * H2KCAL
         exch_p_kcal = exch_p * H2KCAL
@@ -2789,7 +3282,7 @@ class CompiledFF4(nn.Module):
         physics_kcal = elst_s + exch_s + ind_s + disp_s + nlh_s
         physics_ev = physics_kcal.to(torch.float64) * EV_PER_KCAL
         e_total = physics_ev + e_phi + e_shift
-        forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + (cot_R_td_tap + cot_R_td_trunk).to(pd))
+        forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + cot_R_td_total.to(pd))
 
         d_atom = (
             q.to(torch.float64)[:, None] * R.to(torch.float64)
@@ -2878,6 +3371,8 @@ __all__ = [
     "TOPO_CLASSES",
     "ELST_SCREEN_MODES",
     "MSG_GATE_MODES",
+    "SCREEN_MODES",
+    "TOPO_MODES",
     "QEQ_PRIORS",
     "smooth_switch",
     "zbl_switched_pairs",
@@ -2885,6 +3380,7 @@ __all__ = [
     "sapt_monomer_layout",
     "continuous_dimer_batch",
     "TopologyHead",
+    "BondTopoModule",
     "GlobalQEqLayer",
     "FF4FullEnergy",
     "CompiledFF4",
