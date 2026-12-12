@@ -437,6 +437,10 @@ class FF4PeriodicEnergy(nn.Module):
         # trunk and adapter layers on undirected near pairs (ff4-full 32939870
         # forward_undirected): symmetric edge work once per pair, no 2E concat
         self.undirected_front = True
+        # trunk charge head as trained (ff4-full Wave F/G): local SO3LR charges
+        # for so3lr_q_local, none at all for topo_bond_flow
+        self._trunk_q = {"local_q": bool(getattr(model, "_local_q", False)),
+                         "compute_q": bool(getattr(model, "_use_q_so3lr", True))}
         # far pairs evaluated in this many checkpointed slices (memory for large
         # boxes; 1 = one group, no recompute)
         self.far_chunks = int(far_chunks)
@@ -527,7 +531,9 @@ class FF4PeriodicEnergy(nn.Module):
                "cuda_graph": self.cuda_graph, "undirected_front": self.undirected_front,
                "checkpoint_front": self.checkpoint_front, "n_graph_captures": self.n_graph_captures,
                "r_outer_ang": self.r_outer, "outer_width_ang": self.outer_width,
-               **self.pairs.stats}
+               "physics_dtype": str(self.model.physics_dtype),
+               "qeq_prior": self.model.qeq.prior, "qeq_signed_eta": self.model.qeq.signed_eta,
+               **self._trunk_q, **self.pairs.stats}
         if self.elst_pme is not None:
             out["elst_alpha_bohr"] = self.elst_pme.alpha
             out["elst_mesh"] = list(self.elst_pme.ns_mesh)
@@ -740,12 +746,13 @@ class FF4PeriodicEnergy(nn.Module):
         if self.undirected_front:
             x, ev, q_so3lr = m.so3lr_trunk.forward_undirected(
                 z, R_td, ai_n, aj_n, unit, q_trunk, num_unp, edge_vec_u=d_n_t,
-                checkpoint_layers=self.checkpoint_front)
+                checkpoint_layers=self.checkpoint_front, **self._trunk_q)
         else:
             x, ev, q_so3lr = m.so3lr_trunk(z, R_td, edges, unit, q_trunk, num_unp,
                                            edge_vec=torch.cat([d_n_t, -d_n_t]),
                                            mirrored_edges=self.mirrored_trunk,
-                                           checkpoint_layers=self.checkpoint_front)
+                                           checkpoint_layers=self.checkpoint_front,
+                                           **self._trunk_q)
         tick("trunk")
 
         U_ev, T_ev = ev_cartesian(ev, m.so3lr_trunk.degrees)
@@ -784,7 +791,14 @@ class FF4PeriodicEnergy(nn.Module):
                                     split_linear=self.split_edge_linear)
         cn = torch.zeros(z.shape[0], dtype=pd, device=z.device).index_add(
             0, src, edge_w.to(pd))
-        q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr)
+        if m.qeq.prior == "topo_bond_flow":
+            # Wave G: covalent bond flux over the (undirected) near pairs, gated
+            # by the 1-2 topology probability as in FF4FullEnergy; padded slots
+            # lie beyond r_cut_topo, so fc_u = 0 and they carry no flow.
+            q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr, edge_i=ai_n, edge_j=aj_n,
+                            edge_rbf=rbf_u, edge_gate=fc_u * topo_p[:, 0] ** 2)
+        else:
+            q, _, _ = m.qeq(z, h, unit, uq, q_prior=q_so3lr)
         at = m._properties(z, h, u, Q_ten, q, cn)
         tick("topo_adapter_props")
         return d_n, x, h, q, topo_p, at

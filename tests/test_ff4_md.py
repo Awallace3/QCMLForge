@@ -29,15 +29,18 @@ def _cluster(n_water: int = 5, seed: int = 0):
             np.array([1.0] + [0.0] * n_water))
 
 
-def _model() -> FF4FullEnergy:
+def _model(**overrides) -> FF4FullEnergy:
     torch.manual_seed(3)
     m = FF4FullEnergy.from_preset(
         "so3lr-tauri-s-2606", groups=["toy|PBE0+MBD"], n_feat=32, n_chan=8,
         topo_hidden=32, phi_hidden=32, elst_screen="topo", use_nlh=True,
-        trunk_dtype=torch.float64, physics_dtype=torch.float64)
+        trunk_dtype=torch.float64, physics_dtype=torch.float64, **overrides)
     with torch.no_grad():
-        for head in (m.prop_head[-1], m.beta_def_head[-1], m.qeq.chi_mlp[-1],
-                     m.qeq.eta_mlp[-1], m.phi[-1]):
+        heads = [m.prop_head[-1], m.beta_def_head[-1], m.qeq.chi_mlp[-1],
+                 m.qeq.eta_mlp[-1], m.phi[-1]]
+        if m.qeq.flow_mlp is not None:
+            heads.append(m.qeq.flow_mlp[-1])
+        for head in heads:
             head.weight.normal_(0.0, 0.05)
             head.bias.normal_(0.0, 0.02)
     m.eval()
@@ -58,6 +61,44 @@ def test_nonperiodic_engine_matches_ff4_forward(units):
                             r_cut=diam + 1.0, skin=0.5, pol_cg_iters=80,
                             pol_warm_start=False)
     e, f = eng.energy_forces(pos)
+    assert abs(float(e - e_ref)) < 1e-8
+    assert float((f - f_ref).abs().max()) < 1e-6
+
+
+WAVE_G = {  # ff4-full Wave G1 / G2 charge models (no charge embedding, bond flow)
+    "g1": dict(use_charge_embed=False, qeq_prior="topo_bond_flow", qeq_eta_log_cap=4.6),
+    "g2": dict(use_charge_embed=False, qeq_prior="topo_bond_flow", qeq_signed_eta=True),
+}
+
+
+@pytest.mark.parametrize("wave", sorted(WAVE_G))
+def test_wave_g_engine_matches_ff4_forward(wave):
+    """Bond-flow QEq (and signed hardness) through the MD engine's own front end."""
+    model = _model(**WAVE_G[wave])
+    z, R, mol, mq = _cluster()
+    pos = torch.as_tensor(R / 10.0)
+    ref = FF4ClusterEnergy(model, z, mol, mq, charge_units="molecule")
+    out = ref.forward_ev(torch.as_tensor(R))
+    qm = torch.zeros(len(mq), dtype=torch.float64).index_add(0, torch.as_tensor(mol), out["q"])
+    assert torch.allclose(qm, torch.as_tensor(mq), atol=1e-10)
+    # the flux must actually move charge, or this test checks nothing new
+    head = model.qeq.flow_mlp[-1]
+    saved = head.weight.clone(), head.bias.clone()
+    with torch.no_grad():
+        head.weight.zero_()
+        head.bias.zero_()
+    q_noflow = ref.forward_ev(torch.as_tensor(R))["q"]
+    with torch.no_grad():
+        head.weight.copy_(saved[0])
+        head.bias.copy_(saved[1])
+    assert float((out["q"] - q_noflow).abs().max()) > 1e-4
+    e_ref, f_ref = ref.energy_forces(pos)
+    diam = float(np.linalg.norm(R[:, None] - R[None], axis=-1).max())
+    eng = FF4PeriodicEnergy(model, z, mol, mq, charge_units="molecule",
+                            r_cut=diam + 1.0, skin=0.5, pol_cg_iters=80,
+                            pol_warm_start=False)
+    e, f = eng.energy_forces(pos)
+    assert eng.describe()["qeq_prior"] == "topo_bond_flow"
     assert abs(float(e - e_ref)) < 1e-8
     assert float((f - f_ref).abs().max()) < 1e-6
 
@@ -108,8 +149,9 @@ def test_near_far_partition_is_complete_and_exact():
     del inv
 
 
-def test_periodic_wrap_invariance_skin_reuse_and_fd_forces():
-    model = _model()
+@pytest.mark.parametrize("wave", ["base", "g2"])
+def test_periodic_wrap_invariance_skin_reuse_and_fd_forces(wave):
+    model = _model(**WAVE_G.get(wave, {}))
     z, R, mol, mq = _cluster(6, seed=2)
     cell = torch.tensor([[11.0, 0.0, 0.0], [1.0, 11.5, 0.0], [-0.8, 0.6, 12.0]],
                         dtype=torch.float64)
@@ -260,10 +302,11 @@ def test_checkpointed_far_chunks_match_one_group():
     assert float((out[4][1] - out[1][1]).abs().max()) < 1e-8
 
 
-def test_undirected_front_matches_directed_periodic():
+@pytest.mark.parametrize("wave", ["base", "g2"])
+def test_undirected_front_matches_directed_periodic(wave):
     """Undirected trunk/adapter layers with periodic edge vectors reproduce the
     directed paths (fp64, triclinic box, pairs across the boundary)."""
-    model = _model()
+    model = _model(**WAVE_G.get(wave, {}))
     z, R, mol, mq = _cluster(8, seed=3)
     cell = torch.tensor([[13.0, 0.0, 0.0], [1.0, 12.5, 0.0], [-0.8, 0.6, 13.5]],
                         dtype=torch.float64)
