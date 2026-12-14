@@ -1132,20 +1132,27 @@ class FF4FullEnergy(nn.Module):
 
     @classmethod
     def from_scratch(
-        cls, backbone: str, *, head_seed: int | None = None, **kwargs,
+        cls, backbone: str, *, head_seed: int | None = None,
+        group_size: int | None = None, **kwargs,
     ) -> "FF4FullEnergy":
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
         or ``so3krates`` (three layers). All use the topology radius.
+        ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
         kwargs.setdefault("use_charge_embed", False)
         kwargs.setdefault("qeq_prior", "topo_bond_flow")
         cutoff = kwargs.get("r_cut_topo", 4.5)
         if backbone in ("hybrid", "hybrid_depthwise"):
-            trunk = HybridTrunk(cutoff=cutoff, depthwise=backbone == "hybrid_depthwise")
+            trunk = HybridTrunk(
+                cutoff=cutoff, depthwise=backbone == "hybrid_depthwise",
+                group_size=group_size,
+            )
         elif backbone == "so3krates":
+            if group_size is not None:
+                raise ValueError("group_size applies only to hybrid backbones")
             trunk = SO3LRTrunk(
                 cutoff=cutoff, num_layers=3, num_features=128, num_heads=4,
                 degrees=(1, 2, 3, 4), num_rbf=32, avg_num_neighbors=16.0,

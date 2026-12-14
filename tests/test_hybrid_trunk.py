@@ -84,20 +84,25 @@ def test_compiled_dense_and_eager_pruned_gradients(depthwise):
     torch.testing.assert_close(derivatives(compiled), derivatives(m))
 
 
-def test_depthwise_matches_dense_diagonal():
-    """Compare Eq. 34 against dense channel mixing with diagonal filters."""
+@pytest.mark.parametrize("size", [1, 4, 8])
+def test_grouped_matches_dense_blocks(size):
+    """Compare grouped paths to dense mixing with block-diagonal filters."""
     torch.manual_seed(27)
-    diagonal = HybridTrunk(depthwise=True).double()
+    diagonal = HybridTrunk(group_size=size).double()
     dense = HybridTrunk().double()
-    assert diagonal.radial[-1].out_features == 4 * 32
+    assert diagonal.radial[-1].out_features == 4 * 32 * size
     with torch.no_grad():
         for name, parameter in diagonal.named_parameters():
             target = dense.get_parameter(name)
             if name == "radial.4.weight":
-                # Dense fan-in is 32 times larger.
+                # Dense fan-in is 32/size times larger.
                 target.zero_()
-                target.view(4, 32, 32, 64).diagonal(dim1=1, dim2=2).copy_(
-                    parameter.view(4, 32, 64).transpose(1, 2) * 32**0.5
+                groups = 32 // size
+                target.view(4, groups, size, groups, size, 64).diagonal(
+                    dim1=1, dim2=3
+                ).copy_(
+                    parameter.view(4, groups, size, size, 64).movedim(1, -1)
+                    * groups**0.5
                 )
             else:
                 target.copy_(parameter)
@@ -111,6 +116,25 @@ def test_depthwise_matches_dense_diagonal():
         return x, ev, grad, torch.autograd.grad(grad.square().sum(), r)[0]
 
     torch.testing.assert_close(evaluate(diagonal), evaluate(dense))
+
+
+@pytest.mark.parametrize("size", [0, 3, 64, -2])
+def test_invalid_group_size(size):
+    with pytest.raises(ValueError, match="group_size"):
+        HybridTrunk(group_size=size)
+
+
+@pytest.mark.parametrize("size", [4, 8])
+def test_grouped_compiles(size):
+    torch.manual_seed(19)
+    m = HybridTrunk(group_size=size).double()
+    z = torch.tensor([6, 8, 1])
+    r = torch.randn(3, 3, dtype=torch.double)
+    edges = torch.triu_indices(3, 3, 1)
+    compiled = torch.compile(m, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(z, r, edges), m(z, r, edges))
+    empty = edges[:, :0]
+    assert torch.isfinite(m(z, r, empty)[0]).all()
 
 
 @pytest.mark.parametrize("backbone", ["hybrid", "hybrid_depthwise", "so3krates"])

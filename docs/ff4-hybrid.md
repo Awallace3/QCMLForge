@@ -64,3 +64,10 @@ dense. This is a capacity change, **not** an exact faster dense product.
 At degree one the geometry already reduces to a dot product and vector
 scaling. This option does not introduce spin frames, higher degrees, FFTs,
 or the authors' Triton kernels.
+
+For intermediate mixing, pass `group_size=4` or `group_size=8` to
+`FF4FullEnergy.from_scratch("hybrid", ...)`. Each of the four edge
+matrices consists of `32/g` independent `g×g` blocks, with the same
+channel partition across local passes. This takes `128g` filter outputs
+per edge, scaled by `1/√(2g)`. Any positive divisor of 32 works. The
+endpoints 1 and 32 select the original depthwise and dense operations.

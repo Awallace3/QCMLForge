@@ -119,11 +119,13 @@ def _make_ff4(
     return model
 
 
-@pytest.mark.parametrize("backbone", ["hybrid", "hybrid_depthwise"])
-def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone):
+@pytest.mark.parametrize("backbone, group_size", [
+    ("hybrid", None), ("hybrid_depthwise", None), ("hybrid", 4), ("hybrid", 8),
+])
+def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
     torch.manual_seed(42)
     model = FF4FullEnergy.from_scratch(
-        backbone, groups=["toy|PBE0+MBD"], qeq_prior="topo_bond_flow",
+        backbone, group_size=group_size, groups=["toy|PBE0+MBD"], qeq_prior="topo_bond_flow",
         qeq_signed_eta=True, qeq_eta_log_cap=4.6, use_charge_embed=False,
         use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
     )

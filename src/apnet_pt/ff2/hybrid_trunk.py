@@ -27,21 +27,34 @@ class HybridTrunk(nn.Module):
     ``depthwise=True`` ties output and input channel indices in the four
     local paths (Liang et al., arXiv:2607.01408v2, Eq. 34). The angular
     contractions remain Cartesian; there are no nonzero spin sectors.
+    ``group_size`` allows dense mixing within contiguous blocks of this
+    many channels, from 1 (depthwise) to 32 (dense, default).
     """
 
     num_features = 128
     degrees = (1, 2, 3, 4)
 
     def __init__(
-        self, short: float = 3.0, cutoff: float = 4.5, *, depthwise: bool = False
+        self,
+        short: float = 3.0,
+        cutoff: float = 4.5,
+        *,
+        depthwise: bool = False,
+        group_size: int | None = None,
     ):
         super().__init__()
         if not 0 < short < cutoff:
             raise ValueError("expected 0 < short < cutoff")
         self.short = short
         self.cutoff = cutoff
-        self.depthwise = depthwise
-        self.path_fan_in = 1 if depthwise else 32
+        if group_size is None:
+            group_size = 1 if depthwise else 32
+        if type(group_size) is not int or group_size <= 0 or 32 % group_size:
+            raise ValueError("group_size must be a positive divisor of 32")
+        if depthwise and group_size != 1:
+            raise ValueError("depthwise=True requires group_size=1")
+        self.depthwise = group_size == 1
+        self.path_fan_in = group_size
         self.atom_embed = nn.Embedding(119, 32)
         self.register_buffer("centers", torch.linspace(0, cutoff, 32))
         self.radial = nn.Sequential(
@@ -91,13 +104,22 @@ class HybridTrunk(nn.Module):
         # Share the radial weights over both residual steps. Unit vectors
         # absorb the l=1 component/CG normalization up to constant scales.
         w = self.radial(rbf) * (c[:, None] / math.sqrt(2 * self.path_fan_in))
-        ss, vs, sv, vv = w.view(-1, 4, 32, self.path_fan_in).unbind(1)
+        size = self.path_fan_in
+        groups = 32 // size
+        shape = (groups, size, size) if 1 < size < 32 else (32, size)
+        ss, vs, sv, vv = w.view(-1, 4, *shape).unbind(1)
         for _ in range(2):
             sj, vj = s[j, :, None], v[j]
             dot = vj @ u[:, :, None]
             if self.depthwise:
                 ds = ss * sj + vs * dot
                 dv = (sv * sj) * u[:, None, :] + vv * vj
+            elif size < 32:
+                sj = sj.unflatten(1, (groups, size))
+                dot = dot.unflatten(1, (groups, size))
+                vj = vj.unflatten(1, (groups, size))
+                ds = (ss @ sj + vs @ dot).flatten(1, 2)
+                dv = ((sv @ sj) * u[:, None, None, :] + vv @ vj).flatten(1, 2)
             else:
                 ds = ss @ sj + vs @ dot
                 dv = (sv @ sj) * u[:, None, :] + vv @ vj
