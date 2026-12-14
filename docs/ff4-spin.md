@@ -3,7 +3,8 @@
 `FF4FullEnergy.from_scratch("spin3", head_seed=43, groups=groups)` constructs
 an experimental trunk with three equivariant blocks. Set `torch.manual_seed`
 first. Select `spin2`, `spin3`, `spin4` for maximum propagated degree 2,
-3 or 4, or `spin3_attn` for the query/key ablation. Use a complete neighbor
+3 or 4, or `spin2_attn` and `spin3_attn` for the query/key ablation.
+See [FF5](ff5.md) for the Wave I split. Use a complete neighbor
 list through `r_cut_topo` (default 4.5 Å). Only the element is embedded;
 neither pretrained parameters nor a charge prior are read. Keep FF4's
 explicit long-range physics. No second scalar-only message-passing stage.
@@ -49,7 +50,7 @@ feature per degree 1..4; degrees above L use a gated harmonic readout.
 
 ## Attention control
 
-For `spin3_attn` only, four heads of eight channels multiply the edge
+For the attention variants, four heads of eight channels multiply the edge
 weights by `1 + mean(RMSNorm(Q_i) * RMSNorm(K_j))`. This invariant factor
 lies in [0,2]. It adds 6,144 trainable parameters without changing the
 initial draws of the common layers. It tests receiver-dependent gating,

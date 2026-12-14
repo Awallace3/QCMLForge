@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -1139,7 +1139,7 @@ class FF4FullEnergy(nn.Module):
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
-        or ``so3krates``, ``spin2``, ``spin3``, ``spin3_attn``, ``spin4``
+        or ``so3krates``, ``spin2``, ``spin2_attn``, ``spin3``, ``spin3_attn``, ``spin4``
         (three layers). All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
@@ -1152,10 +1152,10 @@ class FF4FullEnergy(nn.Module):
                 cutoff=cutoff, depthwise=backbone == "hybrid_depthwise",
                 group_size=group_size,
             )
-        elif backbone in ("spin2", "spin3", "spin3_attn", "spin4"):
+        elif backbone in ("spin2", "spin2_attn", "spin3", "spin3_attn", "spin4"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
-            trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone == "spin3_attn")
+            trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
@@ -1321,6 +1321,7 @@ class FF4FullEnergy(nn.Module):
         Q_ten: Tensor,
         q: Tensor,
         cn: Tensor,
+        prop_head: Callable[[Tensor], Tensor] | None = None,
     ) -> dict[str, Tensor]:
         pd = self.physics_dtype
         zact = self.z_act[z].to(pd)
@@ -1338,7 +1339,7 @@ class FF4FullEnergy(nn.Module):
         feats = torch.cat(
             [h, torch.stack([q.to(pd), n_sub, n_val, cn], 1).to(h.dtype)], 1
         )
-        raw = self.prop_head(feats).to(pd)
+        raw = (self.prop_head if prop_head is None else prop_head)(feats).to(pd)
         sb = self.scalar_bound.to(pd)
         delta = dict(zip(SCALAR_HEADS, (sb * torch.tanh(raw / sb)).unbind(1)))
         gz = dict(zip(GUESS_NAMES, self.guess(z).to(pd).unbind(1)))
@@ -1573,6 +1574,7 @@ class FF4FullEnergy(nn.Module):
         q_mon: Tensor,
         i_n: Tensor,
         j_n: Tensor,
+        prop_head: Callable[[Tensor], Tensor] | None = None,
     ) -> tuple[Tensor, ...]:
         td, pd = self.trunk_dtype, self.physics_dtype
         U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
@@ -1605,7 +1607,7 @@ class FF4FullEnergy(nn.Module):
             )
         else:
             q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
-        at = self._properties(z, h, u, Q_ten, q, cn)
+        at = self._properties(z, h, u, Q_ten, q, cn, prop_head)
         return (
             h,
             q,
@@ -1628,6 +1630,7 @@ class FF4FullEnergy(nn.Module):
         i: Tensor,
         j: Tensor,
         near_idx: Tensor,
+        prop_head: Callable[[Tensor], Tensor] | None = None,
     ) -> tuple[Tensor, ...]:
         td, pd = self.trunk_dtype, self.physics_dtype
         U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
@@ -1664,7 +1667,7 @@ class FF4FullEnergy(nn.Module):
             )
         else:
             q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
-        at = self._properties(z, h, u, Q_ten, q, cn)
+        at = self._properties(z, h, u, Q_ten, q, cn, prop_head)
         return (
             h,
             q,
@@ -1946,6 +1949,7 @@ class FF4FullEnergy(nn.Module):
         compute_dipole_grad: bool = False,
         exact_2nd_order: bool | None = None,
         _blocks: dict | None = None,
+        _prop_head: Callable[[Tensor], Tensor] | None = None,
     ) -> dict:
         """Monomer-agnostic continuous physics forward pass.
 
@@ -1961,6 +1965,11 @@ class FF4FullEnergy(nn.Module):
         1st-order-only forces (validation, MD) to skip the extra IFT solve and
         enable compiled 1st-order execution.
         """
+        # Wave I's SAPT projection is explicit per call, never swapped into
+        # the TE model or passed to compiled blocks bound to the TE head.
+        if _prop_head is not None and _blocks is not None:
+            raise ValueError("custom property readout requires its own physics graph")
+        head_args = () if _prop_head is None else (_prop_head,)
         td, pd = self.trunk_dtype, self.physics_dtype
         z = batch["z"].long()
         R = batch["R"]
@@ -2049,7 +2058,7 @@ class FF4FullEnergy(nn.Module):
                 else self._block_adapter_props_from_topo
             )
             ap_out = ap_fn(
-                z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n
+                z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n, *head_args
             )
             h, q, chi, eta_qeq = ap_out[:4]
             at = dict(zip(_ATOM_PROP_KEYS, ap_out[4:]))
@@ -2078,7 +2087,7 @@ class FF4FullEnergy(nn.Module):
                 else self._block_topo_adapter_props
             )
             tap_out = tap_fn(
-                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
+                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx, *head_args
             )
             h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
             at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
@@ -2124,7 +2133,7 @@ class FF4FullEnergy(nn.Module):
                     q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
             else:
                 q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
-            at = self._properties(z, h, u, Q_ten, q, cn)
+            at = self._properties(z, h, u, Q_ten, q, cn, _prop_head)
 
         # All-pairs float64 physics with smooth topology screening
         R_b = R.to(pd) * ANG2BOHR

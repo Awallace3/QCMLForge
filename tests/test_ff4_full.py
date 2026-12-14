@@ -122,6 +122,7 @@ def _make_ff4(
 @pytest.mark.parametrize("backbone, group_size", [
     ("hybrid", None), ("hybrid_depthwise", None), ("hybrid", 4), ("hybrid", 8),
     ("spin2", None), ("spin3", None), ("spin3_attn", None), ("spin4", None),
+    ("spin2_attn", None),
 ])
 def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
     torch.manual_seed(42)
