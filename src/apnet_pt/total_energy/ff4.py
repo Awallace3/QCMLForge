@@ -57,6 +57,7 @@ from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
 from ..ff2.hybrid_trunk import HybridTrunk
+from ..ff2.spin_trunk import SpinTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
                          norm_cap as vec_norm_cap)
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
@@ -864,7 +865,7 @@ class FF4FullEnergy(nn.Module):
 
     def __init__(
         self,
-        so3lr_trunk: SO3LRTrunk | HybridTrunk,
+        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk,
         groups: Sequence[str] = (),
         *,
         n_feat: int = 128,
@@ -917,11 +918,11 @@ class FF4FullEnergy(nn.Module):
         element_init: dict | None = None,
     ):
         super().__init__()
-        if isinstance(so3lr_trunk, HybridTrunk):
+        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk)):
             if use_charge_embed or qeq_prior not in ("none", "topo_bond_flow"):
-                raise ValueError("HybridTrunk requires no charge embedding or SO3LR prior")
+                raise ValueError("scratch trunk requires no charge embedding or SO3LR prior")
             if so3lr_trunk.cutoff != r_cut_topo:
-                raise ValueError("hybrid outer cutoff must match r_cut_topo")
+                raise ValueError("trunk cutoff must match r_cut_topo")
         if elst_screen not in ELST_SCREEN_MODES:
             raise ValueError(f"elst_screen {elst_screen!r} not in {ELST_SCREEN_MODES}")
         if msg_gate_mode not in MSG_GATE_MODES:
@@ -1138,7 +1139,8 @@ class FF4FullEnergy(nn.Module):
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
-        or ``so3krates`` (three layers). All use the topology radius.
+        or ``so3krates``, ``spin2``, ``spin3``, ``spin3_attn``, ``spin4``
+        (three layers). All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
@@ -1150,6 +1152,10 @@ class FF4FullEnergy(nn.Module):
                 cutoff=cutoff, depthwise=backbone == "hybrid_depthwise",
                 group_size=group_size,
             )
+        elif backbone in ("spin2", "spin3", "spin3_attn", "spin4"):
+            if group_size is not None:
+                raise ValueError("group_size applies only to hybrid backbones")
+            trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone == "spin3_attn")
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
