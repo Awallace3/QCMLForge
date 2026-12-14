@@ -119,6 +119,39 @@ def _make_ff4(
     return model
 
 
+def test_hybrid_g2_symmetry_forces_and_training_gradients():
+    torch.manual_seed(42)
+    model = FF4FullEnergy.from_scratch(
+        "hybrid", groups=["toy|PBE0+MBD"], qeq_prior="topo_bond_flow",
+        qeq_signed_eta=True, qeq_eta_log_cap=4.6, use_charge_embed=False,
+        use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
+    )
+    with torch.no_grad():
+        model.phi[-1].weight.normal_(0, 0.03)
+    rec = _dimer_record(seed=2)
+    batch = tb.batch_from_records([rec], r_cut=4.5)
+    out = energy_and_forces(model, batch, create_graph=True)
+    rot, _ = np.linalg.qr(np.random.default_rng(8).normal(size=(3, 3)))
+    perm = np.array([4, 2, 5, 0, 1, 3])
+    moved = {**rec, "atomic_numbers": rec["atomic_numbers"][perm],
+             "positions": rec["positions"][perm] @ rot + 3}
+    other = energy_and_forces(model, tb.batch_from_records([moved], r_cut=4.5))
+    torch.testing.assert_close(out["energy"], other["energy"])
+    torch.testing.assert_close(out["forces"][perm] @ torch.tensor(rot), other["forces"])
+    d = torch.randn_like(batch["R"])
+    h = 1e-5
+    with torch.no_grad():
+        plus, minus = [
+            model({**batch, "R": batch["R"] + sign * h * d})["energy"].sum()
+            for sign in (1, -1)
+        ]
+    torch.testing.assert_close((minus - plus) / (2 * h), (out["forces"] * d).sum())
+    out["forces"].square().mean().backward()
+    for name, p in model.so3lr_trunk.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        assert p.grad.abs().sum() > 0, name
+
+
 def test_o3_invariance_equivariance_and_pair_symmetry():
     model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
     model.eval()

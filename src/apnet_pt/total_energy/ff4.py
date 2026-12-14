@@ -56,6 +56,7 @@ from ..ff2 import batching as ff2_batching
 from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
+from ..ff2.hybrid_trunk import HybridTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
                          norm_cap as vec_norm_cap)
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
@@ -863,7 +864,7 @@ class FF4FullEnergy(nn.Module):
 
     def __init__(
         self,
-        so3lr_trunk: SO3LRTrunk,
+        so3lr_trunk: SO3LRTrunk | HybridTrunk,
         groups: Sequence[str] = (),
         *,
         n_feat: int = 128,
@@ -916,6 +917,11 @@ class FF4FullEnergy(nn.Module):
         element_init: dict | None = None,
     ):
         super().__init__()
+        if isinstance(so3lr_trunk, HybridTrunk):
+            if use_charge_embed or qeq_prior not in ("none", "topo_bond_flow"):
+                raise ValueError("HybridTrunk requires no charge embedding or SO3LR prior")
+            if so3lr_trunk.cutoff != r_cut_topo:
+                raise ValueError("hybrid outer cutoff must match r_cut_topo")
         if elst_screen not in ELST_SCREEN_MODES:
             raise ValueError(f"elst_screen {elst_screen!r} not in {ELST_SCREEN_MODES}")
         if msg_gate_mode not in MSG_GATE_MODES:
@@ -1123,6 +1129,34 @@ class FF4FullEnergy(nn.Module):
         self.shift: ElementShift | None = (
             ElementShift(self.groups) if (self.use_shift and self.groups) else None
         )
+
+    @classmethod
+    def from_scratch(
+        cls, backbone: str, *, head_seed: int | None = None, **kwargs,
+    ) -> "FF4FullEnergy":
+        """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
+
+        ``backbone`` selects ``hybrid`` (3 Å local) or ``so3krates`` (three
+        layers). Both expose the same features and use the topology radius.
+        Set ``head_seed`` to match downstream parameters across architectures.
+        """
+        kwargs.setdefault("use_charge_embed", False)
+        kwargs.setdefault("qeq_prior", "topo_bond_flow")
+        cutoff = kwargs.get("r_cut_topo", 4.5)
+        if backbone == "hybrid":
+            trunk = HybridTrunk(cutoff=cutoff)
+        elif backbone == "so3krates":
+            trunk = SO3LRTrunk(
+                cutoff=cutoff, num_layers=3, num_features=128, num_heads=4,
+                degrees=(1, 2, 3, 4), num_rbf=32, avg_num_neighbors=16.0,
+            )
+        else:
+            raise ValueError(f"unknown FF4 backbone {backbone!r}")
+        if head_seed is None:
+            return cls(trunk, **kwargs)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(head_seed)
+            return cls(trunk, **kwargs)
 
     @classmethod
     def from_so3lr_dir(
