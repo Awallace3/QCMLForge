@@ -50,3 +50,17 @@ adapter outputs, explicit physics and supervised objectives differ from
 standalone PEANUT. Forces are negative energy gradients. Eager execution
 prunes the local edge list; compiled execution masks the dense tensor products
 to avoid dynamic output shapes, so it does not realize the short-list saving.
+
+## Depthwise variant
+
+`FF4FullEnergy.from_scratch("hybrid_depthwise", ...)` uses the `uvu`
+connection of [SpinGTP, Appendix E.1](https://arxiv.org/pdf/2607.01408v2).
+With a single edge basis per degree, Eq. (34) restricts each radial matrix
+above to a diagonal. The radial network emits 4×32 rather than 4×32×32
+weights per short edge. Fan-in scaling changes from `1/√64` to `1/√2`.
+All four angular paths remain, but cross-channel mixing moves out of the
+edge contraction; the node Gram projection and scalar layers are still
+dense. This is a capacity change, **not** an exact faster dense product.
+At degree one the geometry already reduces to a dot product and vector
+scaling. This option does not introduce spin frames, higher degrees, FFTs,
+or the authors' Triton kernels.

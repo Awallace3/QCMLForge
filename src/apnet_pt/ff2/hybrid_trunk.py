@@ -24,17 +24,24 @@ class HybridTrunk(nn.Module):
 
     Supply all edges within ``cutoff`` in Angstrom. Only element embeddings
     are used; charge equilibration is performed downstream by FF4.
+    ``depthwise=True`` ties output and input channel indices in the four
+    local paths (Liang et al., arXiv:2607.01408v2, Eq. 34). The angular
+    contractions remain Cartesian; there are no nonzero spin sectors.
     """
 
     num_features = 128
     degrees = (1, 2, 3, 4)
 
-    def __init__(self, short: float = 3.0, cutoff: float = 4.5):
+    def __init__(
+        self, short: float = 3.0, cutoff: float = 4.5, *, depthwise: bool = False
+    ):
         super().__init__()
         if not 0 < short < cutoff:
             raise ValueError("expected 0 < short < cutoff")
         self.short = short
         self.cutoff = cutoff
+        self.depthwise = depthwise
+        self.path_fan_in = 1 if depthwise else 32
         self.atom_embed = nn.Embedding(119, 32)
         self.register_buffer("centers", torch.linspace(0, cutoff, 32))
         self.radial = nn.Sequential(
@@ -42,7 +49,7 @@ class HybridTrunk(nn.Module):
             nn.SiLU(),
             nn.Linear(64, 64, bias=False),
             nn.SiLU(),
-            nn.Linear(64, 4 * 32 * 32, bias=False),
+            nn.Linear(64, 4 * 32 * self.path_fan_in, bias=False),
         )
         for layer in self.radial:
             if isinstance(layer, nn.Linear):
@@ -83,13 +90,17 @@ class HybridTrunk(nn.Module):
         v = s.new_zeros((s.size(0), 32, 3))
         # Share the radial weights over both residual steps. Unit vectors
         # absorb the l=1 component/CG normalization up to constant scales.
-        w = self.radial(rbf) * (c[:, None] / math.sqrt(64))
-        ss, vs, sv, vv = w.view(-1, 4, 32, 32).unbind(1)
+        w = self.radial(rbf) * (c[:, None] / math.sqrt(2 * self.path_fan_in))
+        ss, vs, sv, vv = w.view(-1, 4, 32, self.path_fan_in).unbind(1)
         for _ in range(2):
             sj, vj = s[j, :, None], v[j]
             dot = vj @ u[:, :, None]
-            ds = ss @ sj + vs @ dot
-            dv = (sv @ sj) * u[:, None, :] + vv @ vj
+            if self.depthwise:
+                ds = ss * sj + vs * dot
+                dv = (sv * sj) * u[:, None, :] + vv * vj
+            else:
+                ds = ss @ sj + vs @ dot
+                dv = (sv @ sj) * u[:, None, :] + vv @ vj
             s = s.index_add(0, i, ds.squeeze(-1))
             v = v.index_add(0, i, dv)
 

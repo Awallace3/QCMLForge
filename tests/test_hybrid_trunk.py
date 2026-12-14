@@ -21,9 +21,10 @@ def test_switch_c2(radius):
     torch.testing.assert_close(ddc, torch.zeros_like(r))
 
 
-def test_two_ranges_and_empty_graph():
+@pytest.mark.parametrize("depthwise", [False, True])
+def test_two_ranges_and_empty_graph(depthwise):
     torch.manual_seed(42)
-    trunk = HybridTrunk().double()
+    trunk = HybridTrunk(depthwise=depthwise).double()
     z = torch.tensor([6, 8])
     i, j = torch.tensor([0]), torch.tensor([1])
 
@@ -44,9 +45,10 @@ def test_two_ranges_and_empty_graph():
         assert not ev.any() and not g.any()
 
 
-def test_directed_parity_and_cartesian_covariance():
+@pytest.mark.parametrize("depthwise", [False, True])
+def test_directed_parity_and_cartesian_covariance(depthwise):
     torch.manual_seed(8)
-    m = HybridTrunk().double()
+    m = HybridTrunk(depthwise=depthwise).double()
     z = torch.tensor([1, 6, 7, 8])
     pos = torch.randn(4, 3, dtype=torch.double)
     i, j = torch.triu_indices(4, 4, 1)
@@ -61,9 +63,10 @@ def test_directed_parity_and_cartesian_covariance():
     torch.testing.assert_close(rot @ t[..., 0] @ rot.T, w[..., 0])
 
 
-def test_compiled_dense_and_eager_pruned_gradients():
+@pytest.mark.parametrize("depthwise", [False, True])
+def test_compiled_dense_and_eager_pruned_gradients(depthwise):
     torch.manual_seed(42)
-    m = HybridTrunk().double()
+    m = HybridTrunk(depthwise=depthwise).double()
     z = torch.tensor([1, 6, 8])
     r = torch.tensor(
         [[0.0, 0.0, 0.0], [1.0, 0.2, 0.0], [3.8, 0.0, 0.1]],
@@ -81,7 +84,36 @@ def test_compiled_dense_and_eager_pruned_gradients():
     torch.testing.assert_close(derivatives(compiled), derivatives(m))
 
 
-@pytest.mark.parametrize("backbone", ["hybrid", "so3krates"])
+def test_depthwise_matches_dense_diagonal():
+    """Compare Eq. 34 against dense channel mixing with diagonal filters."""
+    torch.manual_seed(27)
+    diagonal = HybridTrunk(depthwise=True).double()
+    dense = HybridTrunk().double()
+    assert diagonal.radial[-1].out_features == 4 * 32
+    with torch.no_grad():
+        for name, parameter in diagonal.named_parameters():
+            target = dense.get_parameter(name)
+            if name == "radial.4.weight":
+                # Dense fan-in is 32 times larger.
+                target.zero_()
+                target.view(4, 32, 32, 64).diagonal(dim1=1, dim2=2).copy_(
+                    parameter.view(4, 32, 64).transpose(1, 2) * 32**0.5
+                )
+            else:
+                target.copy_(parameter)
+    z = torch.tensor([6, 8, 1])
+    r = torch.randn(3, 3, dtype=torch.double, requires_grad=True) * 0.5
+    edges = torch.triu_indices(3, 3, 1)
+
+    def evaluate(trunk):
+        x, ev, _ = trunk.forward_undirected(z, r, *edges)
+        (grad,) = torch.autograd.grad(x.square().sum() + ev.sum(), r, create_graph=True)
+        return x, ev, grad, torch.autograd.grad(grad.square().sum(), r)[0]
+
+    torch.testing.assert_close(evaluate(diagonal), evaluate(dense))
+
+
+@pytest.mark.parametrize("backbone", ["hybrid", "hybrid_depthwise", "so3krates"])
 def test_scratch_reproducible_and_seed_sensitive(backbone):
     def build(seed):
         torch.manual_seed(seed)

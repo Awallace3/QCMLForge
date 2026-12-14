@@ -1136,15 +1136,15 @@ class FF4FullEnergy(nn.Module):
     ) -> "FF4FullEnergy":
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
-        ``backbone`` selects ``hybrid`` (3 Å local) or ``so3krates`` (three
-        layers). Both expose the same features and use the topology radius.
+        ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
+        or ``so3krates`` (three layers). All use the topology radius.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
         kwargs.setdefault("use_charge_embed", False)
         kwargs.setdefault("qeq_prior", "topo_bond_flow")
         cutoff = kwargs.get("r_cut_topo", 4.5)
-        if backbone == "hybrid":
-            trunk = HybridTrunk(cutoff=cutoff)
+        if backbone in ("hybrid", "hybrid_depthwise"):
+            trunk = HybridTrunk(cutoff=cutoff, depthwise=backbone == "hybrid_depthwise")
         elif backbone == "so3krates":
             trunk = SO3LRTrunk(
                 cutoff=cutoff, num_layers=3, num_features=128, num_heads=4,
