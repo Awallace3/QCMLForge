@@ -43,6 +43,9 @@ enabled = true
 dev_template = "{tag}.{ccount}+git.{sha}"
 dirty_template = "{tag}.{ccount}+git.{sha}.dirty"
 
+[tool.setuptools.package-data]
+"apnet_pt.total_energy" = ["sparse_atm.cpp"]
+
 [tool.pytest.ini_options]
 # Bare `pytest` only collects tests/, not scratch copies such as agent_scratch/.
 testpaths = ["tests"]

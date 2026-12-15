@@ -45,6 +45,24 @@ dispersion parameters or a reproduction of a specific D4 parameterization.
   times the ATM angular factor. Compute one batched matrix product and
   contract with `G`, without building a triangle list. Work is cubic in
   the padded atom count; storage is quadratic. Bucket similar sizes.
+* `SparseATM` computes the same finite-cutoff expression on Linux CPUs.
+  Replace `AtomicATM()` with `SparseATM()` after loading the checkpoint.
+  Construction uses PyTorch's extension cache and requires Ninja, a C++20
+  compiler and OpenMP; ordinary FF5 and `AtomicATM` never trigger a build.
+  The eager kernel scans input pairs, rejects out-of-range edges, then
+  intersects forward neighbors to visit each closed triangle once. A full
+  input list still costs quadratic time to scan. Supplying unique int64
+  pairs that cover the cutoff reduces this to linear in the number of
+  supplied pairs plus the cost of checking two-edge paths. No periodic
+  images or persistent neighbor list are managed by this module.
+
+  Energy and the optional first derivatives use double accumulation, then
+  return to the input dtype. The reverse pass weights each site's stored
+  coordinate, polarizability and frequency derivatives by its structure's
+  cotangent. For `create_graph=True` the pullback uses the differentiable
+  dense reference instead. Compiled forwards, non-CPU tensors and
+  `cutoff=None` also use the dense implementation. For GPU-only use,
+  instantiate `AtomicATM` directly.
 * `AngularDispersion` forms four radial channels times angular orders
   0–2. At each center it subtracts repeated-neighbor self products.
   The work is linear in the number of supplied pairs, still quadratic
