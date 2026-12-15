@@ -1,0 +1,61 @@
+# Optional atomic dispersion in FF5
+
+FF5 defaults to its original pair dispersion. To test an additional
+triple-dipole term on an existing checkpoint:
+
+```python
+from apnet_pt.total_energy import AtomicATM, FF5FullEnergy
+
+model = FF5FullEnergy(groups=groups, **options)
+model.load_state_dict(state_dict, strict=True)
+model.te.many_body = AtomicATM(beta=1.5, cutoff=10.0)
+model.to(device)
+out = model(batch, exact_2nd_order=False)
+```
+
+Attach the module **before** creating the optimizer or wrapping the
+total-energy model in `compile_ff4`. To load a checkpoint containing the
+correction construct `FF5FullEnergy(..., many_body=AtomicATM())` first.
+The total energy and `energy_physics` include `energy_mbd` (eV); this is
+also included in the dispersion column of `components_kcal`. Do not add
+it twice. `forward_physics` still exposes the underlying pair channels
+and `forward_sapt` is unchanged.
+
+Use continuous, nonperiodic batches with one undirected pair per `i < j`
+in each structure. The 4.5 Å message-passing edge list is **not** the
+dispersion list. The correction is independent of molecule labels. It can
+change intramolecular conformer gaps and molecular dimer interactions.
+For a three-molecule nonadditive energy, subtract subsystem energies.
+
+## Models and units
+
+The low-level modules take positions in bohr, positive `alpha_iso` and
+dispersion `eta` in atomic units, and the FF5 layout. They return hartree
+per structure. The switch ends at `cutoff` in angstrom, with a quintic
+transition over the last 2 Å. `beta` is a **common** Tang–Toennies order-six
+exponent in inverse bohr. These are experimental defaults, not calibrated
+dispersion parameters or a reproduction of a specific D4 parameterization.
+
+* `AtomicATM` uses the single-oscillator frequency `w = 4 eta / 3` implied
+  by the FF5 pair combination rule. For each off-diagonal block define
+  `Gij = sqrt(alpha_i w_i alpha_j w_j) / (w_i+w_j) * Tij` with `Tij` the
+  damped dipole tensor `(I-3 uuᵀ)/r³` and `u` the unit displacement. Then
+  `tr(diag(w) G³)/4` gives the exact unordered triple sum: each triangle
+  has two orientations per center and the Cartesian trace gives three
+  times the ATM angular factor. Compute one batched matrix product and
+  contract with `G`, without building a triangle list. Work is cubic in
+  the padded atom count; storage is quadratic. Bucket similar sizes.
+* `AngularDispersion` forms four radial channels times angular orders
+  0–2. At each center it subtracts repeated-neighbor self products.
+  The work is linear in the number of supplied pairs, still quadratic
+  for a complete FF5 list. **Its 12 readout weights start at zero** and
+  must be fit. `features` exposes a per-structure design matrix.
+* `oscillator_energy(xyz, alpha, eta)` is a double-precision offline
+  reference for one structure. It subtracts the exact shift of each
+  two-site restriction from the coupled zero-point shift, not the sum
+  of molecular dimer energies. It rejects unstable spectra. Compare it
+  with ATM; do not add both full corrections.
+
+All variants leave FF5's learned baseline in place. Neither pair subtraction
+nor damping guarantees the baseline has not absorbed the same physics.
+Revalidate the corrected energies and forces before using them for dynamics.

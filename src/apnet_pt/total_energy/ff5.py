@@ -172,6 +172,15 @@ class FF4WaveI(nn.Module):
 
 
 class FF5FullEnergy(FF4WaveI):
-    """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention."""
+    """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention.
+
+    Set ``many_body=AtomicATM()`` for atomic triple dispersion. For existing
+    checkpoints load strictly first, then attach ``model.te.many_body``
+    before moving the model to its device or creating an optimizer.
+    """
 
     backbone = "spin2_attn"
+
+    def __init__(self, *args, many_body: nn.Module | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.te.many_body = many_body

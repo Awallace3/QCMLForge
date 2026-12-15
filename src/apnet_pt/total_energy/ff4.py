@@ -957,6 +957,8 @@ class FF4FullEnergy(nn.Module):
         self.use_pol = bool(use_pol)
         self.use_ct = bool(use_ct)
         self.use_disp = bool(use_disp)
+        # Optional total-energy term; never part of the direct SAPT projection.
+        self.many_body: nn.Module | None = None
         self.sr_shell = bool(sr_shell)
         self.transverse_invariants = bool(transverse_invariants)
         self.alpha_anisotropy = bool(alpha_anisotropy)
@@ -2360,6 +2362,16 @@ class FF4FullEnergy(nn.Module):
             "spd_fallbacks": n_spd_fb,
         }
 
+    def _many_body_ev(
+        self, batch: dict, xyz: Tensor, alpha: Tensor, eta: Tensor
+    ) -> Tensor:
+        if "slots" not in batch or "atom_local" not in batch:
+            n = len(batch["n_dimer"]) if "n_dimer" in batch else int(batch["n"])
+            local, slots = self._ensure_slots(batch, n)
+            batch = {**batch, "slots": slots, "atom_local": local}
+        energy = self.many_body(xyz, alpha, eta, batch)
+        return energy.double() * (H2KCAL * EV_PER_KCAL)
+
     def forward(
         self,
         batch: dict,
@@ -2376,6 +2388,15 @@ class FF4FullEnergy(nn.Module):
             exact_2nd_order=exact_2nd_order,
             _blocks=_blocks,
         )
+        extra = {}
+        if self.many_body is not None:
+            at = phys["atoms"]
+            mbd = self._many_body_ev(batch, phys["R_b"], at["alpha_iso"], at["eta"])
+            extra["energy_mbd"] = mbd
+            phys["physics_ev"] = phys["physics_ev"] + mbd
+            comp = phys["components_kcal"].clone()
+            comp[:, 3] = comp[:, 3] + mbd / EV_PER_KCAL
+            phys["components_kcal"] = comp
         e_total = phys["physics_ev"]
         e_phi = torch.zeros_like(e_total)
         e_shift = torch.zeros_like(e_total)
@@ -2397,6 +2418,7 @@ class FF4FullEnergy(nn.Module):
             e_shift = per_structure(batch, self.shift.shift[g_atom, batch["z"].long()])
             e_total = e_total + e_shift
         return {
+            **extra,
             "energy": e_total,
             "energy_physics": phys["physics_ev"],
             "energy_phi": e_phi,
@@ -3250,6 +3272,20 @@ class CompiledFF4(nn.Module):
                 (cot_rb, cot_rh, cot_ra, cot_se, cot_sx, cot_sc, cot_gp)
             )
 
+            extra = {}
+            if m.many_body is not None:
+                # Both the explicit positions and the two learned site
+                # responses contribute to the conservative force.
+                mbd, pullback = torch.func.vjp(
+                    lambda xyz, a, e: m._many_body_ev(batch, xyz, a, e),
+                    R_b, at["alpha_iso"], at["eta"],
+                )
+                extra["energy_mbd"] = mbd
+                g_r, g_a, g_e = pullback(torch.ones_like(mbd))
+                cot_Rb_pair = cot_Rb_pair + g_r
+                cot_at["alpha_iso"] = cot_at["alpha_iso"] + g_a
+                cot_at["eta"] = cot_at["eta"] + g_e
+
             # 5. Per-theory phi residual + element shift
             has_grp = ("group_idx" in batch) or ("group" in batch)
             g_atom = (
@@ -3337,6 +3373,9 @@ class CompiledFF4(nn.Module):
         components_kcal = torch.stack([elst_s, exch_s, ind_s, disp_s], dim=1)
         physics_kcal = elst_s + exch_s + ind_s + disp_s + nlh_s
         physics_ev = physics_kcal.to(torch.float64) * EV_PER_KCAL
+        if m.many_body is not None:
+            physics_ev = physics_ev + mbd
+            components_kcal[:, 3] = components_kcal[:, 3] + mbd / EV_PER_KCAL
         e_total = physics_ev + e_phi + e_shift
         forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + cot_R_td_total.to(pd))
 
@@ -3349,6 +3388,7 @@ class CompiledFF4(nn.Module):
         )
 
         return {
+            **extra,
             "energy": e_total,
             "forces": forces,
             "energy_physics": physics_ev,
