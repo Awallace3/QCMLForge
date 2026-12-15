@@ -5,6 +5,7 @@ from itertools import combinations
 
 import pytest
 import torch
+
 from apnet_pt.ff1.trunk import ANG2BOHR
 from apnet_pt.ff2.batching import dimer_layout
 from apnet_pt.total_energy import FF5FullEnergy, compile_ff4, continuous_dimer_batch
@@ -200,3 +201,30 @@ def test_angular_matches_explicit_neighbor_sum():
             )
         expected += scale[:, None] * legendre
     torch.testing.assert_close(actual, expected, atol=1e-16, rtol=1e-11)
+
+
+def test_bound_interactions_and_molecular_trimer_subtraction():
+    """With site responses fixed, two-partner and three-partner terms differ."""
+    model = AtomicATM()
+    xyz, alpha, eta = triangle()
+    xyz = torch.cat((xyz, xyz + torch.tensor([0.0, 0.0, 2.0])))
+    alpha, eta = alpha.repeat(2), eta.repeat(2)
+    a, b, c = [0, 3], [1, 4], [2, 5]
+
+    def energy(ids):
+        return model(xyz[ids], alpha[ids], eta[ids], layout([len(ids)]))[0]
+
+    ab = energy(a + b) - energy(a) - energy(b)
+    assert abs(ab.item()) > 1e-10
+    abc = (
+        energy(a + b + c)
+        - energy(a + b)
+        - energy(a + c)
+        - energy(b + c)
+        + energy(a)
+        + energy(b)
+        + energy(c)
+    )
+    cross = sum(energy([i, j, k]) for i in a for j in b for k in c)
+    assert abs(cross.item()) > 1e-10
+    torch.testing.assert_close(abc, cross, rtol=1e-11, atol=1e-16)
