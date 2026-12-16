@@ -181,6 +181,12 @@ class FF5FullEnergy(FF4WaveI):
 
     backbone = "spin2_attn"
 
-    def __init__(self, *args, many_body: nn.Module | None = None, **kwargs):
+    def __init__(
+        self, *args, many_body: nn.Module | None = None,
+        backbone: str | None = None, **kwargs,
+    ):
+        """Use Spin-S by default or select a scratch FF4 backbone explicitly."""
+        if backbone is not None:
+            self.backbone = backbone
         super().__init__(*args, **kwargs)
         self.te.many_body = many_body

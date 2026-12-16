@@ -56,6 +56,7 @@ from ..ff2 import batching as ff2_batching
 from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
+from ..ff2.double_helix_trunk import DoubleHelixTrunk
 from ..ff2.hybrid_trunk import HybridTrunk
 from ..ff2.spin_trunk import SpinTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
@@ -384,6 +385,7 @@ class TopologyHead(nn.Module):
         r_cut: float = 4.5,
         hidden: int = 128,
         logit_cap: float = 6.0,
+        bond_dim: int = 0,
     ):
         super().__init__()
         self.x_dim = int(x_dim)
@@ -396,7 +398,7 @@ class TopologyHead(nn.Module):
         self.rbf = GaussianRBF(n_rbf, self.r_cut)
         # Angular invariants: 1 dot per degree block + 2 per l=1 + 1 per l=2
         n_ang = len(self.blocks) + 2 * self.k1 + self.k2
-        n_in = 2 * self.x_dim + n_rbf + n_ang
+        n_in = 2 * self.x_dim + n_rbf + n_ang + bond_dim
         self.net = mlp(n_in, hidden, len(TOPO_CLASSES), n_layers=3)
 
     def forward(
@@ -411,6 +413,7 @@ class TopologyHead(nn.Module):
         T: Tensor | None = None,
         rt_len: Tensor | None = None,
         rt: Tensor | None = None,
+        bond: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Return ``(logits (E, 4), probs (E, 4))`` for pairs ``(src, dst)``."""
         dt = x.dtype
@@ -447,6 +450,8 @@ class TopologyHead(nn.Module):
         t_sum = T[src] + T[dst]
         t_rr = ((t_sum * rt[:, :, None, None]).sum(1) * rt[:, :, None]).sum(1)
         ang_parts.append(torch.tanh(t_rr / 4.0))
+        if bond is not None:
+            ang_parts.append(bond)
 
         # Factor linear projection of (x[src] + x[dst]) to node level (N vs E)
         lin0 = self.net[0]
@@ -648,6 +653,7 @@ class GlobalQEqLayer(nn.Module):
         signed_eta: bool = False,
         signed_eta_tau: float = 0.02,
         max_z: int = elements.MAX_Z,
+        bond_dim: int = 0,
     ):
         super().__init__()
         if prior not in QEQ_PRIORS:
@@ -683,7 +689,9 @@ class GlobalQEqLayer(nn.Module):
             nn.init.zeros_(head.bias)
 
         if self.prior == "topo_bond_flow":
-            self.flow_mlp: nn.Module | None = mlp(2 * n_feat + int(n_rbf), n_feat, 1, n_layers=2)
+            self.flow_mlp: nn.Module | None = mlp(
+                2 * n_feat + int(n_rbf) + bond_dim, n_feat, 1, n_layers=2
+            )
             nn.init.zeros_(self.flow_mlp[-1].weight)
             nn.init.zeros_(self.flow_mlp[-1].bias)
         else:
@@ -774,6 +782,7 @@ class GlobalQEqLayer(nn.Module):
         edge_j: Tensor | None = None,
         edge_rbf: Tensor | None = None,
         edge_gate: Tensor | None = None,
+        bond: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return float64 ``(q, chi, eta)`` per atom with exact ``sum_{i in s} q_i = Q_s``.
 
@@ -792,6 +801,9 @@ class GlobalQEqLayer(nn.Module):
         n_units = unit_charge.shape[0]
 
         if self.prior == "topo_bond_flow":
+            if bond is not None:
+                # Same bond input for both directions preserves antisymmetric flux.
+                edge_rbf = torch.cat((edge_rbf, bond), -1)
             q_flow = self._compute_bond_flow(
                 z.shape[0], h, edge_i, edge_j, edge_rbf, edge_gate
             )
@@ -866,7 +878,7 @@ class FF4FullEnergy(nn.Module):
 
     def __init__(
         self,
-        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk,
+        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk | DoubleHelixTrunk,
         groups: Sequence[str] = (),
         *,
         n_feat: int = 128,
@@ -919,7 +931,13 @@ class FF4FullEnergy(nn.Module):
         element_init: dict | None = None,
     ):
         super().__init__()
-        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk)):
+        self.double_helix = isinstance(so3lr_trunk, DoubleHelixTrunk)
+        bond_dim = 0
+        if self.double_helix and so3lr_trunk.unified:
+            if topo_mode != "trunk_head" or qeq_prior != "topo_bond_flow":
+                raise ValueError("dh_unified requires trunk_head and topo_bond_flow")
+            bond_dim = so3lr_trunk.bond_dim
+        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk, DoubleHelixTrunk)):
             if use_charge_embed or qeq_prior not in ("none", "topo_bond_flow"):
                 raise ValueError("scratch trunk requires no charge embedding or SO3LR prior")
             if so3lr_trunk.cutoff != r_cut_topo:
@@ -1000,6 +1018,7 @@ class FF4FullEnergy(nn.Module):
                 r_cut=self.r_cut_topo,
                 hidden=topo_hidden,
                 logit_cap=topo_logit_cap,
+                bond_dim=bond_dim,
             ).to(trunk_dtype)
             self.bond_topo = None
 
@@ -1022,6 +1041,7 @@ class FF4FullEnergy(nn.Module):
             eta_log_cap=qeq_eta_log_cap,
             n_rbf=n_rbf,
             flow_cap=qeq_flow_cap,
+            bond_dim=bond_dim,
             signed_eta=qeq_signed_eta,
             signed_eta_tau=qeq_signed_eta_tau,
         ).to(trunk_dtype)
@@ -1143,7 +1163,7 @@ class FF4FullEnergy(nn.Module):
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
         or ``so3krates``, ``spin2``, ``spin2_attn``, ``spin3``, ``spin3_attn``, ``spin4``
-        (three layers). All use the topology radius.
+        or ``dh_trunk``, ``dh_unified`` (three layers). All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
@@ -1159,6 +1179,10 @@ class FF4FullEnergy(nn.Module):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
             trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
+        elif backbone in ("dh_trunk", "dh_unified"):
+            if group_size is not None:
+                raise ValueError("group_size applies only to hybrid backbones")
+            trunk = DoubleHelixTrunk(cutoff, unified=backbone == "dh_unified")
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
@@ -1508,7 +1532,7 @@ class FF4FullEnergy(nn.Module):
         mon: Tensor,
         q_trunk: Tensor,
         num_unpaired: Tensor | None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, ...]:
         return self.so3lr_trunk(
             z, R_td, edges, mon, q_trunk, num_unpaired,
             use_charge_embed=self.use_charge_embed,
@@ -1525,7 +1549,7 @@ class FF4FullEnergy(nn.Module):
         mon: Tensor,
         q_trunk: Tensor,
         num_unpaired: Tensor | None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, ...]:
         return self.so3lr_trunk.forward_undirected(
             z, R_td, i_u, j_u, mon, q_trunk, num_unpaired,
             use_charge_embed=self.use_charge_embed,
@@ -1561,7 +1585,7 @@ class FF4FullEnergy(nn.Module):
         mon: Tensor,
         q_trunk: Tensor,
         x0: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, ...]:
         return self.so3lr_trunk.forward_undirected(
             z, R_td, i_u, j_u, mon, q_trunk, None,
             x0=x0,
@@ -1659,6 +1683,7 @@ class FF4FullEnergy(nn.Module):
         j: Tensor,
         near_idx: Tensor,
         prop_head: Callable[[Tensor], Tensor] | None = None,
+        bond: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
         td, pd = self.trunk_dtype, self.physics_dtype
         U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
@@ -1670,7 +1695,8 @@ class FF4FullEnergy(nn.Module):
         rt_len_u = torch.sqrt(r2_u + EPS_R**2)
         rt_u = d_u / rt_len_u[:, None]
         topo_logits_near, topo_probs_near = self.topo_head(
-            x, ev, R_td, i_n, j_n, U=U_ev, T=T_ev, rt_len=rt_len_u, rt=rt_u
+            x, ev, R_td, i_n, j_n, U=U_ev, T=T_ev, rt_len=rt_len_u, rt=rt_u,
+            bond=bond,
         )
         fc_u = f_cut(r_u, self.r_cut_topo)
         rbf_u = self.adapter.rbf(rt_len_u)
@@ -1691,7 +1717,7 @@ class FF4FullEnergy(nn.Module):
             g_cov = fc_u * (topo_probs_near[:, 0] ** 2)
             q, chi, eta_qeq = self.qeq(
                 z, h, mon, q_mon, q_prior=q_so3lr,
-                edge_i=i_n, edge_j=j_n, edge_rbf=rbf_u, edge_gate=g_cov,
+                edge_i=i_n, edge_j=j_n, edge_rbf=rbf_u, edge_gate=g_cov, bond=bond,
             )
         else:
             q, chi, eta_qeq = self.qeq(z, h, mon, q_mon, q_prior=q_so3lr)
@@ -2022,6 +2048,12 @@ class FF4FullEnergy(nn.Module):
             "pair_near_idx" in batch
             and abs(float(batch.get("edges_r_cut", -1.0)) - self.r_cut_topo) < 1e-9
         )
+        if self.double_helix and not fast_near:
+            # Rebuild only the selector for legacy batches. The bond stream must
+            # be aligned with the physics pairs, never a separate directed list.
+            near = (R[j] - R[i]).square().sum(-1) < self.r_cut_topo**2
+            batch = {**batch, "pair_near_idx": torch.nonzero(near, as_tuple=True)[0]}
+            fast_near = True
         use_compiled = (
             _blocks is not None
             and not need_2nd
@@ -2094,18 +2126,19 @@ class FF4FullEnergy(nn.Module):
             near_idx = batch["pair_near_idx"]
             i_n, j_n = i[near_idx], j[near_idx]
             if use_compiled and near_idx.shape[0] >= 2 and "trunk_undir" in _blocks:
-                x, ev, q_so3lr = _blocks["trunk_undir"](
+                trunk_out = _blocks["trunk_undir"](
                     z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
                 )
-            elif not use_compiled:
-                x, ev, q_so3lr = self._block_trunk_undir(
+            elif not use_compiled or self.double_helix:
+                trunk_out = self._block_trunk_undir(
                     z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
                 )
             else:
                 edges_in = edges.t().contiguous().t()
-                x, ev, q_so3lr = _blocks["trunk"](
+                trunk_out = _blocks["trunk"](
                     z, R_td, edges_in, mon, q_trunk, num_unpaired
                 )
+            x, ev, q_so3lr, *bonds = trunk_out
             # Fast deduplicated path: edges == [ai[near], aj[near]] + [aj[near], ai[near]].
             # Evaluate edge geometry, RBF, cutoff, and symmetric TopologyHead ONCE on
             # undirected near pairs (1/3 FLOPs, zero host-sync torch.nonzero).
@@ -2115,7 +2148,8 @@ class FF4FullEnergy(nn.Module):
                 else self._block_topo_adapter_props
             )
             tap_out = tap_fn(
-                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx, *head_args
+                z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+                _prop_head, *bonds,
             )
             h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
             at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
@@ -2964,17 +2998,21 @@ class CompiledFF4(nn.Module):
 
         def _tap_vjp(
             z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
-            cot_h, cot_q, cot_tp, *cot_at,
+            bond, cot_h, cot_q, cot_tp, *cot_at,
         ):
-            def f(rt, xx, evv, qs):
+            def f(rt, xx, evv, qs, *edges):
                 out = m._block_topo_adapter_props(
-                    z, rt, xx, evv, qs, src, dst, mon, q_mon, i, j, near_idx
+                    z, rt, xx, evv, qs, src, dst, mon, q_mon, i, j, near_idx,
+                    None, *edges,
                 )
                 s = (out[0] * cot_h).sum() + (out[1] * cot_q).sum() + (out[5] * cot_tp).sum()
                 for v, cv in zip(out[6:], cot_at):
                     s = s + (v * cv).sum()
                 return s
-            return torch.func.grad(f, argnums=(0, 1, 2, 3))(R_td, x, ev, q_so3lr)
+            args = (R_td, x, ev, q_so3lr)
+            if bond is not None:
+                args = (*args, bond)
+            return torch.func.grad(f, argnums=tuple(range(len(args))))(*args)
 
         use_qs = m.qeq.prior in ("so3lr_q", "so3lr_q_local")
 
@@ -2985,10 +3023,16 @@ class CompiledFF4(nn.Module):
                 return s + (qs * cot_qs).sum() if use_qs else s
             return torch.func.grad(f)(R_td)
 
-        def _trunk_undir_vjp(z, R_td, i_u, j_u, mon, q_trunk, x0, cot_x, cot_ev, cot_qs):
+        def _trunk_undir_vjp(
+            z, R_td, i_u, j_u, mon, q_trunk, x0, cot_x, cot_ev, cot_qs, *cot_bond,
+        ):
             def f(rt):
-                x, ev, qs = m._block_trunk_undir_from_x0(z, rt, i_u, j_u, mon, q_trunk, x0)
+                x, ev, qs, *bonds = m._block_trunk_undir_from_x0(
+                    z, rt, i_u, j_u, mon, q_trunk, x0
+                )
                 s = (x * cot_x).sum() + (ev * cot_ev).sum()
+                if bonds:
+                    s = s + (bonds[0] * cot_bond[0]).sum()
                 return s + (qs * cot_qs).sum() if use_qs else s
             return torch.func.grad(f)(R_td)
 
@@ -3081,7 +3125,7 @@ class CompiledFF4(nn.Module):
         )
         if not fast_near:
             return False
-        if m.topo_mode == "bond_graph" and batch["pair_near_idx"].shape[0] < 2:
+        if (m.topo_mode == "bond_graph" or m.double_helix) and batch["pair_near_idx"].shape[0] < 2:
             return False
         if not (m.use_elst and m.use_pol and (m.use_exch or m.use_ct or m.use_disp or m.use_nlh)):
             return False
@@ -3203,15 +3247,17 @@ class CompiledFF4(nn.Module):
                         z, mon, q_trunk, num_unpaired,
                         dtype=td, use_charge_embed=m.use_charge_embed,
                     )
-                    x, ev, q_so3lr = fwd["trunk_undir_from_x0"](
+                    trunk_out = fwd["trunk_undir_from_x0"](
                         z, R_td, i_n, j_n, mon, q_trunk, x0_trunk
                     )
                 else:
-                    x, ev, q_so3lr = fwd["trunk"](
+                    trunk_out = fwd["trunk"](
                         z, R_td, edges_in, mon, q_trunk, num_unpaired
                     )
+                x, ev, q_so3lr, *bonds = trunk_out
                 tap_out = fwd["topo_adapter"](
-                    z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx
+                    z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+                    None, *bonds,
                 )
                 h, q, chi, eta_qeq, topo_logits_near, topo_probs_near = tap_out[:6]
                 at = dict(zip(_ATOM_PROP_KEYS, tap_out[6:]))
@@ -3464,15 +3510,17 @@ class CompiledFF4(nn.Module):
                 )
                 cot_R_td_total = cot_R_td_ap + cot_R_td_trunk + cot_R_td_bt
             else:
-                cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap = vjp["tap_vjp"](
+                tap_grads = vjp["tap_vjp"](
                     z, R_td, x, ev, q_so3lr, src, dst, mon, q_mon, i, j, near_idx,
+                    bonds[0] if bonds else None,
                     cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
                 )
+                cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap, *cot_bond = tap_grads
                 if use_undir:
                     assert x0_trunk is not None
                     cot_R_td_trunk = vjp["trunk_undir_vjp"](
                         z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
-                        cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap,
+                        cot_x_phi + cot_x_tap, cot_ev_tap, cot_qs_tap, *cot_bond,
                     )
                 else:
                     cot_R_td_trunk = vjp["trunk_vjp"](

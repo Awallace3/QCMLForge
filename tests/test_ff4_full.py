@@ -157,6 +157,55 @@ def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
         assert p.grad.abs().sum() > 0, name
 
 
+@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified"])
+def test_double_helix_physics_and_fullgraph_force_vjp(arm):
+    torch.manual_seed(42)
+    model = FF4FullEnergy.from_scratch(
+        arm, head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
+        use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
+        physics_dtype=torch.float64, learnable_a_pol_field=True,
+    )
+    with torch.no_grad():
+        # Exercise nonzero electrostatics, bond flow and learned energy gradients.
+        for net in (model.phi, model.prop_head, model.qeq.flow_mlp):
+            net[-1].weight.normal_(0, 0.03)
+    batch = tb.batch_from_records([_dimer_record(seed=s) for s in (1, 2)], r_cut=4.5)
+    out = energy_and_forces(model, batch, create_graph=True)
+    r = batch["R"]
+    rot = torch.linalg.qr(torch.randn(3, 3, dtype=r.dtype)).Q
+    for transform in (rot, -rot, torch.eye(3, dtype=r.dtype)):
+        moved = {**batch, "R": r @ transform}
+        if torch.equal(transform, torch.eye(3, dtype=r.dtype)):
+            moved.update(ai=batch["aj"], aj=batch["ai"], edges=batch["edges"].flip(0))
+        other = energy_and_forces(model, moved)
+        for key in ("forces", "dipole_eA"):
+            torch.testing.assert_close(out[key] @ transform, other[key], atol=1e-9, rtol=1e-9)
+        for key in ("energy", "q", "topo_logits_near", "components_kcal"):
+            torch.testing.assert_close(out[key], other[key], atol=1e-10, rtol=1e-9)
+
+    h = 1e-5
+    with torch.no_grad():
+        direction = torch.randn_like(r)
+        plus, minus = [
+            model({**batch, "R": r + sign * h * direction})["energy"].sum()
+            for sign in (1, -1)
+        ]
+    torch.testing.assert_close((minus - plus) / (2 * h), (out["forces"] * direction).sum())
+    out["forces"].square().mean().backward()
+    refs = {name: p.grad for name, p in model.so3lr_trunk.named_parameters()}
+    model.zero_grad(set_to_none=True)
+    torch._dynamo.reset()
+    compiled = compile_ff4(model, backend="aot_eager", fullgraph=True)
+    assert compiled._can_compile_te_2nd(batch, False)
+    got = compiled.forward_te_and_forces(batch)
+    for key in ("energy", "forces"):
+        torch.testing.assert_close(out[key], got[key], atol=1e-9, rtol=1e-8)
+    got["forces"].square().mean().backward()
+    for name, p in model.so3lr_trunk.named_parameters():
+        assert refs[name] is not None and refs[name].abs().sum() > 0, name
+        torch.testing.assert_close(refs[name], p.grad, atol=1e-8, rtol=1e-6)
+
+
 def test_o3_invariance_equivariance_and_pair_symmetry():
     model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
     model.eval()
