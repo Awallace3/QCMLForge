@@ -57,7 +57,7 @@ from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
 from ..ff2.hybrid_trunk import HybridTrunk
-from ..ff2.spin_trunk import SpinTrunk
+from ..ff2.spin_trunk import LocalGauntResidual, SpinTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
                          norm_cap as vec_norm_cap)
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
@@ -1140,7 +1140,9 @@ class FF4FullEnergy(nn.Module):
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
         or ``so3krates``, ``spin2``, ``spin2_attn``, ``spin3``, ``spin3_attn``, ``spin4``
-        (three layers). All use the topology radius.
+        (three layers). ``so3krates_tp`` appends one local Gaunt residual;
+        ``spin2_wide_attn`` uses 64 channels and 544 hidden units in each
+        node update to approach SO3krates' parameter count. All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
@@ -1152,17 +1154,22 @@ class FF4FullEnergy(nn.Module):
                 cutoff=cutoff, depthwise=backbone == "hybrid_depthwise",
                 group_size=group_size,
             )
-        elif backbone in ("spin2", "spin2_attn", "spin3", "spin3_attn", "spin4"):
+        elif backbone in ("spin2", "spin2_attn", "spin2_wide_attn", "spin3", "spin3_attn", "spin4"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
-            trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
-        elif backbone == "so3krates":
+            widths = {"channels": 64, "hidden": 544} if backbone == "spin2_wide_attn" else {}
+            trunk = SpinTrunk(
+                int(backbone[4]), cutoff, attention=backbone.endswith("_attn"), **widths
+            )
+        elif backbone in ("so3krates", "so3krates_tp"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
             trunk = SO3LRTrunk(
                 cutoff=cutoff, num_layers=3, num_features=128, num_heads=4,
                 degrees=(1, 2, 3, 4), num_rbf=32, avg_num_neighbors=16.0,
             )
+            if backbone == "so3krates_tp":
+                trunk.tp = LocalGauntResidual()
         else:
             raise ValueError(f"unknown FF4 backbone {backbone!r}")
         if head_seed is None:

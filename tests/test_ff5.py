@@ -44,6 +44,66 @@ def test_ff5_scratch_and_control():
             torch.testing.assert_close(p, control.te.get_parameter(k))
 
 
+@pytest.mark.parametrize("backbone", ["so3krates", "so3krates_tp", "spin2_wide_attn"])
+def test_wave_i_screen_trunks(backbone):
+    from apnet_pt.ff2.trunk import real_sph
+    from apnet_pt.total_energy.ff4 import FF4FullEnergy
+
+    def fresh(name):
+        torch.manual_seed(42)
+        return FF4FullEnergy.from_scratch(
+            name, groups=["a", "b"], head_seed=43, kernel_mode="exact",
+            trunk_dtype=torch.double, physics_dtype=torch.double,
+        )
+
+    m, control = fresh(backbone), fresh("so3krates")
+    trunk = m.so3lr_trunk
+    if backbone == "spin2_wide_attn":
+        def count(model):
+            return sum(p.numel() for p in model.parameters())
+
+        assert count(m) == pytest.approx(count(control), rel=0.002)
+    else:
+        assert trunk.preset is None
+        for name, p in control.so3lr_trunk.named_parameters():
+            torch.testing.assert_close(p, trunk.get_parameter(name))
+    for name, p in control.named_parameters():
+        if not name.startswith("so3lr_trunk."):
+            torch.testing.assert_close(p, m.get_parameter(name))
+
+    z = torch.tensor([1, 6, 8, 7])
+    mon, q = torch.zeros_like(z), torch.zeros(1, dtype=torch.double)
+    r = torch.randn(4, 3, dtype=torch.double, requires_grad=True)
+    i, j = torch.triu_indices(4, 4, 1)
+    gate = torch.linspace(0.1, 0.9, i.numel(), dtype=r.dtype)
+    opts = dict(use_charge_embed=False, compute_q=False)
+
+    def run(pos, g):
+        return trunk.forward_undirected(z, pos, i, j, mon, q, edge_gate=g, **opts)
+
+    x, ev, _ = run(r, gate)
+    edges = torch.stack((torch.cat((i, j)), torch.cat((j, i))))
+    directed = trunk(z, r, edges, mon, q, edge_gate=gate.repeat(2), **opts)
+    torch.testing.assert_close((x, ev), directed[:2])
+    u = torch.nn.functional.normalize(torch.randn(30, 3, dtype=r.dtype))
+    rot = torch.linalg.qr(torch.randn(3, 3, dtype=r.dtype))[0]
+    for mat in (rot, -rot):
+        y, ey, _ = run(r @ mat + 1, gate)
+        torch.testing.assert_close(x, y)
+        torch.testing.assert_close(ev @ real_sph(u).T, ey @ real_sph(u @ mat).T)
+    force = torch.autograd.grad(x.square().sum() + ev.square().sum(), r, create_graph=True)[0]
+    force.square().mean().backward()
+    if backbone == "so3krates_tp":
+        w = trunk.tp.mix.weight
+    elif backbone == "so3krates":
+        w = trunk.layers[0].Wq1
+    else:
+        w = trunk.attention[0].weight
+    assert torch.isfinite(w.grad).all() and w.grad.abs().sum() > 0
+    far = torch.arange(4, dtype=r.dtype)[:, None] * r.new_tensor([4.5, 0, 0])
+    torch.testing.assert_close(run(far, gate), run(far, gate * 0))
+
+
 def test_wave_i_fork_gradients_adam_and_resume():
     m = build()
     opt = torch.optim.AdamW(m.parameters(), lr=0.003)

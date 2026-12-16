@@ -570,6 +570,7 @@ class SO3LRTrunk(nn.Module):
         self.partial_charges = PartialChargesHead(
             self.num_features, self.energy_regression_dim
         )
+        self.tp = None
 
     def config(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -668,6 +669,8 @@ class SO3LRTrunk(nn.Module):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
             x, ev = layer(x, ev, rbf_ij, ylm_ij, cut, src, dst)
 
+        if self.tp is not None:
+            x, ev = self.tp(x, ev, rbf_ij, ylm_ij, cut, src, dst)
         if not compute_q:
             q = x.new_zeros(z.shape[0])
         elif local_q:
@@ -755,6 +758,8 @@ class SO3LRTrunk(nn.Module):
             x = self.resid_lambdas[n] * x + self.x0_lambdas[n] * x0
             x, ev = layer.forward_undirected(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u)
 
+        if self.tp is not None:
+            x, ev = self.tp(x, ev, rbf_u, ylm_u, cut_u, i_u, j_u, undirected=True)
         if not compute_q:
             q = x.new_zeros(z.shape[0])
         elif local_q:

@@ -50,3 +50,23 @@ of private rows. `compile_ff4` targets `model.te`, **not** the wrapper
 or private SAPT path. For distributed training, account for dormant and
 task-specific gradients; do not assume a DDP-wrapped TE call synchronizes
 the separate SAPT method. The local paired pilot exercises eager training.
+
+## Alternative scratch trunks
+
+`FF4FullEnergy.from_scratch` also accepts two attention variants. The
+`spin2_wide_attn` trunk doubles the propagated Spin-S channels (32 to 64)
+and widens the three scalar update MLPs (64 to 544). It keeps 32 radial
+filters, four attention heads and the 128-dimensional adapter interface.
+This concentrates additional capacity at nodes instead of tripling the
+size of every edge message.
+
+`so3krates_tp` adds one local tensor product to the outputs of the three
+ordinary SO3krates layers. The same gated cutoff and radial basis apply.
+For each of 16 channels, lift the scalar output and multiply the natural
+degree 1 and 2 features by a learned scalar. Contract this degree 0–2
+representation with the corresponding edge harmonics and the real Gaunt
+coefficients. Weight each channel by a linear radial filter, sum over
+neighbors, and project back as a residual to the scalar and degree 1–2
+outputs. Higher degrees pass through unchanged. No axial channels are
+needed because the output has only natural parity. A shared `head_seed`
+keeps the downstream projections identical at initialization.

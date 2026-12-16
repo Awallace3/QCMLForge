@@ -59,21 +59,57 @@ def spin_gaunt(degree: int) -> Tensor:
     return torch.from_numpy(table)
 
 
+class LocalGauntResidual(nn.Module):
+    """One natural-parity L<=2 tensor product after SO3krates attention.
+
+    Lift each neighbor's scalar and l=1,2 outputs into channels, couple them
+    to edge harmonics and add the result back to the same irreps. Only even
+    Gaunt paths contribute: there is no later block to consume axial features.
+    """
+
+    def __init__(self, features: int = 128, channels: int = 16):
+        super().__init__()
+        self.register_buffer("gaunt", spin_gaunt(2)[:, :9, :9].flatten(1).clone())
+        self.lift = nn.Linear(features, 2 * channels)
+        self.radial = nn.Linear(32, channels, bias=False)
+        self.mix = nn.Linear(channels, features, bias=False)
+        self.readout = nn.Linear(channels, 1, bias=False)
+
+    def forward(self, x, ev, rbf, y, cut, i, j, *, undirected=False):
+        """Use the backbone's distances, cutoff and optional topology gates."""
+        weights = self.radial(rbf) * cut[:, None]
+        y = y[:, :8]
+        if undirected:
+            y = torch.cat((y, torch.cat((-y[:, :3], y[:, 3:]), 1)))
+            weights = weights.repeat(2, 1)
+            i, j = torch.cat((i, j)), torch.cat((j, i))
+        basis = torch.cat((y.new_full((y.size(0), 1), 1 / math.sqrt(4 * math.pi)), y), 1)
+        kernel = (basis @ self.gaunt.to(y.dtype)).reshape(-1, 9, 9)
+        scalar, scale = self.lift(rms_norm(x)).chunk(2, dim=-1)
+        h = torch.cat((scalar[:, None], ev[:, :8, None] * scale[:, None]), dim=1)
+        msg = (kernel @ h[j]) * weights[:, None]
+        agg = torch.zeros_like(h).index_add(0, i, msg)
+        low = ev[:, :8] + self.readout(agg[:, 1:]).squeeze(-1)
+        return x + self.mix(agg[:, 0]), torch.cat((low, ev[:, 8:]), 1)
+
+
 class _SpinBlock(nn.Module):
     """Depthwise edge contraction, dense node mixing and scalar gates."""
 
-    def __init__(self):
+    def __init__(self, channels, hidden):
         super().__init__()
-        self.radial = nn.Linear(32, 32, bias=False)
-        self.mix = nn.Linear(32, 32, bias=False)
-        self.update = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 64))
+        self.radial = nn.Linear(32, channels, bias=False)
+        self.mix = nn.Linear(channels, channels, bias=False)
+        self.update = nn.Sequential(
+            nn.Linear(2 * channels, hidden), nn.SiLU(), nn.Linear(hidden, 2 * channels)
+        )
 
     def forward(self, h, i, j, kernel, radial, cut, attention):
         weights = self.radial(radial) * cut[:, None]
         if attention is not None:
-            q, k = attention(h[:, 0]).reshape(-1, 2, 4, 8).unbind(1)
+            q, k = attention(h[:, 0]).reshape(-1, 2, 4, h.size(-1) // 4).unbind(1)
             score = (rms_norm(q)[i] * rms_norm(k)[j]).mean(-1, keepdim=True)
-            weights = (weights.unflatten(1, (4, 8)) * (1 + score)).flatten(1)
+            weights = (weights.unflatten(1, (4, -1)) * (1 + score)).flatten(1)
         msg = (kernel @ h[j]) * weights[:, None]
         mixed = self.mix(torch.zeros_like(h).index_add(0, i, msg))
         s = rms_norm(h[:, 0] + mixed[:, 0])
@@ -94,8 +130,13 @@ class SpinTrunk(nn.Module):
     num_features = 128
     degrees = (1, 2, 3, 4)
 
-    def __init__(self, degree: int, cutoff: float = 4.5, *, attention: bool = False):
+    def __init__(
+        self, degree: int, cutoff: float = 4.5, *, attention: bool = False,
+        channels: int = 32, hidden: int = 64,
+    ):
         super().__init__()
+        if channels <= 0 or hidden <= 0 or (attention and channels % 4):
+            raise ValueError("positive widths required; attention needs four equal heads")
         if cutoff <= 0:
             raise ValueError("cutoff must be positive")
         self.cutoff = cutoff
@@ -104,17 +145,18 @@ class SpinTrunk(nn.Module):
         self.register_buffer("gaunt", spin_gaunt(degree).flatten(1).clone())
         self.register_buffer("centers", torch.linspace(0, cutoff, 32))
         self.register_buffer("ell", torch.arange(self.n).sqrt().long())
-        self.atom_embed = nn.Embedding(119, 32)
+        self.atom_embed = nn.Embedding(119, channels)
         self.filters = nn.Sequential(nn.Linear(32, 64), nn.SiLU(), nn.Linear(64, 32))
         self.angular = nn.Linear(32, degree + 1)
-        self.blocks = nn.ModuleList(_SpinBlock() for _ in range(3))
-        self.project = nn.Linear(64, 128)
-        self.readout = nn.Linear(32, 1, bias=False)
-        self.extra = nn.Linear(64, 4 - degree) if degree < 4 else None
+        self.blocks = nn.ModuleList(_SpinBlock(channels, hidden) for _ in range(3))
+        self.project = nn.Linear(2 * channels, 128)
+        self.readout = nn.Linear(channels, 1, bias=False)
+        self.extra = nn.Linear(channels + 32, 4 - degree) if degree < 4 else None
         self.repeats = tuple(2 * l + 1 for l in self.degrees[degree:])
         # Instantiate last so enabling attention preserves every common draw.
         self.attention = nn.ModuleList(
-            nn.Linear(32, 64, bias=False) if attention else None for _ in self.blocks
+            nn.Linear(channels, 2 * channels, bias=False) if attention else None
+            for _ in self.blocks
         )
 
     def kernel(self, edge: Tensor) -> Tensor:
@@ -172,7 +214,8 @@ class SpinTrunk(nn.Module):
         )
         edge = basis * (1 + self.angular(radial)[:, self.ell])
         kernel = self.kernel(edge * (4 * math.pi / math.sqrt(self.n)))
-        h = torch.cat((s[:, None], s.new_zeros((s.shape[0], self.width - 1, 32))), 1)
+        zeros = s.new_zeros((s.shape[0], self.width - 1, s.size(-1)))
+        h = torch.cat((s[:, None], zeros), 1)
         for block, att in zip(self.blocks, self.attention):
             h = block(h, i, j, kernel, radial, cut, att)
         inv = torch.cat((h[:, 0], torch.log1p(h[:, 1:].square().sum(1))), 1)
