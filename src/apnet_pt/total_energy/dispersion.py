@@ -14,7 +14,7 @@ from ..ff1.trunk import ANG2BOHR
 
 
 def _edges(
-    xyz: Tensor, i: Tensor, j: Tensor, beta: float, cutoff: float | None
+    xyz: Tensor, i: Tensor, j: Tensor, beta: float | Tensor, cutoff: float | None
 ) -> tuple[Tensor, Tensor, Tensor]:
     delta = xyz[j] - xyz[i]
     r = delta.norm(dim=-1).clamp_min(1e-8)
@@ -79,10 +79,35 @@ class AtomicATM(nn.Module):
         _check_range(*state)
         self.beta, self.cutoff = state
 
-    def forward(self, xyz: Tensor, alpha: Tensor, eta: Tensor, batch: dict) -> Tensor:
-        """Return hartree per structure from unique undirected FF5 pairs."""
+    @staticmethod
+    def _check_edges(edge_beta: Tensor, i: Tensor) -> None:
+        if (
+            edge_beta.ndim != 1
+            or edge_beta.shape != i.shape
+            or edge_beta.device != i.device
+            or not edge_beta.is_floating_point()
+        ):
+            raise ValueError("edge_beta must be a floating vector aligned with ai, aj")
+
+    def forward(
+        self,
+        xyz: Tensor,
+        alpha: Tensor,
+        eta: Tensor,
+        batch: dict,
+        *,
+        edge_beta: Tensor | None = None,
+    ) -> Tensor:
+        """Return hartree per structure from unique undirected FF5 pairs.
+
+        Optional positive ``edge_beta`` (inverse bohr) replaces the scalar
+        exponent, in ``ai, aj`` order. Keep it attached for response forces.
+        """
         i, j = batch["ai"], batch["aj"]
-        unit, _, radial = _edges(xyz, i, j, self.beta, self.cutoff)
+        if edge_beta is not None:
+            self._check_edges(edge_beta, i)
+        beta = self.beta if edge_beta is None else edge_beta.to(xyz)
+        unit, _, radial = _edges(xyz, i, j, beta, self.cutoff)
         w = eta * (4 / 3)
         aw = (alpha * w).sqrt()
         g = radial * aw[i] * aw[j] / (w[i] + w[j])

@@ -82,6 +82,56 @@ def test_sparse_pruned_list_and_second_derivatives():
     )
 
 
+def test_edge_exponents_forward_pullback_and_response():
+    batch, args = inputs()
+    _, alpha, _ = args
+    i, j = batch["ai"], batch["aj"]
+    # The damping response must reach both sites, including reversed edges.
+    beta = 1.3 * (alpha[i] * alpha[j] / 36).pow(-1 / 6)
+    weights = alpha.new_tensor([0.1, 1.0, -2.0, 0.5])
+    sparse = SparseATM()
+
+    def run(model, higher):
+        val = model(*args, batch, edge_beta=beta)
+        return val, torch.autograd.grad(
+            val, (*args, beta), weights, retain_graph=True, create_graph=higher
+        )
+
+    expected = run(AtomicATM(), True)
+    first = run(sparse, False)
+    torch.testing.assert_close(first, expected, rtol=1e-9, atol=1e-14)
+    assert first[1][-1].abs().max() > 0
+    _, pullback = torch.func.vjp(
+        lambda b: sparse(*args, batch, edge_beta=b), beta.detach()
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(pullback(weights)[0], expected[1][-1])
+    actual = run(sparse, True)
+    for grad, ref in zip(actual[1], expected[1], strict=True):
+        torch.testing.assert_close(
+            torch.autograd.grad(grad.square().sum(), args, retain_graph=True),
+            torch.autograd.grad(ref.square().sum(), args, retain_graph=True),
+        )
+    with torch.no_grad():
+        torch.testing.assert_close(sparse(*args, batch, edge_beta=beta), expected[0])
+        torch.testing.assert_close(
+            sparse(*args, batch, edge_beta=torch.full_like(beta, 1.5)),
+            sparse(*args, batch),
+        )
+        for model in (sparse, AtomicATM()):
+            with pytest.raises(ValueError, match="edge_beta"):
+                model(*args, batch, edge_beta=beta[:-1])
+    # Independent central difference for the largest exponent derivative.
+    idx = first[1][-1].abs().argmax()
+    d = torch.zeros_like(beta)
+    d[idx] = 1e-5
+    with torch.no_grad():
+        v = [sparse(*args, batch, edge_beta=beta + sign * d) for sign in (1, -1)]
+    torch.testing.assert_close(
+        (v[0] - v[1]) @ weights / 2e-5, first[1][-1][idx], rtol=1e-6, atol=1e-10
+    )
+
+
 def test_sparse_rejects_invalid_indices_and_duplicate_edges():
     batch, args = inputs()
     model = SparseATM()
