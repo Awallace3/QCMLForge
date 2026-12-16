@@ -15,6 +15,62 @@ from apnet_pt.total_energy.dispersion import (
     SiteATM,
     oscillator_energy,
 )
+from apnet_pt.total_energy.ff4 import EV_PER_KCAL, H2KCAL, _point_pair_mask
+
+
+def test_masked_point_split_counts_only_real_pairs():
+    idx = torch.arange(32_800)
+    real = idx < 32_768
+    for count in (0, 1, 2, 32_766, 32_767, 32_768):
+        far = (idx < count) | ~real
+        expected = (idx < count) if count in (2, 32_766, 32_768) else idx < 0
+        assert torch.equal(_point_pair_mask(far, real), expected)
+        assert not _point_pair_mask(far, idx < 32_767).any()
+
+
+@pytest.mark.parametrize("screen", ["topo", "none"])
+def test_masked_point_force_pullback(screen):
+    """Both pair types contribute to the same atoms, including mixed derivatives."""
+    torch.manual_seed(54)
+    model = FF5FullEnergy(
+        head_seed=43, kernel_mode="exact", physics_dtype=torch.double,
+        elst_screen=screen, sr_shell=False,
+    ).te.double()
+    vjp = compile_ff4(model, backend="eager")._get_vjp_blocks()["elst_masked_vjp"]
+    z = torch.tensor([6, 7, 8, 1])
+    i, j = torch.triu_indices(4, 4, 1)
+    point = torch.tensor([True, False, True, False, True, False])
+    far, near = point.nonzero().flatten(), (~point).nonzero().flatten()
+
+    def rand(*shape):
+        return torch.rand(shape, dtype=torch.double, requires_grad=True)
+
+    r, rh, se = rand(6) + 4, rand(6, 3), rand(6)
+    props = (rand(4), rand(4) + 1, rand(4), rand(4, 2, 3), rand(4, 2, 3, 3),
+             rand(4, 2) + 1, rand(4, 3), rand(4, 3, 3))
+    actual = vjp(r, rh, z, z.double(), i, j, se, *props, point)
+    damped = model._block_elst(
+        r[near], rh[near], z, z.double(), i[near], j[near],
+        se[near] if screen == "topo" else None, *props[:6],
+    )
+    exact = model._block_elst_point(
+        r[far], rh[far], i[far], j[far], props[2], *props[-2:]
+    )
+    energy = torch.zeros_like(r).scatter(0, near, damped).scatter(0, far, exact)
+    inputs = (r, rh, se, *props)
+    grads = torch.autograd.grad(
+        energy.sum() * (H2KCAL * EV_PER_KCAL), inputs,
+        create_graph=True, materialize_grads=True,
+    )
+    expected = (energy, *grads)
+    torch.testing.assert_close(actual, expected)
+    weights = [torch.randn_like(t) for t in expected]
+
+    def backward(values):
+        loss = sum((a * b).sum() for a, b in zip(values, weights))
+        return torch.autograd.grad(loss, inputs, materialize_grads=True)
+
+    torch.testing.assert_close(backward(actual), backward(expected))
 
 
 @pytest.mark.parametrize("screen", ["topo", "none"])

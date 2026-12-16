@@ -2658,6 +2658,19 @@ def continuous_dimer_batch(
     return batch, atom_is_b, q_ab[:, 0]
 
 
+_TE_SPLIT_PAIRS = 32_768
+
+
+def _point_pair_mask(far: Tensor, real: Tensor) -> Tensor:
+    """Match the compact force path's size and singleton guards on device."""
+    far = far & real
+    total = real.sum()
+    points = far.sum()
+    # A single pair in either partition falls back to the damped block.
+    split = (total >= _TE_SPLIT_PAIRS) & (points >= 2) & (total - points != 1)
+    return far & split
+
+
 def _wrap_dynamic_block(
     fn,
     *,
@@ -2867,6 +2880,26 @@ class CompiledFF4(nn.Module):
                 )(r_b, rhat, n_act, beta, q, shell_M, shell_T, shell_b)
                 return (ep, *grads)
 
+        def _elst_masked_vjp(
+            r_b, rhat, z, zf, i, j, s_elst, n_act, beta, q, shell_M, shell_T,
+            shell_b, mu, th, point,
+        ):
+            # Select before the VJP, not after its per-atom reductions: an
+            # atom can participate in both point and damped interactions.
+            def f(rb, rh, se, na, bt, qq, sm, st, sb, mm, tt):
+                screen = se if m.elst_screen == "topo" else None
+                damped = m._block_elst(
+                    rb, rh, z, zf, i, j, screen, na, bt, qq, sm, st, sb
+                )
+                exact = m._block_elst_point(rb, rh, i, j, qq, mm, tt)
+                ep = torch.where(point, exact, damped)
+                return (ep * scale_h).sum(), ep
+
+            grads, (_, ep) = torch.func.grad_and_value(
+                f, argnums=tuple(range(11)), has_aux=True
+            )(r_b, rhat, s_elst, n_act, beta, q, shell_M, shell_T, shell_b, mu, th)
+            return (ep, *grads)
+
         def _elst_point_vjp(r_b, rhat, i, j, q, mu, th):
             def f(rb, rh, qq, mm, tt):
                 ep = m._block_elst_point(rb, rh, i, j, qq, mm, tt)
@@ -2961,6 +2994,7 @@ class CompiledFF4(nn.Module):
 
         self._vjp_blocks = {
             "elst_vjp": _wrap_dynamic_block(_elst_vjp, **opts),
+            "elst_masked_vjp": _wrap_dynamic_block(_elst_masked_vjp, **opts),
             "elst_point_vjp": _wrap_dynamic_block(_elst_point_vjp, **opts),
             "sr_vjp": _wrap_dynamic_block(_sr_vjp, **opts),
             "pol_solve_vjp": (
@@ -3064,6 +3098,7 @@ class CompiledFF4(nn.Module):
         batch: dict,
         *,
         compute_dipole_grad: bool = False,
+        elst_real_pairs: Tensor | None = None,
     ) -> dict:
         """Compiled 2nd-order total-energy + conservative forces pass for training.
 
@@ -3073,6 +3108,12 @@ class CompiledFF4(nn.Module):
         ``aot_autograd`` graphs (compatible with ``AOTAutogradCache``) while
         matching eager ``autograd.grad(..., create_graph=True)`` parameter
         gradients to machine precision.
+
+        For CUDA graph replay, pass a boolean ``elst_real_pairs`` vector
+        identifying non-padding pairs (all true if unpadded). In the modular
+        force path this trades compact evaluation for fixed-size masked
+        electrostatics. Padding must be disjoint, with its outputs discarded
+        by the caller. The default retains dynamic range partitioning.
         """
         from torch.fx.experimental import _config as fx_config
 
@@ -3106,6 +3147,12 @@ class CompiledFF4(nn.Module):
             batch["n_dimer"].shape[0] if "n_dimer" in batch else int(batch["n"])
         )
         n_pairs = i.shape[0]
+        if elst_real_pairs is not None and (
+            elst_real_pairs.dtype != torch.bool
+            or elst_real_pairs.shape != i.shape
+            or elst_real_pairs.device != i.device
+        ):
+            raise ValueError("elst_real_pairs must be a boolean mask matching batch ai")
         R_td = R.to(td)
 
         num_unpaired = batch.get("num_unpaired_electrons")
@@ -3183,7 +3230,8 @@ class CompiledFF4(nn.Module):
 
             # 1. Electrostatics + VJP (range-split damped vs exact point-multipole for large batches)
             did_split_elst = False
-            if x_split is not None and not m.sr_shell and n_pairs >= 32_768:
+            split_elst = x_split is not None and not m.sr_shell and n_pairs >= _TE_SPLIT_PAIRS
+            if split_elst:
                 b_atom_min = torch.minimum(
                     torch.minimum(at["beta"].detach(), at["beta_def"].detach()),
                     m._beta_core_eff[z].to(pd),
@@ -3191,6 +3239,16 @@ class CompiledFF4(nn.Module):
                 far_elst = (
                     r_b.detach() * torch.minimum(b_atom_min[i], b_atom_min[j]) > x_split
                 ) & (r_ang.detach() >= m.r_cut_topo)
+                if elst_real_pairs is not None:
+                    keys = ("n_act", "beta", "q", "shell_M", "shell_T", "shell_b", "mu", "th")
+                    el_out = vjp["elst_masked_vjp"](
+                        r_b, rhat, z, zf, i, j, s_elst,
+                        *(at[k] for k in keys), _point_pair_mask(far_elst, elst_real_pairs),
+                    )
+                    elst_p, cot_rb, cot_rh, cot_se = el_out[:4]
+                    cot_at.update(zip(keys, el_out[4:], strict=True))
+                    did_split_elst = True
+            if split_elst and elst_real_pairs is None:
                 d_idx = torch.nonzero(~far_elst, as_tuple=True)[0]
                 f_idx = torch.nonzero(far_elst, as_tuple=True)[0]
                 if d_idx.shape[0] >= 2 and f_idx.shape[0] >= 2:
