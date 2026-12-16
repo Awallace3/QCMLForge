@@ -122,7 +122,7 @@ def _make_ff4(
 @pytest.mark.parametrize("backbone, group_size", [
     ("hybrid", None), ("hybrid_depthwise", None), ("hybrid", 4), ("hybrid", 8),
     ("spin2", None), ("spin3", None), ("spin3_attn", None), ("spin4", None),
-    ("spin2_attn", None),
+    ("spin2_attn", None), ("e2former_l2", None),
 ])
 def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
     torch.manual_seed(42)
@@ -157,17 +157,28 @@ def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
         assert p.grad.abs().sum() > 0, name
 
 
-def test_o3_invariance_equivariance_and_pair_symmetry():
-    model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+@pytest.mark.parametrize("backbone, parity", [(None, -1), ("e2former_l2", 1), ("e2former_l2", -1)])
+def test_o3_invariance_equivariance_and_pair_symmetry(backbone, parity):
+    if backbone is None:
+        model = _make_ff4(elst_screen="topo", use_nlh=True, perturb_zero_heads=True)
+    else:
+        torch.manual_seed(42)
+        model = FF4FullEnergy.from_scratch(
+            backbone, groups=["toy|PBE0+MBD"], elst_screen="topo", use_nlh=True,
+            trunk_dtype=torch.double,
+        )
+        with torch.no_grad():
+            model.phi[-1].weight.normal_(0, 0.03)
+            model.prop_head[-1].weight.normal_(0, 0.01)
     model.eval()
     rec = _dimer_record(sep=2.8, seed=1)
     b0 = tb.batch_from_records([rec], r_cut=5.0)
     out0 = energy_and_forces(model, b0)
 
-    # Random improper rotation (reflection + rotation in O(3)) + translation
+    # Random orthogonal transformation + translation.
     rng = np.random.default_rng(123)
     Q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
-    Q[:, 0] *= -1.0  # det = -1 to test O(3) parity as well as SO(3)
+    Q[:, 0] *= parity
     shift = np.array([3.7, -2.1, 5.4])
     rec_rot = {**rec, "positions": rec["positions"] @ Q.T + shift}
     b1 = tb.batch_from_records([rec_rot], r_cut=5.0)

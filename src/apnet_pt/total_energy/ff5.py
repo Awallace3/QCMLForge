@@ -17,6 +17,8 @@ SAPT_ROWS = ("A", "B", "D", "C", "eta_B", "eta")
 class FF4WaveI(nn.Module):
     """From-scratch Wave I control with a delayed TE/SAPT readout split.
 
+    ``backbone`` optionally overrides the class default with another
+    ``FF4FullEnergy.from_scratch`` trunk, leaving the readout unchanged.
     ``forward`` always computes total energies with the TE projection.
     ``forward_sapt`` uses the same projection through SAPT pretraining and
     the first ``after_main_epochs`` joint epochs. Use ``start_joint_epoch``
@@ -31,6 +33,7 @@ class FF4WaveI(nn.Module):
         groups: Sequence[str] = (),
         *,
         head_seed: int | None = None,
+        backbone: str | None = None,
         after_main_epochs: int = 25,
         tie_epochs: int = 10,
         tie_weight: float = 1.0,
@@ -61,6 +64,8 @@ class FF4WaveI(nn.Module):
             "check_spd": False,
         }
         options.update(model_options)
+        if backbone is not None:
+            self.backbone = backbone
         self.te = FF4FullEnergy.from_scratch(
             self.backbone, groups=groups, head_seed=head_seed, **options
         )
