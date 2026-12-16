@@ -12,6 +12,7 @@ from apnet_pt.total_energy import FF5FullEnergy, compile_ff4, continuous_dimer_b
 from apnet_pt.total_energy.dispersion import (
     AngularDispersion,
     AtomicATM,
+    SiteATM,
     oscillator_energy,
 )
 
@@ -113,7 +114,7 @@ def test_pair_subtracted_oscillator_limit():
         oscillator_energy(xyz, a * 1000, eta)
 
 
-@pytest.mark.parametrize("kind", [AtomicATM, AngularDispersion])
+@pytest.mark.parametrize("kind", [AtomicATM, AngularDispersion, SiteATM])
 def test_ff5_total_only_and_force_pullback(kind):
     torch.manual_seed(42)
     model = FF5FullEnergy(
@@ -157,6 +158,14 @@ def test_ff5_total_only_and_force_pullback(kind):
     actual = runner.forward_te_and_forces(batch)
     torch.testing.assert_close(actual["energy"], out["energy"])
     torch.testing.assert_close(actual["forces"], force)
+    if kind is SiteATM:
+        raw = model.te.disp_raw
+        response = torch.autograd.grad(out["energy_mbd"].sum(), raw, retain_graph=True)[0]
+        assert response[:2].abs().min() > 0 and response[2] == 0
+        torch.testing.assert_close(
+            torch.autograd.grad(actual["forces"].square().sum(), raw, retain_graph=True)[0],
+            torch.autograd.grad(force.square().sum(), raw, retain_graph=True)[0],
+        )
     bias = model.te.prop_head[-1].bias
     torch.testing.assert_close(
         torch.autograd.grad(actual["forces"].square().sum(), bias)[0],

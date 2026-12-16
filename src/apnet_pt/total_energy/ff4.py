@@ -63,6 +63,7 @@ from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
                                   ev_cartesian)
 from ..ff2.so3lr_trunk import SO3LRTrunk
+from .dispersion import SiteATM
 from .models import (EV_PER_KCAL, ElementShift, check_model_inputs,
                      group_index, per_structure)
 
@@ -2369,7 +2370,15 @@ class FF4FullEnergy(nn.Module):
             n = len(batch["n_dimer"]) if "n_dimer" in batch else int(batch["n"])
             local, slots = self._ensure_slots(batch, n)
             batch = {**batch, "slots": slots, "atom_local": local}
-        energy = self.many_body(xyz, alpha, eta, batch)
+        if isinstance(self.many_body, SiteATM):
+            dg = self.dispersion_globals()
+            energy = self.many_body(
+                xyz, alpha, eta, batch,
+                r42=self.r42.to(alpha), alpha_free=self.alpha_free.to(alpha),
+                a1=dg["a1"].to(alpha), a2=dg["a2"].to(alpha),
+            )
+        else:
+            energy = self.many_body(xyz, alpha, eta, batch)
         return energy.double() * (H2KCAL * EV_PER_KCAL)
 
     def forward(

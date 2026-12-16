@@ -21,7 +21,7 @@ from .ff4 import (BondTopoModule, CompiledFF4, FF4FullEnergy, GlobalQEqLayer,
                   sapt_monomer_layout, smooth_switch,
                   topology_targets_from_batch, zbl_switched_pairs)
 from .ff5 import FF4WaveI, FF5FullEnergy
-from .dispersion import AngularDispersion, AtomicATM, oscillator_energy
+from .dispersion import AngularDispersion, AtomicATM, SiteATM, oscillator_energy
 from .sparse_atm import SparseATM
 from .models import (FF2Energy, ElementShift, SO3LRAtomHead, SumEnergy,
                      check_model_inputs)
@@ -31,7 +31,7 @@ from .trainer import (LossConfig, TrainConfig, Trainer, energy_and_forces,
 
 __all__ = ["BondTopoModule", "CompiledFF4", "FF2Energy", "FF4FullEnergy",
            "FF4WaveI", "FF5FullEnergy",
-           "AtomicATM", "SparseATM", "AngularDispersion", "oscillator_energy",
+           "AtomicATM", "SparseATM", "SiteATM", "AngularDispersion", "oscillator_energy",
            "GlobalQEqLayer", "TopologyHead", "ElementShift", "SO3LRAtomHead",
            "SumEnergy", "check_model_inputs", "compile_ff4",
            "continuous_dimer_batch", "sapt_monomer_layout", "smooth_switch",

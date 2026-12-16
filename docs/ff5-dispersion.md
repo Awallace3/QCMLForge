@@ -21,6 +21,15 @@ also included in the dispersion column of `components_kcal`. Do not add
 it twice. `forward_physics` still exposes the underlying pair channels
 and `forward_sapt` is unchanged.
 
+`FF5FullEnergy(many_body=SiteATM(AtomicATM(beta=1.2, cutoff=10.0)))`
+uses a per-edge exponent: the reference beta times the free-carbon pair
+radius divided by the current pair radius. Both radii use the model's
+current Becke–Johnson parameters; the site radius also depends on its
+polarizabilities. They are recomputed on each forward, with gradients
+through energies and forces. Use the same wrapper with `SparseATM` for
+CPU inference. Construct the same wrapper before restoring these checkpoints;
+the scalar exponent and cutoff are part of the kernel state.
+
 Use continuous, nonperiodic batches with one undirected pair per `i < j`
 in each structure. The 4.5 Å message-passing edge list is **not** the
 dispersion list. The correction is independent of molecule labels. It can

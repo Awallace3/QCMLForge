@@ -121,6 +121,43 @@ class AtomicATM(nn.Module):
         return w.new_zeros(n).index_add(0, group, centers * w) * 0.25
 
 
+class SiteATM(nn.Module):
+    """Damp ATM with the live FF5 Becke–Johnson pair radius.
+
+    The kernel's beta (inverse bohr) is the free-carbon reference.
+    Use AtomicATM for GPU training or SparseATM for CPU inference.
+    FF5 supplies its current parameters on every call, not a snapshot.
+    """
+
+    def __init__(self, kernel: AtomicATM | None = None):
+        super().__init__()
+        self.kernel = AtomicATM(beta=1.2) if kernel is None else kernel
+
+    def forward(
+        self,
+        xyz: Tensor,
+        alpha: Tensor,
+        eta: Tensor,
+        batch: dict,
+        *,
+        r42: Tensor,
+        alpha_free: Tensor,
+        a1: Tensor,
+        a2: Tensor,
+    ) -> Tensor:
+        i, j, z = batch["ai"], batch["aj"], batch["z"]
+        # Match dispersion_pairs, including its small-coefficient regularizers.
+        q = (alpha + 1e-6) / (alpha_free[z] + 1e-6)
+        c6 = alpha[i] * alpha[j] * 2 * eta[i] * eta[j] / (eta[i] + eta[j])
+        element = 3 * r42[z[i]] * r42[z[j]]
+        c8 = c6 * element * (q[i] * q[j]).pow(1 / 3)
+        radius = a1 * ((c8 + 1e-12) / (c6 + 1e-12)).sqrt() + a2
+        carbon = a2 + a1 * math.sqrt(3) * r42[6]
+        return self.kernel(
+            xyz, alpha, eta, batch, edge_beta=self.kernel.beta * carbon / radius
+        )
+
+
 class AngularDispersion(AtomicATM):
     """Linear angular surrogate; fit the weights before use in production.
 
