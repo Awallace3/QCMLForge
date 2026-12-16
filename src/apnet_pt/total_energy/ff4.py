@@ -1137,7 +1137,7 @@ class FF4FullEnergy(nn.Module):
     @classmethod
     def from_scratch(
         cls, backbone: str, *, head_seed: int | None = None,
-        group_size: int | None = None, **kwargs,
+        group_size: int | None = None, angular_attention: bool = False, **kwargs,
     ) -> "FF4FullEnergy":
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
@@ -1150,6 +1150,8 @@ class FF4FullEnergy(nn.Module):
         kwargs.setdefault("use_charge_embed", False)
         kwargs.setdefault("qeq_prior", "topo_bond_flow")
         cutoff = kwargs.get("r_cut_topo", 4.5)
+        if angular_attention and backbone not in ("spin2_attn", "spin3_attn"):
+            raise ValueError("angular_attention requires a spin attention backbone")
         if backbone in ("hybrid", "hybrid_depthwise"):
             trunk = HybridTrunk(
                 cutoff=cutoff, depthwise=backbone == "hybrid_depthwise",
@@ -1158,7 +1160,10 @@ class FF4FullEnergy(nn.Module):
         elif backbone in ("spin2", "spin2_attn", "spin3", "spin3_attn", "spin4"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
-            trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
+            trunk = SpinTrunk(
+                int(backbone[4]), cutoff, attention=backbone.endswith("_attn"),
+                angular_attention=angular_attention,
+            )
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")

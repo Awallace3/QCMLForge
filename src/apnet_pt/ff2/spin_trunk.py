@@ -9,7 +9,45 @@ from torch import Tensor, nn
 
 from .hybrid_trunk import hybrid_cutoff
 from .so3lr_trunk import rms_norm
-from .trunk import real_sph
+from .trunk import EV_SLICES, real_sph
+
+
+def angular_environment(
+    y: Tensor, cut: Tensor, i: Tensor, n_atoms: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute smooth Steinhardt orders and mean Legendre moments in O(edges).
+
+    A small zero-valued neighbor keeps the weighted mean continuous when
+    the last edge leaves. Contracting each edge with its center's moment
+    via the addition theorem avoids enumerating neighbor pairs.
+    """
+    degree = cut.new_zeros(n_atoms).index_add(0, i, cut)
+    moment = y.new_zeros((n_atoms, 24)).index_add(0, i, cut[:, None] * y)
+    moment = moment / (degree[:, None] + 1e-3)
+    pair = moment[i] * y
+    boo, lae = [], []
+    for a, b in EV_SLICES:
+        scale = 4 * math.pi / (b - a)
+        power = scale * moment[:, a:b].square().sum(-1)
+        boo.append((power + 1e-8).sqrt() - 1e-4)
+        lae.append(scale * pair[:, a:b].sum(-1))
+    return torch.stack(boo, -1), torch.stack(lae, -1), degree
+
+
+class _AngularAttention(nn.Module):
+    """Cutoff-weighted softmax with a null message and gated degree scale."""
+
+    def __init__(self):
+        super().__init__()
+        self.lae = nn.Linear(4, 4, bias=False)
+        self.cpa = nn.Linear(32, 4)
+
+    def forward(self, s, i, score, cut, angles, degree):
+        logits = score + self.lae(angles)
+        mass = cut[:, None] * (6 * (logits / 6).tanh()).exp()
+        norm = mass.new_ones((s.shape[0], 4)).index_add(0, i, mass)
+        scale = 1 + self.cpa(s).sigmoid() * degree[:, None]
+        return mass * (scale / norm)[i]
 
 
 @lru_cache(maxsize=3)
@@ -68,12 +106,19 @@ class _SpinBlock(nn.Module):
         self.mix = nn.Linear(32, 32, bias=False)
         self.update = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 64))
 
-    def forward(self, h, i, j, kernel, radial, cut, attention):
-        weights = self.radial(radial) * cut[:, None]
+    def forward(self, h, i, j, kernel, radial, cut, attention, angular, angles, degree):
+        weights = self.radial(radial)
         if attention is not None:
             q, k = attention(h[:, 0]).reshape(-1, 2, 4, 8).unbind(1)
-            score = (rms_norm(q)[i] * rms_norm(k)[j]).mean(-1, keepdim=True)
-            weights = (weights.unflatten(1, (4, 8)) * (1 + score)).flatten(1)
+            score = (rms_norm(q)[i] * rms_norm(k)[j]).mean(-1)
+            if angular is not None:
+                gate = angular(h[:, 0], i, score, cut, angles, degree)
+                weights = (weights.unflatten(1, (4, 8)) * gate[..., None]).flatten(1)
+            else:
+                weights = (weights * cut[:, None]).unflatten(1, (4, 8))
+                weights = (weights * (1 + score[..., None])).flatten(1)
+        else:
+            weights = weights * cut[:, None]
         msg = (kernel @ h[j]) * weights[:, None]
         mixed = self.mix(torch.zeros_like(h).index_add(0, i, msg))
         s = rms_norm(h[:, 0] + mixed[:, 0])
@@ -94,8 +139,17 @@ class SpinTrunk(nn.Module):
     num_features = 128
     degrees = (1, 2, 3, 4)
 
-    def __init__(self, degree: int, cutoff: float = 4.5, *, attention: bool = False):
+    def __init__(
+        self,
+        degree: int,
+        cutoff: float = 4.5,
+        *,
+        attention: bool = False,
+        angular_attention: bool = False,
+    ):
         super().__init__()
+        if angular_attention and not attention:
+            raise ValueError("angular attention requires four-head attention")
         if cutoff <= 0:
             raise ValueError("cutoff must be positive")
         self.cutoff = cutoff
@@ -111,10 +165,14 @@ class SpinTrunk(nn.Module):
         self.project = nn.Linear(64, 128)
         self.readout = nn.Linear(32, 1, bias=False)
         self.extra = nn.Linear(64, 4 - degree) if degree < 4 else None
-        self.repeats = tuple(2 * l + 1 for l in self.degrees[degree:])
+        self.repeats = tuple(2 * ell + 1 for ell in self.degrees[degree:])
         # Instantiate last so enabling attention preserves every common draw.
         self.attention = nn.ModuleList(
             nn.Linear(32, 64, bias=False) if attention else None for _ in self.blocks
+        )
+        self.boo = nn.Linear(4, 32, bias=False) if angular_attention else None
+        self.angular_gates = nn.ModuleList(
+            _AngularAttention() if angular_attention else None for _ in self.blocks
         )
 
     def kernel(self, edge: Tensor) -> Tensor:
@@ -162,6 +220,12 @@ class SpinTrunk(nn.Module):
         if edge_gate is not None:
             cut = cut * edge_gate
         y = real_sph(delta / r[:, None])
+        angles = degree = None
+        if self.boo is not None:
+            # Inside the trunk (not init_node_features) so the compiled
+            # coordinate VJP sees the layer-zero geometry dependence.
+            orders, angles, degree = angular_environment(y, cut, i, s.shape[0])
+            s = s + self.boo(orders)
         radial = self.filters(torch.exp(-10 * (r[:, None] - self.centers).square()))
         basis = torch.cat(
             (
@@ -173,8 +237,8 @@ class SpinTrunk(nn.Module):
         edge = basis * (1 + self.angular(radial)[:, self.ell])
         kernel = self.kernel(edge * (4 * math.pi / math.sqrt(self.n)))
         h = torch.cat((s[:, None], s.new_zeros((s.shape[0], self.width - 1, 32))), 1)
-        for block, att in zip(self.blocks, self.attention):
-            h = block(h, i, j, kernel, radial, cut, att)
+        for block, att, gate in zip(self.blocks, self.attention, self.angular_gates):
+            h = block(h, i, j, kernel, radial, cut, att, gate, angles, degree)
         inv = torch.cat((h[:, 0], torch.log1p(h[:, 1:].square().sum(1))), 1)
         ev = self.readout(h[:, 1 : self.n]).squeeze(-1)
         if self.extra is not None:

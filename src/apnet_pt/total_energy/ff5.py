@@ -160,7 +160,7 @@ class FF4WaveI(nn.Module):
     def forward_sapt(
         self, batch: dict, atom_is_b: Tensor, *, mon_layout: dict | None = None
     ) -> tuple[dict, dict]:
-        """Return SAPT-task physics and Q9(A) readout, including kcal/mol predictions."""
+        """Return SAPT physics and Q9(A) readout, including kcal/mol predictions."""
         phys = self.te.forward_physics(
             batch,
             exact_2nd_order=False,
@@ -171,16 +171,54 @@ class FF4WaveI(nn.Module):
         )
 
 
+class MixtureLinear(nn.Module):
+    """Smooth per-atom mixture of linear experts W_e = W + u_e v_e^T.
+
+    Factorization costs E*(2*in + out) extra MACs rather than E dense
+    projections and never materializes a per-atom weight matrix.
+    """
+
+    def __init__(self, base: nn.Linear, experts: int):
+        super().__init__()
+        if experts < 2:
+            raise ValueError("expected at least two experts")
+        self.in_features = base.in_features
+        self.base = base
+        self.router = nn.Linear(base.in_features, experts).to(base.weight)
+        self.down = nn.Linear(base.in_features, experts, bias=False).to(base.weight)
+        self.up = nn.Linear(experts, base.out_features, bias=False).to(base.weight)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.base(x) + self.up(self.router(x).softmax(-1) * self.down(x))
+
+
 class FF5FullEnergy(FF4WaveI):
     """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention.
 
     Set ``many_body=AtomicATM()`` for atomic triple dispersion. For existing
     checkpoints load strictly first, then attach ``model.te.many_body``
     before moving the model to its device or creating an optimizer.
+
+    ``mole_experts`` enables soft mixtures in hidden scalar readouts;
+    ``angular_attention=True`` adds local bond order, Legendre moments
+    and degree-aware attention. Neither changes the six split output rows.
     """
 
     backbone = "spin2_attn"
 
-    def __init__(self, *args, many_body: nn.Module | None = None, **kwargs):
+    def __init__(
+        self, *args, many_body: nn.Module | None = None, mole_experts: int = 0, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.te.many_body = many_body
+        if mole_experts:
+            # Preserve zero-initialized outputs, the Wave I six-row fork
+            # and all common draws, including across attention variants.
+            with torch.random.fork_rng(devices=[]):
+                if kwargs.get("head_seed") is not None:
+                    torch.random.default_generator.manual_seed(kwargs["head_seed"] + 1)
+                for head in (self.te.prop_head, self.te.phi):
+                    if head is not None:
+                        for k in range(len(head) - 1):
+                            if isinstance(head[k], nn.Linear):
+                                head[k] = MixtureLinear(head[k], mole_experts)
