@@ -17,6 +17,66 @@ from apnet_pt.total_energy.dispersion import (
 )
 
 
+@pytest.mark.parametrize("screen", ["topo", "none"])
+def test_compiled_screening_pullback(screen):
+    """Geometry cotangents remain live for the outer force-loss backward."""
+    torch.manual_seed(316)
+    model = FF5FullEnergy(
+        head_seed=43,
+        physics_dtype=torch.double,
+        elst_screen=screen,
+    ).te.double()
+    runner = compile_ff4(model, backend="eager")
+    forward = runner.compiled_blocks["geometry"]
+    backward = runner._get_vjp_blocks()["geometry"]
+    for size in (5, 7):
+        i, j = torch.triu_indices(size, size, offset=1)
+        xyz = (torch.randn(size, 3, dtype=torch.double) * 3).requires_grad_()
+        near = torch.arange(1, len(i), 2)
+        probs = (
+            torch.randn(len(near), 4, dtype=torch.double).softmax(-1).requires_grad_()
+        )
+
+        def reference(x, p):
+            from apnet_pt.ff2.kernels import safe_unit
+            from apnet_pt.total_energy.ff4 import BOHR2ANG, smooth_switch
+
+            r, unit = safe_unit(x[j] - x[i])
+            ang = r * BOHR2ANG
+            fsw = smooth_switch(ang[near], model.r_on_topo, model.r_cut_topo)
+
+            def apply(logits, kind):
+                return model._apply_screen(
+                    near, fsw, p, logits, len(i), r.dtype, kind=kind
+                )
+
+            return (
+                r,
+                unit,
+                ang,
+                apply(model.screen_elst_logits, "elst")
+                if screen == "topo"
+                else torch.ones_like(r),
+                apply(model.screen_exch_logits, "exch"),
+                apply(model.screen_ct_logits, "ct"),
+                apply(model.screen_pol_logits, "pol_field"),
+            )
+
+        expected, vjp = torch.func.vjp(reference, xyz, probs)
+        cot = tuple(torch.randn_like(t, requires_grad=True) for t in expected)
+        args = xyz, probs, i, j, near
+        actual = forward(*args)
+        torch.testing.assert_close(actual, expected)
+        ref_grad, grad = vjp(cot), backward(*args, *cot)
+        torch.testing.assert_close(grad, ref_grad)
+        inputs = (xyz, probs, model.screen_pol_logits, model.screen_ct_logits, *cot)
+
+        def pull(values):
+            loss = sum(x.square().sum() for x in values)
+            return torch.autograd.grad(loss, inputs, allow_unused=True)
+        torch.testing.assert_close(pull(grad), pull(ref_grad))
+
+
 @pytest.mark.parametrize("site", [False, True])
 def test_compiled_atm_block_pullback(site):
     """Check a nonsymmetric loss through the force graph and live radii."""
