@@ -54,6 +54,18 @@ dispersion parameters or a reproduction of a specific D4 parameterization.
   times the ATM angular factor. Compute one batched matrix product and
   contract with `G`, without building a triangle list. Work is cubic in
   the padded atom count; storage is quadratic. Bucket similar sizes.
+
+  For `AtomicATM` and `SiteATM(AtomicATM(...))`, `compile_ff4` compiles
+  the total-energy contribution separately, with dynamic atom, pair and
+  padding dimensions. The `forward_te_and_forces` block reuses `G²`:
+  writing `W` for the diagonal matrix repeating each site's frequency
+  three times, the gradient with respect to symmetric `G` is
+  `(W G² + G² W + G W G)/4`. Only `G W G` requires another matrix
+  multiplication. The explicit frequency derivative and the pullback
+  through `G` both remain differentiable when training against forces.
+  Custom modules and subclasses retain their own forward and autograd
+  paths. The optimization does not turn the GPU calculation into a
+  sparse method or change its asymptotic scaling.
 * `SparseATM` computes the same finite-cutoff expression on Linux CPUs.
   Replace `AtomicATM()` with `SparseATM()` after loading the checkpoint.
   Construction uses PyTorch's extension cache and requires Ninja, a C++20

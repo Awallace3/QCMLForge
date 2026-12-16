@@ -161,14 +161,17 @@ def test_pair_subtracted_oscillator_limit():
 
 
 @pytest.mark.parametrize("kind", [AtomicATM, AngularDispersion, SiteATM])
-def test_ff5_total_only_and_force_pullback(kind):
+@pytest.mark.parametrize(
+    "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+)
+def test_ff5_total_only_and_force_pullback(kind, device):
     torch.manual_seed(42)
     model = FF5FullEnergy(
         head_seed=43,
         kernel_mode="exact",
         physics_dtype=torch.double,
         trunk_dtype=torch.double,
-    )
+    ).to(device)
     z = torch.tensor([8, 1, 1, 8, 1, 1]).repeat(2)
     r = (
         torch.tensor(
@@ -188,9 +191,12 @@ def test_ff5_total_only_and_force_pullback(kind):
     batch, mask, _ = continuous_dimer_batch(
         z, r, torch.full((2, 2), 3), torch.zeros((2, 2))
     )
+    batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
+    mask = mask.to(device)
+    r = batch["R"]
     before = model(batch)
     sap = model.forward_sapt(batch, mask)[1]["pred"]
-    model.te.many_body = kind().double()
+    model.te.many_body = kind().double().to(device)
     if kind is AngularDispersion:
         with torch.no_grad():
             model.te.many_body.weight.fill_(0.05)
