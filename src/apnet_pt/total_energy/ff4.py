@@ -63,7 +63,7 @@ from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
                                   ev_cartesian)
 from ..ff2.so3lr_trunk import SO3LRTrunk
-from .dispersion import SiteATM
+from .dispersion import AtomicATM, SiteATM, _atm_response
 from .models import (EV_PER_KCAL, ElementShift, check_model_inputs,
                      group_index, per_structure)
 
@@ -2400,7 +2400,11 @@ class FF4FullEnergy(nn.Module):
         extra = {}
         if self.many_body is not None:
             at = phys["atoms"]
-            mbd = self._many_body_ev(batch, phys["R_b"], at["alpha_iso"], at["eta"])
+            mbd_args = phys["R_b"], at["alpha_iso"], at["eta"]
+            if _blocks and "atm" in _blocks and "slots" in batch and "atom_local" in batch:
+                mbd = _blocks["atm"](*mbd_args, *_atm_indices(batch))
+            else:
+                mbd = self._many_body_ev(batch, *mbd_args)
             extra["energy_mbd"] = mbd
             phys["physics_ev"] = phys["physics_ev"] + mbd
             comp = phys["components_kcal"].clone()
@@ -2654,6 +2658,36 @@ def _wrap_dynamic_block(
     return _call
 
 
+def _atm_indices(batch):
+    return tuple(batch[k] for k in ("z", "ai", "aj", "atom_dimer", "atom_local", "slots"))
+
+
+def _compile_atm(model, response, options):
+    """Compile with separate dynamic atom, edge, group and padding axes."""
+    def block(xyz, alpha, eta, z, i, j, group, local, slots):
+        batch = dict(z=z, ai=i, aj=j, atom_dimer=group, atom_local=local, slots=slots)
+        if not response:
+            return model._many_body_ev(batch, xyz, alpha, eta)
+
+        def couplings(r, a, e):
+            kernel = model.many_body
+            beta = None
+            if isinstance(kernel, SiteATM):
+                dg = model.dispersion_globals()
+                beta = kernel._edge_beta(
+                    a, e, batch, model.r42.to(a), model.alpha_free.to(a),
+                    dg["a1"].to(a), dg["a2"].to(a),
+                )
+                kernel = kernel.kernel
+            return kernel._couplings(r, a, e, batch, beta)
+
+        return _atm_response(
+            couplings, xyz, alpha, eta, group, local, slots, H2KCAL * EV_PER_KCAL
+        )
+
+    return _wrap_dynamic_block(block, dim1_args=(8,), **options)
+
+
 class CompiledFF4(nn.Module):
     """Modular ``torch.compile(fullgraph=True)`` wrapper for
     :class:`FF4FullEnergy`.
@@ -2718,6 +2752,10 @@ class CompiledFF4(nn.Module):
                 else model._block_pol_solve
             ),
         }
+        # Subclasses (angular, sparse, third-party terms) own their forward.
+        term = model.many_body
+        if type(term) is AtomicATM or (type(term) is SiteATM and type(term.kernel) is AtomicATM):
+            self.compiled_blocks["atm"] = _compile_atm(model, False, options)
         if model.topo_mode == "bond_graph":
             # slots (arg 6) has shape (n, m): both dims 0 and 1 are dynamic
             self.compiled_blocks["bond_topo"] = _wrap_dynamic_block(
@@ -2959,6 +2997,8 @@ class CompiledFF4(nn.Module):
             self._vjp_blocks["bond_topo_vjp"] = _wrap_dynamic_block(
                 _bond_topo_vjp, dim1_args=(6,), **opts
             )
+        if "atm" in self.compiled_blocks:
+            self._vjp_blocks["atm"] = _compile_atm(m, True, opts)
         return self._vjp_blocks
 
     def _can_compile_te_2nd(self, batch: dict, compute_dipole_grad: bool) -> bool:
@@ -3285,12 +3325,15 @@ class CompiledFF4(nn.Module):
             if m.many_body is not None:
                 # Both the explicit positions and the two learned site
                 # responses contribute to the conservative force.
-                mbd, pullback = torch.func.vjp(
-                    lambda xyz, a, e: m._many_body_ev(batch, xyz, a, e),
-                    R_b, at["alpha_iso"], at["eta"],
-                )
+                args = R_b, at["alpha_iso"], at["eta"]
+                if "atm" in vjp:
+                    mbd, g_r, g_a, g_e = vjp["atm"](*args, *_atm_indices(batch))
+                else:
+                    mbd, pullback = torch.func.vjp(
+                        lambda xyz, a, e: m._many_body_ev(batch, xyz, a, e), *args
+                    )
+                    g_r, g_a, g_e = pullback(torch.ones_like(mbd))
                 extra["energy_mbd"] = mbd
-                g_r, g_a, g_e = pullback(torch.ones_like(mbd))
                 cot_Rb_pair = cot_Rb_pair + g_r
                 cot_at["alpha_iso"] = cot_at["alpha_iso"] + g_a
                 cot_at["eta"] = cot_at["eta"] + g_e

@@ -17,6 +17,52 @@ from apnet_pt.total_energy.dispersion import (
 )
 
 
+@pytest.mark.parametrize("site", [False, True])
+def test_compiled_atm_block_pullback(site):
+    """Check a nonsymmetric loss through the force graph and live radii."""
+    torch.manual_seed(137)
+    kernel = AtomicATM(beta=1.2)
+    model = FF5FullEnergy(
+        head_seed=43,
+        kernel_mode="exact",
+        physics_dtype=torch.double,
+        many_body=SiteATM(kernel) if site else kernel,
+    ).te.double()
+    runner = compile_ff4(model, backend="eager")
+    forward = runner.compiled_blocks["atm"]
+    vjp = runner._get_vjp_blocks()["atm"]
+    for sizes in ([3, 1, 2, 5], [6, 4]):
+        batch = layout(sizes)
+        order = torch.randperm(batch["ai"].numel())
+        batch["ai"], batch["aj"] = batch["aj"][order], batch["ai"][order]
+        n = sum(sizes)
+        batch["z"] = torch.randint(1, 10, (n,))
+        args = (
+            torch.randn(n, 3, dtype=torch.double) * 5,
+            torch.rand(n, dtype=torch.double) * 3 + 1,
+            torch.rand(n, dtype=torch.double) + 0.1,
+        )
+        args = tuple(x.requires_grad_() for x in args)
+        indices = tuple(
+            batch[k] for k in ("z", "ai", "aj", "atom_dimer", "atom_local", "slots")
+        )
+        energy = model._many_body_ev(batch, *args)
+        expected = (energy, *torch.autograd.grad(energy.sum(), args, create_graph=True))
+        torch.testing.assert_close(forward(*args, *indices), energy)
+        actual = vjp(*args, *indices)
+        torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-13)
+        weights = [torch.randn_like(x) for x in expected]
+
+        def backward(outputs):
+            loss = sum((x * y).sum() for x, y in zip(outputs, weights))
+            inputs = args + ((model.disp_raw,) if site else ())
+            return torch.autograd.grad(loss, inputs)
+
+        torch.testing.assert_close(
+            backward(actual), backward(expected), rtol=1e-9, atol=1e-13
+        )
+
+
 def layout(sizes):
     group = torch.repeat_interleave(torch.arange(len(sizes)), torch.tensor(sizes))
     packed = dimer_layout(group, len(sizes))
@@ -160,10 +206,14 @@ def test_ff5_total_only_and_force_pullback(kind):
     torch.testing.assert_close(actual["forces"], force)
     if kind is SiteATM:
         raw = model.te.disp_raw
-        response = torch.autograd.grad(out["energy_mbd"].sum(), raw, retain_graph=True)[0]
+        response = torch.autograd.grad(out["energy_mbd"].sum(), raw, retain_graph=True)[
+            0
+        ]
         assert response[:2].abs().min() > 0 and response[2] == 0
         torch.testing.assert_close(
-            torch.autograd.grad(actual["forces"].square().sum(), raw, retain_graph=True)[0],
+            torch.autograd.grad(
+                actual["forces"].square().sum(), raw, retain_graph=True
+            )[0],
             torch.autograd.grad(force.square().sum(), raw, retain_graph=True)[0],
         )
     bias = model.te.prop_head[-1].bias

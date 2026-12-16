@@ -50,6 +50,31 @@ def _check_range(beta: float, cutoff: float | None) -> None:
         raise ValueError("cutoff must exceed the 2 angstrom switching width")
 
 
+def _cycles(matrix, square, group, local, slots):
+    cycles = (square * matrix).sum(-1)
+    return cycles.reshape(*slots.shape, 3).sum(-1)[group, local]
+
+
+def _atm_response(couplings, xyz, alpha, eta, group, local, slots, scale):
+    """Energy and gradients of its sum, differentiable for force training.
+
+    E = scale/4 tr(W M³), where W repeats each frequency three times.
+    M is symmetric, so dE/dM uses W M² + M² W + M W M. Reuse the
+    forward square instead of differentiating two separate GEMM operands.
+    Only the edge construction needs a generic pullback.
+    """
+    (matrix, w), pull = torch.func.vjp(couplings, xyz, alpha, eta)
+    square = torch.bmm(matrix, matrix)
+    centers = _cycles(matrix, square, group, local, slots)
+    energy = w.new_zeros(slots.shape[0]).index_add(0, group, centers * w)
+    omega = w.new_zeros(slots.shape).index_put((group, local), w)
+    diag = omega.repeat_interleave(3, dim=1)
+    weighted = torch.bmm(matrix * diag[:, None, :], matrix)
+    grad = square * (diag[:, :, None] + diag[:, None, :]) + weighted
+    factor = scale * 0.25
+    return (energy.double() * factor, *pull((grad * factor, centers * factor)))
+
+
 class AtomicATM(nn.Module):
     """Exact single-oscillator ATM via a batched dipole-matrix product.
 
@@ -103,6 +128,18 @@ class AtomicATM(nn.Module):
         Optional positive ``edge_beta`` (inverse bohr) replaces the scalar
         exponent, in ``ai, aj`` order. Keep it attached for response forces.
         """
+        matrix, w = self._couplings(xyz, alpha, eta, batch, edge_beta)
+        group, local = batch["atom_dimer"], batch["atom_local"]
+        # tr(Tij Tjk Tki) = 3 (1 + 3 cos_i cos_j cos_k). Each center
+        # occurs twice per triangle; 3 * 2 / 4 gives the C9 prefactor.
+        centers = _cycles(
+            matrix, torch.bmm(matrix, matrix), group, local, batch["slots"]
+        )
+        return (
+            w.new_zeros(batch["slots"].shape[0]).index_add(0, group, centers * w) * 0.25
+        )
+
+    def _couplings(self, xyz, alpha, eta, batch, edge_beta):
         i, j = batch["ai"], batch["aj"]
         if edge_beta is not None:
             self._check_edges(edge_beta, i)
@@ -114,11 +151,7 @@ class AtomicATM(nn.Module):
         group, local = batch["atom_dimer"], batch["atom_local"]
         n, width = batch["slots"].shape
         matrix = _matrix(_blocks(unit, g), n, width, group[i], local[i], local[j])
-        # tr(Tij Tjk Tki) = 3 (1 + 3 cos_i cos_j cos_k). Each center
-        # occurs twice per triangle; 3 * 2 / 4 gives the C9 prefactor.
-        cycles = (torch.bmm(matrix, matrix) * matrix).sum(-1)
-        centers = cycles.reshape(n, width, 3).sum(-1)[group, local]
-        return w.new_zeros(n).index_add(0, group, centers * w) * 0.25
+        return matrix, w
 
 
 class SiteATM(nn.Module):
@@ -145,6 +178,10 @@ class SiteATM(nn.Module):
         a1: Tensor,
         a2: Tensor,
     ) -> Tensor:
+        beta = self._edge_beta(alpha, eta, batch, r42, alpha_free, a1, a2)
+        return self.kernel(xyz, alpha, eta, batch, edge_beta=beta)
+
+    def _edge_beta(self, alpha, eta, batch, r42, alpha_free, a1, a2):
         i, j, z = batch["ai"], batch["aj"], batch["z"]
         # Match dispersion_pairs, including its small-coefficient regularizers.
         q = (alpha + 1e-6) / (alpha_free[z] + 1e-6)
@@ -153,9 +190,7 @@ class SiteATM(nn.Module):
         c8 = c6 * element * (q[i] * q[j]).pow(1 / 3)
         radius = a1 * ((c8 + 1e-12) / (c6 + 1e-12)).sqrt() + a2
         carbon = a2 + a1 * math.sqrt(3) * r42[6]
-        return self.kernel(
-            xyz, alpha, eta, batch, edge_beta=self.kernel.beta * carbon / radius
-        )
+        return self.kernel.beta * carbon / radius
 
 
 class AngularDispersion(AtomicATM):
