@@ -30,6 +30,7 @@ class FF4WaveI(nn.Module):
         self,
         groups: Sequence[str] = (),
         *,
+        backbone: str | None = None,
         head_seed: int | None = None,
         after_main_epochs: int = 25,
         tie_epochs: int = 10,
@@ -37,6 +38,8 @@ class FF4WaveI(nn.Module):
         **model_options,
     ):
         super().__init__()
+        if backbone is not None:
+            self.backbone = backbone
         if after_main_epochs < 0 or tie_epochs <= 0:
             raise ValueError(
                 "expected a nonnegative split epoch and positive tie duration"
@@ -172,7 +175,7 @@ class FF4WaveI(nn.Module):
 
 
 class FF5FullEnergy(FF4WaveI):
-    """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention.
+    """Wave I physics with a selectable scratch backbone (default Spin-S + QK).
 
     Set ``many_body=AtomicATM()`` for atomic triple dispersion. For existing
     checkpoints load strictly first, then attach ``model.te.many_body``

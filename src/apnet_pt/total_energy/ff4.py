@@ -57,6 +57,7 @@ from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
 from ..ff2.hybrid_trunk import HybridTrunk
+from ..ff2.platonic_trunk import PlatonicTrunk
 from ..ff2.spin_trunk import SpinTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
                          norm_cap as vec_norm_cap)
@@ -866,7 +867,7 @@ class FF4FullEnergy(nn.Module):
 
     def __init__(
         self,
-        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk,
+        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk | PlatonicTrunk,
         groups: Sequence[str] = (),
         *,
         n_feat: int = 128,
@@ -919,7 +920,7 @@ class FF4FullEnergy(nn.Module):
         element_init: dict | None = None,
     ):
         super().__init__()
-        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk)):
+        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk, PlatonicTrunk)):
             if use_charge_embed or qeq_prior not in ("none", "topo_bond_flow"):
                 raise ValueError("scratch trunk requires no charge embedding or SO3LR prior")
             if so3lr_trunk.cutoff != r_cut_topo:
@@ -1143,7 +1144,8 @@ class FF4FullEnergy(nn.Module):
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
         or ``so3krates``, ``spin2``, ``spin2_attn``, ``spin3``, ``spin3_attn``, ``spin4``
-        (three layers). All use the topology radius.
+        or the discrete rotation backbones ``platonic_t12``, ``platonic_o24``,
+        ``platonic_i60`` (three layers). All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
         Set ``head_seed`` to match downstream parameters across architectures.
         """
@@ -1159,6 +1161,10 @@ class FF4FullEnergy(nn.Module):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
             trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
+        elif backbone in ("platonic_t12", "platonic_o24", "platonic_i60"):
+            if group_size is not None:
+                raise ValueError("group_size applies only to hybrid backbones")
+            trunk = PlatonicTrunk(backbone.removeprefix("platonic_"), cutoff)
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
