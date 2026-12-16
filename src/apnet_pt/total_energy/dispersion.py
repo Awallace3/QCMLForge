@@ -16,7 +16,13 @@ from ..ff1.trunk import ANG2BOHR
 def _edges(
     xyz: Tensor, i: Tensor, j: Tensor, beta: float | Tensor, cutoff: float | None
 ) -> tuple[Tensor, Tensor, Tensor]:
-    delta = xyz[j] - xyz[i]
+    return _edge_vectors(xyz[j] - xyz[i], beta, cutoff)
+
+
+def _edge_vectors(
+    delta: Tensor, beta: float | Tensor, cutoff: float | None
+) -> tuple[Tensor, Tensor, Tensor]:
+    """TT6 dipole factors for finite or image-resolved displacements."""
     r = delta.norm(dim=-1).clamp_min(1e-8)
     # Regularized lower gamma is TT6 without near-origin cancellation.
     radial = torch.special.gammainc(r.new_tensor(7.0), beta * r) / r.pow(3)

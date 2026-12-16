@@ -181,7 +181,8 @@ def _build_cell_list(
     systems."""
     dtype, device = positions.dtype, positions.device
     n = positions.shape[0]
-    if n < 2:
+    # A single-site periodic cell may contain neighbors in other images.
+    if n == 0 or (n == 1 and cell is None):
         empty_i = torch.zeros(0, dtype=torch.long, device=device)
         return empty_i, empty_i, torch.zeros((0, 3), dtype=dtype, device=device)
 

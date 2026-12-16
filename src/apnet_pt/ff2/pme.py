@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import torch
 from torch import Tensor, nn
@@ -46,6 +46,9 @@ from ..ff1.trunk import ANG2BOHR
 from . import kernels as K
 from . import physics
 from .model import FF2Model
+
+if TYPE_CHECKING:
+    from ..total_energy.periodic_atm import OpenMMATM
 
 NM2ANG = 10.0
 KCAL2KJ = 4.184
@@ -1424,11 +1427,11 @@ def compile_long_range_energy(
 
 
 def openmm_python_force(
-    module: FF2LongRangeEnergy | CompiledLongRangeEnergy,
+    module: FF2LongRangeEnergy | CompiledLongRangeEnergy | OpenMMATM,
     force_group: int = 0,
     name: str = "FF2_PME",
 ):
-    """Wrap an FF-2 long-range energy module in OpenMM 8.5's ``PythonForce``.
+    """Wrap an FF-2 long-range or periodic ATM module in OpenMM 8.5's ``PythonForce``.
 
     Passes both atomic positions (nm) and, when ``module`` is periodic, the
     step's periodic box vectors (nm) to ``module.energy_forces``.
@@ -1442,7 +1445,8 @@ def openmm_python_force(
         if isinstance(module, CompiledLongRangeEnergy)
         else module.pbc
     )
-    device = next(module.parameters()).device
+    param = next(module.parameters(), None)
+    device = (param if param is not None else next(module.buffers())).device
 
     def compute(state):
         pos_np = np.asarray(

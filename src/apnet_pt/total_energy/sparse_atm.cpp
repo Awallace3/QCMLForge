@@ -1,4 +1,4 @@
-// Finite-system ATM. Only the forward neighbors of each site are stored.
+// Sparse ATM. Only the forward neighbors of each site are stored.
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
 #include <torch/library.h>
@@ -65,6 +65,17 @@ inline void accumulate(double* grad, const double* xyz, int64_t i, int64_t j,
 
 using Rows = std::vector<std::vector<Edge>>;
 
+struct Triangle {
+    double f, dx, dy, dz;
+};
+
+inline Triangle polynomial(double x, double y, double z) {
+    const double A = y + z - x, B = z + x - y, C = x + y - z;
+    const double ab = 0.375*A*B, ac = 0.375*A*C, bc = 0.375*B*C;
+    return {x*y*z + 0.375*A*B*C, y*z + ab + ac - bc,
+            z*x + ab + bc - ac, x*y + ac + bc - ab};
+}
+
 template<bool derivatives, bool edge_grad = false>
 void triangles(const Rows& rows, const double* xyz, const std::vector<double>& w,
                const int64_t* group, int64_t worker, int64_t workers,
@@ -82,8 +93,8 @@ void triangles(const Rows& rows, const double* xyz, const std::vector<double>& w
                 const auto* c = lookup[k];
                 if (!c) continue; // i < j < k and all three edges required
                 const double x = a.r2, y = b.r2, z = c->r2;
-                const double A = y + z - x, B = z + x - y, C = x + y - z;
-                const double f = x*y*z + 0.375*A*B*C;
+                const auto poly = polynomial(x,y,z);
+                const double f = poly.f;
                 const double pref = 1.5 * a.p * b.p * c->p;
                 const double scale = pref * (w[i] + w[j] + w[k]);
                 const double energy = scale * f;
@@ -94,10 +105,9 @@ void triangles(const Rows& rows, const double* xyz, const std::vector<double>& w
                         db[b.index] += energy * b.dlog_beta;
                         db[c->index] += energy * c->dlog_beta;
                     }
-                    const double ab = 0.375*A*B, ac = 0.375*A*C, bc = 0.375*B*C;
-                    const double dx = y*z + ab + ac - bc + f*a.dlogp;
-                    const double dy = z*x + ab + bc - ac + f*b.dlogp;
-                    const double dz = x*y + ac + bc - ab + f*c->dlogp;
+                    const double dx = poly.dx + f*a.dlogp;
+                    const double dy = poly.dy + f*b.dlogp;
+                    const double dz = poly.dz + f*c->dlogp;
                     // The numerator's 1/w_i term is applied once after reduction.
                     accumulate(grad, xyz, i, j, 2*scale*dx, energy,
                                pref*f - energy*(a.inv_sum + c->inv_sum));
@@ -192,14 +202,94 @@ std::tuple<Tensor,Tensor,Tensor> compute(const Tensor& positions, const Tensor& 
     }
     return {energy.sum(0), grad, db.sum(0)};
 }
+
+// For periodic systems, keep the radial/site response in PyTorch. Differentiate
+// only the sparse polynomial contraction with respect to (r^2, g/r^2) and w.
+// Keys are [i,j,sx,sy,sz], ordered by basis atom, then lexicographic image.
+std::tuple<Tensor,Tensor,Tensor> periodic(const Tensor& keys, const Tensor& edges,
+                                        const Tensor& omega, bool derivatives) {
+    for (auto* t : {&keys, &edges, &omega})
+        TORCH_CHECK(t->is_cpu() && t->is_contiguous(), "expected contiguous CPU inputs");
+    const auto n = omega.numel(), m = keys.size(0);
+    TORCH_CHECK(keys.dim()==2 && keys.size(1)==5 && edges.dim()==2 &&
+                edges.size(0)==m && edges.size(1)==2 && omega.dim()==1 && n>0,
+                "invalid periodic ATM inputs");
+    const auto* key = keys.const_data_ptr<int64_t>();
+    const auto* p = edges.const_data_ptr<double>();
+    const auto* w = omega.const_data_ptr<double>();
+    std::vector<std::vector<int64_t>> rows(n);
+    for (int64_t e=0; e<m; ++e) {
+        const auto i=key[5*e], j=key[5*e+1];
+        TORCH_CHECK(i>=0 && i<=j && j<n, "invalid periodic ATM edge");
+        if (p[2*e+1]!=0) rows[i].push_back(e);
+    }
+    const auto workers = std::min<int64_t>(at::get_num_threads(), 1+n/16);
+    auto energy = at::zeros({workers},edges.options());
+    auto jac = at::zeros({workers,derivatives ? m : 0,2},edges.options());
+    auto dw = at::zeros({workers,derivatives ? n : 0},edges.options());
+    auto* total = energy.data_ptr<double>();
+    auto* grad = jac.data_ptr<double>();
+    auto* freq = dw.data_ptr<double>();
+    at::parallel_for(0,workers,1,[&](int64_t start,int64_t end) {
+        // Multiple copies of k can neighbor i. Index their chain by k and
+        // check the integer winding, not a minimum image of the closing edge.
+        std::vector<int64_t> head(n,-1), next(m);
+        for (auto t=start; t<end; ++t) {
+            for (auto i=t; i<n; i+=workers) {
+                const auto& out = rows[i];
+                if (out.size()<2) continue;
+                for (auto c : out) {
+                    auto& h = head[key[5*c+1]];
+                    next[c]=h;
+                    h=c;
+                }
+                for (auto a : out) {
+                    const auto j=key[5*a+1];
+                    for (auto b : rows[j]) {
+                        const auto k=key[5*b+1];
+                        for (auto c=head[k]; c>=0; c=next[c]) {
+                            if (key[5*a+2]+key[5*b+2]!=key[5*c+2] ||
+                                key[5*a+3]+key[5*b+3]!=key[5*c+3] ||
+                                key[5*a+4]+key[5*b+4]!=key[5*c+4]) continue;
+                            const auto poly=polynomial(p[2*a],p[2*b],p[2*c]);
+                            const double u=p[2*a+1], v=p[2*b+1], r=p[2*c+1];
+                            const double scale=1.5*(w[i]+w[j]+w[k]);
+                            const double mult=scale*u*v*r;
+                            total[t]+=mult*poly.f;
+                            if (derivatives) {
+                                auto* g=grad+2*m*t;
+                                g[2*a]+=mult*poly.dx;
+                                g[2*b]+=mult*poly.dy;
+                                g[2*c]+=mult*poly.dz;
+                                g[2*a+1]+=scale*v*r*poly.f;
+                                g[2*b+1]+=scale*u*r*poly.f;
+                                g[2*c+1]+=scale*u*v*poly.f;
+                                const double value=1.5*u*v*r*poly.f;
+                                freq[n*t+i]+=value;
+                                freq[n*t+j]+=value;
+                                freq[n*t+k]+=value;
+                            }
+                            break;
+                        }
+                    }
+                }
+                for (auto c : out) head[key[5*c+1]]=-1;
+            }
+        }
+    });
+    return {energy.sum(),jac.sum(0),dw.sum(0)};
+}
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(qcmlforge, m) {
     m.def("sparse_atm(Tensor xyz, Tensor alpha, Tensor eta, Tensor left, Tensor right, "
           "Tensor groups, int count, float beta, float cutoff, float width, bool derivatives, "
           "Tensor? edge_beta) -> (Tensor, Tensor, Tensor)");
+    m.def("periodic_atm(Tensor keys, Tensor edges, Tensor omega, bool derivatives) "
+          "-> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(qcmlforge, CPU, m) {
     m.impl("sparse_atm", &compute);
+    m.impl("periodic_atm", &periodic);
 }
