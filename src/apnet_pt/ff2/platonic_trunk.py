@@ -87,7 +87,10 @@ class _FrameBlock(nn.Module):
         # g^-1 k is unchanged by simultaneous left multiplication of g and k.
         mix = self.kernel[relative] @ h
         v = rms_norm(h + mix + self.condition(s)[:, None])
-        qx, qy, kx, ky, value = self.qkv(v).split((1, 1, 1, 1, 4), -1)
+        # Inside torch.func.grad, 3-D F.linear can specialize the atom count.
+        # Use explicit matrix inputs for all per-frame affine maps.
+        qkv = self.qkv(v.flatten(0, 1)).view(v.shape[0], v.shape[1], 8)
+        qx, qy, kx, ky, value = qkv.split((1, 1, 1, 1, 4), -1)
         angle = delta @ (frames @ self.frequency).T
         cos, sin = angle.cos(), angle.sin()
         a, b = kx[..., 0][j], ky[..., 0][j]
@@ -98,7 +101,8 @@ class _FrameBlock(nn.Module):
         # topology-masked edges completely, including their normalization.
         msg = value[j] * (score.sigmoid() * weight[:, None])[..., None]
         agg = torch.zeros_like(value).index_add(0, i, msg)
-        h = h + self.update(torch.cat((v, agg), -1))
+        update = self.update(torch.cat((v, agg), -1).flatten(0, 1))
+        h = h + update.view_as(h)
         s = s + self.ffn(torch.cat((rms_norm(s), h.mean(1)), -1))
         return s, h
 
@@ -182,9 +186,9 @@ class PlatonicTrunk(nn.Module):
         for k, block in enumerate(self.blocks):
             weight = (1 + radial[:, k]) * cut * 0.25
             s, h = block(s, h, i, j, delta, weight, frames, self.relative)
-        low = self.low(h - h.mean(1, keepdim=True)).flatten(1) @ self.projection.to(
-            R.dtype
-        )
+        centered = (h - h.mean(1, keepdim=True)).flatten(0, 1)
+        low = self.low(centered).view(s.shape[0], frames.shape[0] * 8)
+        low = low @ self.projection.to(R.dtype)
         y = real_sph(delta / r[:, None])
         a, b = ((self.high(s)[j] + radial[:, 3:]) * cut[:, None]).split(1, 1)
         high = s.new_zeros((s.shape[0], 16)).index_add(

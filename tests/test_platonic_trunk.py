@@ -8,6 +8,41 @@ from apnet_pt.ff2.trunk import real_sph
 from apnet_pt.total_energy.ff5 import FF5FullEnergy
 
 
+def test_force_vjp_dynamic_atom_count():
+    """A new atom/edge count must not specialize the fullgraph force VJP."""
+    from apnet_pt.total_energy import compile_ff4
+    from torch._dynamo.testing import CompileCounter
+    from torch.fx.experimental import _config as fx_config
+
+    torch.manual_seed(42)
+    model = FF5FullEnergy(backbone="platonic_o24").te
+    counter = CompileCounter()
+    vjp = compile_ff4(model, backend=counter)._get_vjp_blocks()["trunk_undir_vjp"]
+    with (
+        fx_config.patch(use_duck_shape=False),
+        torch._dynamo.config.patch(specialize_float=True),
+    ):
+        for n in (37, 43, 51):
+            z = torch.randint(1, 9, (n,))
+            pos = torch.randn(n, 3)
+            i, j = torch.randint(n, (2, 3 * n + 1))
+            x0 = model.so3lr_trunk.init_node_features(z)
+            force = vjp(
+                z,
+                pos,
+                i,
+                j,
+                z * 0,
+                pos.new_zeros(2),
+                x0,
+                torch.randn(n, 128),
+                torch.randn(n, 24),
+                torch.zeros(n),
+            )
+            assert torch.isfinite(force).all()
+    assert counter.frame_count == 1
+
+
 @pytest.mark.parametrize("group", ["t12", "o24", "i60"])
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.float64, 1e-10)])
 @torch.no_grad()
