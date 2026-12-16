@@ -142,7 +142,7 @@ def test_compiled_atm_block_pullback(site):
         head_seed=43,
         kernel_mode="exact",
         physics_dtype=torch.double,
-        many_body=SiteATM(kernel) if site else kernel,
+        many_body=SiteATM(kernel, learn_beta=True) if site else kernel,
     ).te.double()
     runner = compile_ff4(model, backend="eager")
     forward = runner.compiled_blocks["atm"]
@@ -171,12 +171,36 @@ def test_compiled_atm_block_pullback(site):
 
         def backward(outputs):
             loss = sum((x * y).sum() for x, y in zip(outputs, weights))
-            inputs = args + ((model.disp_raw,) if site else ())
+            inputs = args + ((model.disp_raw, model.many_body.raw_beta) if site else ())
             return torch.autograd.grad(loss, inputs)
 
+        weights[0].zero_()  # Response alone must train the damping.
+        if site:
+            grad = torch.autograd.grad(
+                actual[1].square().mean(), model.many_body.raw_beta, retain_graph=True
+            )[0]
+            assert torch.isfinite(grad) and grad.abs() > 0
         torch.testing.assert_close(
             backward(actual), backward(expected), rtol=1e-9, atol=1e-13
         )
+
+
+def test_learned_atm_checkpoint_and_bounds():
+    from apnet_pt.total_energy import SparseATM
+
+    fixed = SiteATM()
+    model = SiteATM(learn_beta=True).double()
+    assert model.reference_beta().item() == fixed.reference_beta() == 1.2
+    assert "raw_beta" not in fixed.state_dict()
+    with torch.no_grad():
+        for raw, expected in ((-100, 0.9), (100, 1.5), (0.5, 1.2 + 0.3 * math.tanh(0.5))):
+            model.raw_beta.fill_(raw)
+            assert model.reference_beta().item() == pytest.approx(expected)
+    sparse = SiteATM(SparseATM(beta=1.2), learn_beta=True).double()
+    sparse.load_state_dict(model.state_dict())
+    torch.testing.assert_close(model.reference_beta(), sparse.reference_beta())
+    with pytest.raises(RuntimeError, match="raw_beta"):
+        fixed.load_state_dict(model.state_dict())
 
 
 def layout(sizes):

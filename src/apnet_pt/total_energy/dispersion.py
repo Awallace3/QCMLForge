@@ -161,16 +161,27 @@ class AtomicATM(nn.Module):
 
 
 class SiteATM(nn.Module):
-    """Damp ATM with the live FF5 Becke–Johnson pair radius.
+    """Damp ATM with the live FF4/FF5 Becke–Johnson pair radius.
 
     The kernel's beta (inverse bohr) is the free-carbon reference.
     Use AtomicATM for GPU training or SparseATM for CPU inference.
-    FF5 supplies its current parameters on every call, not a snapshot.
+    ``learn_beta`` fits a shared reference within ±25% of the initial
+    exponent, leaving the long-range C9 and the pair term unchanged.
+    The model supplies its current site parameters on every call.
     """
 
-    def __init__(self, kernel: AtomicATM | None = None):
+    def __init__(self, kernel: AtomicATM | None = None, *, learn_beta: bool = False):
         super().__init__()
         self.kernel = AtomicATM(beta=1.2) if kernel is None else kernel
+        self.register_parameter(
+            "raw_beta", nn.Parameter(torch.zeros(())) if learn_beta else None
+        )
+
+    def reference_beta(self) -> Tensor | float:
+        """Current free-carbon exponent in inverse bohr."""
+        if self.raw_beta is None:
+            return self.kernel.beta
+        return self.kernel.beta * (1 + 0.25 * self.raw_beta.tanh())
 
     def forward(
         self,
@@ -196,7 +207,7 @@ class SiteATM(nn.Module):
         c8 = c6 * element * (q[i] * q[j]).pow(1 / 3)
         radius = a1 * ((c8 + 1e-12) / (c6 + 1e-12)).sqrt() + a2
         carbon = a2 + a1 * math.sqrt(3) * r42[6]
-        return self.kernel.beta * carbon / radius
+        return self.reference_beta() * carbon / radius
 
 
 class AngularDispersion(AtomicATM):

@@ -917,6 +917,7 @@ class FF4FullEnergy(nn.Module):
         point_x: float | None = None,
         check_spd: bool = True,
         element_init: dict | None = None,
+        many_body: nn.Module | None = None,
     ):
         super().__init__()
         if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk)):
@@ -959,7 +960,7 @@ class FF4FullEnergy(nn.Module):
         self.use_ct = bool(use_ct)
         self.use_disp = bool(use_disp)
         # Optional total-energy term; never part of the direct SAPT projection.
-        self.many_body: nn.Module | None = None
+        self.many_body = many_body
         self.sr_shell = bool(sr_shell)
         self.transverse_invariants = bool(transverse_invariants)
         self.alpha_anisotropy = bool(alpha_anisotropy)
