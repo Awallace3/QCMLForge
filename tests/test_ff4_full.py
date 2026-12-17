@@ -157,15 +157,22 @@ def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
         assert p.grad.abs().sum() > 0, name
 
 
-@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified"])
+@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified", "dh_sp_atm"])
 def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     torch.manual_seed(42)
+    sp = arm == "dh_sp_atm"
     model = FF4FullEnergy.from_scratch(
-        arm, head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
+        "dh_trunk" if sp else arm, pair_residual=sp,
+        head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
         use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
         physics_dtype=torch.float64, learnable_a_pol_field=True,
     )
     with torch.no_grad():
+        if sp:
+            from apnet_pt.total_energy import AtomicATM, SiteATM
+
+            model.many_body = SiteATM(AtomicATM(beta=1.2, cutoff=10.0))
+            model.pair_residual.net[-1].weight.normal_(0, 0.03)
         # Exercise nonzero electrostatics, bond flow and learned energy gradients.
         for net in (model.phi, model.prop_head, model.qeq.flow_mlp):
             net[-1].weight.normal_(0, 0.03)
