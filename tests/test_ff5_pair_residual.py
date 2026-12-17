@@ -7,6 +7,19 @@ from apnet_pt.total_energy import FF5FullEnergy, continuous_dimer_batch
 from apnet_pt.total_energy.ff4 import EV_PER_KCAL, compile_ff4
 
 
+def test_ff6_sp_is_the_wide_shared_pair_model():
+    from apnet_pt.total_energy import FF6SP
+
+    m = FF6SP(groups=["toy"], head_seed=43)
+    assert m.backbone == "spin2_wide_attn"
+    assert m.te.pair_residual.cutoff == m.te.so3lr_trunk.cutoff == 4.5
+    assert m.te.many_body.kernel.beta == 1.2
+    assert m.te.many_body.kernel.cutoff == 10.0
+    assert not m.te.pair_residual.net[-1].weight.any()
+    with pytest.raises(ValueError, match="FF6-SP"):
+        FF6SP(pair_residual=False)
+
+
 def model(enabled=True):
     torch.manual_seed(42)
     return FF5FullEnergy(
@@ -103,8 +116,21 @@ def test_pair_invariants_and_smooth_cutoff():
     assert head(pos, h, q, mu, th, i[:0], j[:0]).shape == (0, 4)
 
 
-def test_pair_force_and_modular_vjp():
-    m = model().te
+@pytest.mark.parametrize("sp", [False, True])
+def test_pair_force_and_modular_vjp(sp):
+    if sp:
+        from apnet_pt.total_energy import FF6SP
+
+        torch.manual_seed(42)
+        m = FF6SP(
+            groups=["toy"],
+            head_seed=43,
+            kernel_mode="exact",
+            physics_dtype=torch.double,
+            trunk_dtype=torch.double,
+        ).te
+    else:
+        m = model().te
     b, _ = batch()
     with torch.no_grad():
         m.pair_residual.net[-1].weight.normal_(std=0.1)
@@ -120,6 +146,10 @@ def test_pair_force_and_modular_vjp():
     compiled = compile_ff4(m, backend="eager", min_structs=1, min_atoms=1)
     assert compiled._can_compile_te_2nd(b, False)
     result = compiled.forward_te_and_forces(b)
+    if sp:
+        assert result["energy_mbd"].abs().sum() > 0
+        assert result["energy_pair_residual"].abs().sum() > 0
+        torch.testing.assert_close(result["energy_mbd"], m(b)["energy_mbd"])
     torch.testing.assert_close(result["energy"], e)
     torch.testing.assert_close(result["forces"], force)
     params = (m.pair_residual.net[-1].weight, m.so3lr_trunk.attention[0].weight)

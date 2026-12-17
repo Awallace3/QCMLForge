@@ -63,6 +63,7 @@ from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
 from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
                                   ev_cartesian)
 from ..ff2.so3lr_trunk import SO3LRTrunk
+from .dispersion import AtomicATM, SiteATM, _atm_response
 from .models import (EV_PER_KCAL, ElementShift, check_model_inputs,
                      group_index, per_structure)
 from .pair_residual import PairResidual
@@ -959,6 +960,7 @@ class FF4FullEnergy(nn.Module):
         self.use_pol = bool(use_pol)
         self.use_ct = bool(use_ct)
         self.use_disp = bool(use_disp)
+        self.many_body: nn.Module | None = None
         self.sr_shell = bool(sr_shell)
         self.transverse_invariants = bool(transverse_invariants)
         self.alpha_anisotropy = bool(alpha_anisotropy)
@@ -2374,6 +2376,24 @@ class FF4FullEnergy(nn.Module):
             "spd_fallbacks": n_spd_fb,
         }
 
+    def _many_body_ev(
+        self, batch: dict, xyz: Tensor, alpha: Tensor, eta: Tensor
+    ) -> Tensor:
+        if "slots" not in batch or "atom_local" not in batch:
+            n = len(batch["n_dimer"]) if "n_dimer" in batch else int(batch["n"])
+            local, slots = self._ensure_slots(batch, n)
+            batch = {**batch, "slots": slots, "atom_local": local}
+        if isinstance(self.many_body, SiteATM):
+            dg = self.dispersion_globals()
+            energy = self.many_body(
+                xyz, alpha, eta, batch,
+                r42=self.r42.to(alpha), alpha_free=self.alpha_free.to(alpha),
+                a1=dg["a1"].to(alpha), a2=dg["a2"].to(alpha),
+            )
+        else:
+            energy = self.many_body(xyz, alpha, eta, batch)
+        return energy.double() * (H2KCAL * EV_PER_KCAL)
+
     def _near_residual(self, batch: dict, phys: dict) -> Tensor:
         idx = phys["topo_pair_idx"]
         at = phys["atoms"]
@@ -2415,14 +2435,26 @@ class FF4FullEnergy(nn.Module):
             exact_2nd_order=exact_2nd_order,
             _blocks=_blocks,
         )
-        e_total = phys["physics_ev"]
+        physics_ev = phys["physics_ev"]
         components = phys["components_kcal"]
         extra = {}
+        if self.many_body is not None:
+            at = phys["atoms"]
+            args = phys["R_b"], at["alpha_iso"], at["eta"]
+            if _blocks and "atm" in _blocks and "slots" in batch and "atom_local" in batch:
+                mbd = _blocks["atm"](*args, *_atm_indices(batch))
+            else:
+                mbd = self._many_body_ev(batch, *args)
+            extra["energy_mbd"] = mbd
+            physics_ev = physics_ev + mbd
+            components = components.clone()
+            components[:, 3] = components[:, 3] + mbd / EV_PER_KCAL
+        e_total = physics_ev
         if self.pair_residual is not None:
-            extra = self._residual_terms(
+            extra.update(self._residual_terms(
                 self._near_residual(batch, phys),
                 batch["pair_dimer"][phys["topo_pair_idx"]], components,
-            )
+            ))
             e_total = e_total + extra["energy_pair_residual"]
             components = components + extra["pair_residual_components_kcal"]
         e_phi = torch.zeros_like(e_total)
@@ -2446,7 +2478,7 @@ class FF4FullEnergy(nn.Module):
             e_total = e_total + e_shift
         return {
             "energy": e_total,
-            "energy_physics": phys["physics_ev"],
+            "energy_physics": physics_ev,
             "energy_phi": e_phi,
             "energy_shift": e_shift,
             "components_kcal": components,
@@ -2682,6 +2714,36 @@ def _wrap_dynamic_block(
     return _call
 
 
+def _atm_indices(batch):
+    return tuple(batch[k] for k in ("z", "ai", "aj", "atom_dimer", "atom_local", "slots"))
+
+
+def _compile_atm(model, response, options):
+    """Compile with separate dynamic atom, edge, group and padding axes."""
+    def block(xyz, alpha, eta, z, i, j, group, local, slots):
+        batch = dict(z=z, ai=i, aj=j, atom_dimer=group, atom_local=local, slots=slots)
+        if not response:
+            return model._many_body_ev(batch, xyz, alpha, eta)
+
+        def couplings(r, a, e):
+            kernel = model.many_body
+            beta = None
+            if isinstance(kernel, SiteATM):
+                dg = model.dispersion_globals()
+                beta = kernel._edge_beta(
+                    a, e, batch, model.r42.to(a), model.alpha_free.to(a),
+                    dg["a1"].to(a), dg["a2"].to(a),
+                )
+                kernel = kernel.kernel
+            return kernel._couplings(r, a, e, batch, beta)
+
+        return _atm_response(
+            couplings, xyz, alpha, eta, group, local, slots, H2KCAL * EV_PER_KCAL
+        )
+
+    return _wrap_dynamic_block(block, dim1_args=(8,), **options)
+
+
 class CompiledFF4(nn.Module):
     """Modular ``torch.compile(fullgraph=True)`` wrapper for
     :class:`FF4FullEnergy`.
@@ -2746,6 +2808,9 @@ class CompiledFF4(nn.Module):
                 else model._block_pol_solve
             ),
         }
+        term = model.many_body
+        if type(term) is AtomicATM or (type(term) is SiteATM and type(term.kernel) is AtomicATM):
+            self.compiled_blocks["atm"] = _compile_atm(model, False, options)
         if model.topo_mode == "bond_graph":
             # slots (arg 6) has shape (n, m): both dims 0 and 1 are dynamic
             self.compiled_blocks["bond_topo"] = _wrap_dynamic_block(
@@ -2987,6 +3052,8 @@ class CompiledFF4(nn.Module):
             self._vjp_blocks["bond_topo_vjp"] = _wrap_dynamic_block(
                 _bond_topo_vjp, dim1_args=(6,), **opts
             )
+        if "atm" in self.compiled_blocks:
+            self._vjp_blocks["atm"] = _compile_atm(m, True, opts)
         return self._vjp_blocks
 
     def _can_compile_te_2nd(self, batch: dict, compute_dipole_grad: bool) -> bool:
@@ -3332,6 +3399,21 @@ class CompiledFF4(nn.Module):
                 cot_q_phi = torch.zeros_like(q)
 
             extra = {}
+            if m.many_body is not None:
+                # Both positions and learned site responses enter the force.
+                args = R_b, at["alpha_iso"], at["eta"]
+                if "atm" in vjp:
+                    mbd, g_r, g_a, g_e = vjp["atm"](*args, *_atm_indices(batch))
+                else:
+                    mbd, pullback = torch.func.vjp(
+                        lambda xyz, a, e: m._many_body_ev(batch, xyz, a, e), *args
+                    )
+                    g_r, g_a, g_e = pullback(torch.ones_like(mbd))
+                extra["energy_mbd"] = mbd
+                cot_Rb_pair = cot_Rb_pair + g_r
+                cot_at["alpha_iso"] = cot_at["alpha_iso"] + g_a
+                cot_at["eta"] = cot_at["eta"] + g_e
+
             if m.pair_residual is not None:
                 def _pair_fn(pos, features, charges, mu, th):
                     pairs = m.pair_residual(
@@ -3413,10 +3495,13 @@ class CompiledFF4(nn.Module):
         components_kcal = torch.stack([elst_s, exch_s, ind_s, disp_s], dim=1)
         physics_kcal = elst_s + exch_s + ind_s + disp_s + nlh_s
         physics_ev = physics_kcal.to(torch.float64) * EV_PER_KCAL
+        if m.many_body is not None:
+            physics_ev = physics_ev + mbd
+            components_kcal[:, 3] = components_kcal[:, 3] + mbd / EV_PER_KCAL
         e_total = physics_ev + e_phi + e_shift
         forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + cot_R_td_total.to(pd))
         if m.pair_residual is not None:
-            extra = m._residual_terms(pair_delta, pdim[near_idx], components_kcal)
+            extra.update(m._residual_terms(pair_delta, pdim[near_idx], components_kcal))
             components_kcal = components_kcal + extra["pair_residual_components_kcal"]
             e_total = e_total + extra["energy_pair_residual"]
             forces = forces - direct.to(forces.dtype)

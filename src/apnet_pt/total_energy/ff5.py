@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..ff1.model import SCALAR_HEADS
+from .dispersion import AtomicATM, SiteATM
 from .ff4 import FF4FullEnergy
 
 SAPT_ROWS = ("A", "B", "D", "C", "eta_B", "eta")
@@ -34,6 +35,7 @@ class FF4WaveI(nn.Module):
         after_main_epochs: int = 25,
         tie_epochs: int = 10,
         tie_weight: float = 1.0,
+        many_body: nn.Module | None = None,
         **model_options,
     ):
         super().__init__()
@@ -64,6 +66,7 @@ class FF4WaveI(nn.Module):
         self.te = FF4FullEnergy.from_scratch(
             self.backbone, groups=groups, head_seed=head_seed, **options
         )
+        self.te.many_body = many_body
         base = self.te.prop_head[-1]
         self.register_buffer(
             "row_indices",
@@ -183,3 +186,28 @@ class FF5FullEnergy(FF4WaveI):
     """
 
     backbone = "spin2_attn"
+
+
+class FF6SP(FF4WaveI):
+    """Wide Spin-S with shared pair predictions and site-damped ATM.
+
+    The 4.5 Å pair correction contributes to both objectives. ATM uses all
+    unique pairs with a separate 8–10 Å switch. It contributes only to TE
+    and its forces. ``energy_mbd`` is already included in ``energy_physics``.
+    """
+
+    backbone = "spin2_wide_attn"
+
+    def __init__(
+        self, groups: Sequence[str] = (), *, pair_residual: bool = True, **options
+    ) -> None:
+        if not pair_residual or options.get("r_cut_topo", 4.5) != 4.5:
+            raise ValueError("FF6-SP requires 4.5 Å pair predictions")
+        if "many_body" in options or not options.get("use_disp", True):
+            raise ValueError("FF6-SP uses pair dispersion and fixed site ATM settings")
+        super().__init__(
+            groups,
+            pair_residual=True,
+            many_body=SiteATM(AtomicATM(beta=1.2, cutoff=10.0)),
+            **options,
+        )

@@ -1,0 +1,289 @@
+"""Atomic nonadditive dispersion: analytic limits and FF5 energy routing."""
+
+import math
+from itertools import combinations
+
+import pytest
+import torch
+
+from apnet_pt.ff1.trunk import ANG2BOHR
+from apnet_pt.ff2.batching import dimer_layout
+from apnet_pt.total_energy import FF5FullEnergy, compile_ff4, continuous_dimer_batch
+from apnet_pt.total_energy.dispersion import (
+    AngularDispersion,
+    AtomicATM,
+    SiteATM,
+    oscillator_energy,
+)
+
+
+@pytest.mark.parametrize("site", [False, True])
+def test_compiled_atm_block_pullback(site):
+    """Check a nonsymmetric loss through the force graph and live radii."""
+    torch.manual_seed(137)
+    kernel = AtomicATM(beta=1.2)
+    model = FF5FullEnergy(
+        head_seed=43,
+        kernel_mode="exact",
+        physics_dtype=torch.double,
+        many_body=SiteATM(kernel) if site else kernel,
+    ).te.double()
+    runner = compile_ff4(model, backend="eager")
+    forward = runner.compiled_blocks["atm"]
+    vjp = runner._get_vjp_blocks()["atm"]
+    for sizes in ([3, 1, 2, 5], [6, 4]):
+        batch = layout(sizes)
+        order = torch.randperm(batch["ai"].numel())
+        batch["ai"], batch["aj"] = batch["aj"][order], batch["ai"][order]
+        n = sum(sizes)
+        batch["z"] = torch.randint(1, 10, (n,))
+        args = (
+            torch.randn(n, 3, dtype=torch.double) * 5,
+            torch.rand(n, dtype=torch.double) * 3 + 1,
+            torch.rand(n, dtype=torch.double) + 0.1,
+        )
+        args = tuple(x.requires_grad_() for x in args)
+        indices = tuple(
+            batch[k] for k in ("z", "ai", "aj", "atom_dimer", "atom_local", "slots")
+        )
+        energy = model._many_body_ev(batch, *args)
+        expected = (energy, *torch.autograd.grad(energy.sum(), args, create_graph=True))
+        torch.testing.assert_close(forward(*args, *indices), energy)
+        actual = vjp(*args, *indices)
+        torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-13)
+        weights = [torch.randn_like(x) for x in expected]
+
+        def backward(outputs):
+            loss = sum((x * y).sum() for x, y in zip(outputs, weights))
+            inputs = args + ((model.disp_raw,) if site else ())
+            return torch.autograd.grad(loss, inputs)
+
+        torch.testing.assert_close(
+            backward(actual), backward(expected), rtol=1e-9, atol=1e-13
+        )
+
+
+def layout(sizes):
+    group = torch.repeat_interleave(torch.arange(len(sizes)), torch.tensor(sizes))
+    packed = dimer_layout(group, len(sizes))
+    return dict(packed, atom_dimer=group, ai=packed["pol_k"], aj=packed["pol_l"])
+
+
+def triangle(linear=False):
+    tip = [12, 0, 0] if linear else [3, math.sqrt(27), 0]
+    xyz = torch.tensor([[0, 0, 0], [6, 0, 0], tip], dtype=torch.double)
+    alpha = torch.tensor([4, 6, 8], dtype=torch.double)
+    eta = torch.tensor([0.3, 0.4, 0.5], dtype=torch.double)
+    return xyz, alpha, eta
+
+
+def test_atm_exact_sign_damping_and_padding():
+    xyz, alpha, eta = triangle()
+    w = 4 * eta / 3
+    c9 = 1.5 * alpha.prod() * w.prod() * w.sum()
+    c9 /= math.prod(w[i] + w[j] for i, j in combinations(range(3), 2))
+
+    def damp(r):
+        x = 1.5 * r
+        return 1 - math.exp(-x) * sum(x**k / math.factorial(k) for k in range(7))
+
+    expected = torch.stack(
+        [
+            c9 * 1.375 * (damp(6) / 6**3) ** 3,
+            c9 * -2 * (damp(6) / 6**3) ** 2 * damp(12) / 12**3,
+            c9 * 0,
+        ]
+    )
+    model = AtomicATM(beta=1.5, cutoff=10)
+    actual = model(
+        torch.cat([xyz, triangle(True)[0], xyz[:2]]),
+        alpha.repeat(3)[:8],
+        eta.repeat(3)[:8],
+        layout([3, 3, 2]),
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-16)
+
+
+@pytest.mark.parametrize("kind", [AtomicATM, AngularDispersion])
+def test_atomic_invariants_and_gradients(kind):
+    model = kind().double()
+    if isinstance(model, AngularDispersion):
+        with torch.no_grad():
+            model.weight.fill_(0.01)
+    xyz, alpha, eta = triangle()
+    xyz[1, 1] = 0.7
+    args = tuple(t.requires_grad_() for t in (xyz, alpha, eta))
+    batch = layout([3])
+
+    def fn(*values):
+        return model(*values, batch)
+
+    assert torch.autograd.gradcheck(fn, args, atol=1e-10)
+    assert torch.autograd.gradgradcheck(fn, args, atol=1e-9)
+    ref = fn(*args)
+    assert ref.abs().item() > 1e-10
+    perm = [1, 2, 0]
+    torch.testing.assert_close(
+        fn(xyz[perm].roll(1, 1) + 2, alpha[perm], eta[perm]), ref
+    )
+    for n in [1, 2]:
+        val = model(xyz[:n], alpha[:n], eta[:n], layout([n]))
+        torch.testing.assert_close(val, torch.zeros_like(val), atol=1e-15, rtol=0)
+    far = xyz.detach().clone()
+    far[2] += 20 * ANG2BOHR
+    assert fn(far, alpha, eta).abs().item() < 1e-15
+
+
+def test_pair_subtracted_oscillator_limit():
+    xyz, a, eta = triangle()
+
+    def shift(t):
+        return oscillator_energy(xyz, a, eta, coupling=t)
+
+    def cubic(t):
+        return (shift(t) - shift(-t)) / (2 * t**3)
+
+    expected = AtomicATM()(xyz, a, eta, layout([3]))[0]
+    torch.testing.assert_close(
+        (4 * cubic(0.2) - cubic(0.4)) / 3, expected, rtol=2e-5, atol=1e-12
+    )
+    torch.testing.assert_close(
+        oscillator_energy(xyz[:2], a[:2], eta[:2]),
+        eta.new_zeros(()),
+        atol=1e-14,
+        rtol=0,
+    )
+    assert torch.autograd.gradcheck(
+        oscillator_energy, tuple(x.requires_grad_() for x in (xyz, a, eta)), atol=2e-9
+    )
+    with pytest.raises(ValueError, match="unstable"):
+        oscillator_energy(xyz, a * 1000, eta)
+
+
+@pytest.mark.parametrize("kind", [AtomicATM, AngularDispersion, SiteATM])
+def test_ff5_total_only_and_force_pullback(kind):
+    torch.manual_seed(42)
+    model = FF5FullEnergy(
+        head_seed=43,
+        kernel_mode="exact",
+        physics_dtype=torch.double,
+        trunk_dtype=torch.double,
+    )
+    z = torch.tensor([8, 1, 1, 8, 1, 1]).repeat(2)
+    r = (
+        torch.tensor(
+            [
+                [0, 0, 0],
+                [0.96, 0, 0],
+                [-0.24, 0.93, 0],
+                [2.9, 0.1, 0],
+                [3.86, 0.1, 0],
+                [2.66, 1.03, 0],
+            ],
+            dtype=torch.double,
+        )
+        .repeat(2, 1)
+        .requires_grad_()
+    )
+    batch, mask, _ = continuous_dimer_batch(
+        z, r, torch.full((2, 2), 3), torch.zeros((2, 2))
+    )
+    before = model(batch)
+    sap = model.forward_sapt(batch, mask)[1]["pred"]
+    model.te.many_body = kind().double()
+    if kind is AngularDispersion:
+        with torch.no_grad():
+            model.te.many_body.weight.fill_(0.05)
+    out = model(batch, exact_2nd_order=True)
+    assert out["energy_mbd"].abs().min() > 0
+    torch.testing.assert_close(out["energy"] - before["energy"], out["energy_mbd"])
+    torch.testing.assert_close(model.forward_sapt(batch, mask)[1]["pred"], sap)
+    force = -torch.autograd.grad(out["energy"].sum(), r, create_graph=True)[0]
+    runner = compile_ff4(model.te, backend="eager")
+    assert runner._can_compile_te_2nd(batch, False)
+    actual = runner.forward_te_and_forces(batch)
+    torch.testing.assert_close(actual["energy"], out["energy"])
+    torch.testing.assert_close(actual["forces"], force)
+    if kind is SiteATM:
+        raw = model.te.disp_raw
+        response = torch.autograd.grad(out["energy_mbd"].sum(), raw, retain_graph=True)[
+            0
+        ]
+        assert response[:2].abs().min() > 0 and response[2] == 0
+        torch.testing.assert_close(
+            torch.autograd.grad(
+                actual["forces"].square().sum(), raw, retain_graph=True
+            )[0],
+            torch.autograd.grad(force.square().sum(), raw, retain_graph=True)[0],
+        )
+    bias = model.te.prop_head[-1].bias
+    torch.testing.assert_close(
+        torch.autograd.grad(actual["forces"].square().sum(), bias)[0],
+        torch.autograd.grad(force.square().sum(), bias)[0],
+    )
+
+
+def test_dense_matches_independent_atomic_triples():
+    # Multiple triangles sharing edges, including a partially switched edge.
+    xyz, alpha, eta = triangle()
+    xyz = torch.cat([xyz, torch.tensor([[4, 3, 16], [2, -1, 3]], dtype=xyz.dtype)])
+    alpha, eta = alpha.repeat(2)[:5], eta.repeat(2)[:5]
+    model = AtomicATM()
+    total = model(xyz, alpha, eta, layout([5]))
+    expected = sum(
+        model(xyz[idx], alpha[idx], eta[idx], layout([3]))
+        for idx in map(list, combinations(range(5), 3))
+    )
+    torch.testing.assert_close(total, expected, rtol=1e-11, atol=1e-16)
+    restored = AtomicATM(beta=1.2, cutoff=None)
+    restored.load_state_dict(model.state_dict())
+    torch.testing.assert_close(restored(xyz, alpha, eta, layout([5])), total)
+
+
+def test_angular_matches_explicit_neighbor_sum():
+    xyz, alpha, eta = triangle()
+    xyz[0, 0] += 0.6
+    model = AngularDispersion().double()
+    actual = model.features(xyz, alpha, eta, layout([3]))[0]
+    expected = torch.zeros_like(actual)
+    for i, j, k in [(0, 1, 2), (1, 2, 0), (2, 0, 1)]:
+        v, u = xyz[j] - xyz[i], xyz[k] - xyz[i]
+        cos = v @ u / (v.norm() * u.norm())
+        legendre = torch.stack([cos.new_ones(()), cos, (3 * cos**2 - 1) / 2])
+        scale = alpha.prod() * eta[i] / 3
+        for r in (v.norm(), u.norm()):
+            radial = torch.special.gammainc(r.new_tensor(7), model.beta * r) / r**3
+            scale = (
+                scale
+                * radial
+                * torch.exp(-0.5 * ((r / ANG2BOHR - model.centers) / 1.5) ** 2)
+            )
+        expected += scale[:, None] * legendre
+    torch.testing.assert_close(actual, expected, atol=1e-16, rtol=1e-11)
+
+
+def test_bound_interactions_and_molecular_trimer_subtraction():
+    """With site responses fixed, two-partner and three-partner terms differ."""
+    model = AtomicATM()
+    xyz, alpha, eta = triangle()
+    xyz = torch.cat((xyz, xyz + torch.tensor([0.0, 0.0, 2.0])))
+    alpha, eta = alpha.repeat(2), eta.repeat(2)
+    a, b, c = [0, 3], [1, 4], [2, 5]
+
+    def energy(ids):
+        return model(xyz[ids], alpha[ids], eta[ids], layout([len(ids)]))[0]
+
+    ab = energy(a + b) - energy(a) - energy(b)
+    assert abs(ab.item()) > 1e-10
+    abc = (
+        energy(a + b + c)
+        - energy(a + b)
+        - energy(a + c)
+        - energy(b + c)
+        + energy(a)
+        + energy(b)
+        + energy(c)
+    )
+    cross = sum(energy([i, j, k]) for i in a for j in b for k in c)
+    assert abs(cross.item()) > 1e-10
+    torch.testing.assert_close(abc, cross, rtol=1e-11, atol=1e-16)
