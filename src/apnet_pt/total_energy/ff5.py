@@ -172,6 +172,14 @@ class FF4WaveI(nn.Module):
 
 
 class FF5FullEnergy(FF4WaveI):
-    """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention."""
+    """Wave I physics and delayed readout with 4.5 Å Spin-S + QK attention.
+
+    Pass ``pair_residual=True`` to add a shared, zero-initialized local
+    correction. Total energy includes all unordered pairs within 4.5 Å;
+    SAPT includes only cross-fragment pairs. The learned induction correction
+    is separate from the analytical polarization and charge-transfer terms.
+    Both routes expose ``pair_residual_components_kcal`` in elst, exch, ind,
+    disp order. The per-theory ``energy_phi`` remains exclusive to TE.
+    """
 
     backbone = "spin2_attn"

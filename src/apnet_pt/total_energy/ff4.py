@@ -65,6 +65,7 @@ from ..ff2.so3lr_backbone import (SO3LRFeatureTrunk, degree_blocks,
 from ..ff2.so3lr_trunk import SO3LRTrunk
 from .models import (EV_PER_KCAL, ElementShift, check_model_inputs,
                      group_index, per_structure)
+from .pair_residual import PairResidual
 
 BOHR2ANG = 1.0 / ANG2BOHR
 TOPO_CLASSES = ("1-2", "1-3", "1-4", "1-5+/inter")
@@ -909,6 +910,7 @@ class FF4FullEnergy(nn.Module):
         phi_hidden: int = 128,
         phi_layers: int = 2,
         use_phi: bool = True,
+        pair_residual: bool = False,
         use_shift: bool = True,
         trunk_dtype: torch.dtype = torch.float32,
         physics_dtype: torch.dtype = torch.float64,
@@ -1129,6 +1131,11 @@ class FF4FullEnergy(nn.Module):
             self.phi = None
         self.shift: ElementShift | None = (
             ElementShift(self.groups) if (self.use_shift and self.groups) else None
+        )
+        if pair_residual and self.r_cut_topo < PairResidual.cutoff:
+            raise ValueError("pair residual needs a neighbor radius of at least 4.5 Å")
+        self.pair_residual = (
+            PairResidual(n_feat).to(trunk_dtype) if pair_residual else None
         )
 
     @classmethod
@@ -2367,6 +2374,26 @@ class FF4FullEnergy(nn.Module):
             "spd_fallbacks": n_spd_fb,
         }
 
+    def _near_residual(self, batch: dict, phys: dict) -> Tensor:
+        idx = phys["topo_pair_idx"]
+        at = phys["atoms"]
+        return self.pair_residual(
+            batch["R"], phys["h"], phys["q"], at["mu"], at["th"],
+            batch["ai"][idx], batch["aj"][idx],
+        ).to(self.physics_dtype)
+
+    @staticmethod
+    def _residual_terms(
+        pairs: Tensor, pdim: Tensor, components: Tensor,
+    ) -> dict[str, Tensor]:
+        """Preserve the raw analytical and phi energies for attribution."""
+        sums = torch.zeros_like(components).index_add(0, pdim, pairs)
+        return {
+            "pair_residual_kcal": pairs,
+            "pair_residual_components_kcal": sums,
+            "energy_pair_residual": sums.to(torch.float64).sum(1) * EV_PER_KCAL,
+        }
+
     def forward(
         self,
         batch: dict,
@@ -2375,7 +2402,12 @@ class FF4FullEnergy(nn.Module):
         exact_2nd_order: bool | None = None,
         _blocks: dict | None = None,
     ) -> dict:
-        """Total-energy contract forward: returns ``{"energy": (n,) float64 eV, ...}``."""
+        """Return total eV and corrected components in kcal/mol.
+
+        With ``pair_residual=True``, ``energy_pair_residual`` is added alongside
+        ``energy_physics``, ``energy_phi`` and ``energy_shift``. Pair corrections
+        follow ``topo_pair_idx`` order. Analytical physics stays separately available.
+        """
         check_model_inputs(batch)
         phys = self.forward_physics(
             batch,
@@ -2384,6 +2416,15 @@ class FF4FullEnergy(nn.Module):
             _blocks=_blocks,
         )
         e_total = phys["physics_ev"]
+        components = phys["components_kcal"]
+        extra = {}
+        if self.pair_residual is not None:
+            extra = self._residual_terms(
+                self._near_residual(batch, phys),
+                batch["pair_dimer"][phys["topo_pair_idx"]], components,
+            )
+            e_total = e_total + extra["energy_pair_residual"]
+            components = components + extra["pair_residual_components_kcal"]
         e_phi = torch.zeros_like(e_total)
         e_shift = torch.zeros_like(e_total)
         has_grp = ("group_idx" in batch) or ("group" in batch)
@@ -2408,7 +2449,8 @@ class FF4FullEnergy(nn.Module):
             "energy_physics": phys["physics_ev"],
             "energy_phi": e_phi,
             "energy_shift": e_shift,
-            "components_kcal": phys["components_kcal"],
+            "components_kcal": components,
+            **extra,
             "nlh_kcal": phys["nlh_kcal"],
             "dipole_eA": phys["dipole_eA"],
             "q": phys["q"],
@@ -2511,7 +2553,17 @@ class FF4FullEnergy(nn.Module):
             0, adim, phys["q"] * (~is_b).to(torch.float64)
         )
         pred = torch.stack([elst_ab, exch_ab, ind_ab, disp_ab], dim=1)
+        extra = {}
+        if self.pair_residual is not None:
+            idx = phys["topo_pair_idx"]
+            pairs = self._near_residual(batch, phys) * cross_f[idx]
+            correction = torch.zeros_like(pred).index_add(0, pdim[idx], pairs)
+            extra["pair_residual_components_kcal"] = correction
+            pred = pred + correction
+            # The learned induction residual is neither analytical CT nor pol.
+            elst_ab, exch_ab, ind_ab, disp_ab = pred.unbind(1)
         return {
+            **extra,
             "pred": pred,
             "elst": elst_ab,
             "exch": exch_ab,
@@ -3279,6 +3331,23 @@ class CompiledFF4(nn.Module):
                 cot_h_phi = torch.zeros_like(h)
                 cot_q_phi = torch.zeros_like(q)
 
+            extra = {}
+            if m.pair_residual is not None:
+                def _pair_fn(pos, features, charges, mu, th):
+                    pairs = m.pair_residual(
+                        pos, features, charges, mu, th, i[near_idx], j[near_idx],
+                    ).to(pd)
+                    return pairs.to(torch.float64).sum() * EV_PER_KCAL, pairs
+
+                pair_grads, (_, pair_delta) = torch.func.grad_and_value(
+                    _pair_fn, argnums=(0, 1, 2, 3, 4), has_aux=True
+                )(R, h, q, at["mu"], at["th"])
+                direct, gh, gq, gmu, gth = pair_grads
+                cot_h_phi = cot_h_phi + gh
+                cot_q_phi = cot_q_phi + gq
+                cot_at["mu"] = cot_at["mu"] + gmu
+                cot_at["th"] = cot_at["th"] + gth
+
             if m.shift is not None and g_atom is not None:
                 e_shift = per_structure(batch, m.shift.shift[g_atom, z])
             else:
@@ -3346,6 +3415,11 @@ class CompiledFF4(nn.Module):
         physics_ev = physics_kcal.to(torch.float64) * EV_PER_KCAL
         e_total = physics_ev + e_phi + e_shift
         forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + cot_R_td_total.to(pd))
+        if m.pair_residual is not None:
+            extra = m._residual_terms(pair_delta, pdim[near_idx], components_kcal)
+            components_kcal = components_kcal + extra["pair_residual_components_kcal"]
+            e_total = e_total + extra["energy_pair_residual"]
+            forces = forces - direct.to(forces.dtype)
 
         d_atom = (
             q.to(torch.float64)[:, None] * R.to(torch.float64)
@@ -3358,6 +3432,7 @@ class CompiledFF4(nn.Module):
         return {
             "energy": e_total,
             "forces": forces,
+            **extra,
             "energy_physics": physics_ev,
             "energy_phi": e_phi,
             "energy_shift": e_shift,

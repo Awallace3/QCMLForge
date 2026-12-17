@@ -1,0 +1,62 @@
+"""Shared short-range residual for FF5 energy and SAPT supervision."""
+
+import torch
+from torch import Tensor, nn
+
+from ..ff1.trunk import GaussianRBF
+
+
+class PairResidual(nn.Module):
+    """Predict additive elst, exch, ind and disp in kcal/mol per unordered pair.
+
+    Only shared (pre-fork) properties enter the network, so the correction is
+    identical on the TE and SAPT routes even after the property heads diverge.
+    No monomer labels, theory index or fragment-specific features are used.
+    """
+
+    cutoff = 4.5
+    switch_on = 3.8
+
+    def __init__(self, n_feat: int) -> None:
+        super().__init__()
+        self.project = nn.Linear(n_feat, 32)
+        self.rbf = GaussianRBF(16, self.cutoff)
+        self.net = nn.Sequential(
+            nn.Linear(2 * (32 + 3) + 16, 64),
+            nn.SiLU(),
+            nn.Linear(64, 64),
+            nn.SiLU(),
+            nn.Linear(64, 4),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(
+        self,
+        pos: Tensor,
+        h: Tensor,
+        q: Tensor,
+        mu: Tensor,
+        th: Tensor,
+        i: Tensor,
+        j: Tensor,
+    ) -> Tensor:
+        """Return one four-vector per near pair, with positions in Å."""
+        diff = pos[j] - pos[i]
+        r = diff.norm(dim=-1)
+        unit = (diff / r.clamp_min(1e-8)[:, None]).to(h.dtype)
+        nodes = torch.cat((self.project(h), q.to(h.dtype)[:, None]), dim=-1)
+
+        def endpoint(index: Tensor, axis: Tensor) -> Tensor:
+            dip = (mu[index].to(h.dtype) * axis).sum(-1, keepdim=True)
+            quad = (th[index].to(h.dtype) * axis[:, None, :]).sum(-1)
+            axial = (quad * axis).sum(-1, keepdim=True)
+            return torch.cat((nodes[index], dip, axial), dim=-1)
+
+        a, b = endpoint(i, unit), endpoint(j, -unit)
+        # Squared differences avoid the cusp of |a-b| in force training.
+        inputs = torch.cat((a + b, (a - b).square(), self.rbf(r.to(h.dtype))), -1)
+        # Evaluate from the zero end to avoid cancellation close to cutoff.
+        t = ((self.cutoff - r) / (self.cutoff - self.switch_on)).clamp(0, 1)
+        switch = t.pow(3) * (10 + t * (6 * t - 15))
+        return self.net(inputs) * switch.to(h.dtype)[:, None]
