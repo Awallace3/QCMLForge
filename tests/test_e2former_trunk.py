@@ -1,5 +1,6 @@
 """Check the node expansion against the unfactorized Cartesian edge product."""
 
+import pytest
 import torch
 from apnet_pt.ff2.e2former_trunk import E2FormerTrunk
 from apnet_pt.ff2.trunk import real_sph
@@ -39,9 +40,10 @@ def test_racah_translation_and_double_backward():
     torch.testing.assert_close(derivatives(actual), derivatives(direct))
 
 
-def test_o3_gate_and_cutoff():
+@pytest.mark.parametrize("role", [False, True])
+def test_o3_gate_and_cutoff(role):
     torch.manual_seed(3)
-    model = E2FormerTrunk().double()
+    model = E2FormerTrunk(role=role).double()
     z = torch.tensor([1, 6, 7, 8])
     i, j = torch.triu_indices(4, 4, 1)
     r = torch.randn(4, 3, dtype=torch.double)
@@ -66,3 +68,29 @@ def test_o3_gate_and_cutoff():
         for _ in range(3):
             loss = torch.autograd.grad(loss, p, create_graph=True)[0][1, 0]
             assert loss == 0
+
+
+def test_role_routing_is_local_and_differentiable():
+    torch.manual_seed(42)
+    model = E2FormerTrunk(role=True).double()
+    z = torch.tensor([6, 6, 1, 8])
+    r = torch.tensor(
+        [[0.0, 0, 0], [6.0, 0, 0], [1.0, 0, 0], [7.0, 0, 0]], dtype=torch.double
+    )
+    i = torch.tensor([0, 1])
+    j = torch.tensor([2, 3])
+
+    def scalar(pos):
+        return model.forward_undirected(z, pos, i, j)[0].square().sum()
+
+    forces = torch.compile(torch.func.grad(scalar), backend="eager", fullgraph=True)(r)
+    forces.square().sum().backward()
+    for p in model.router.parameters():
+        assert torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+    features = model.init_node_features(z)
+    weights = r.new_ones((2, 32))
+    routed = model.router(features, z, i, j, weights)
+    assert not torch.allclose(routed[0], routed[1])
+    torch.testing.assert_close(
+        routed[0], model.router(features, z, i[:1], j[:1], weights[:1])[0]
+    )

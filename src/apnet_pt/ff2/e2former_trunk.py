@@ -85,13 +85,37 @@ class _Attention(nn.Module):
         return s + ds, torch.cat((a[:, :3] * g1, a[:, 3:] * g2), 1)
 
 
+class _RoleRouter(nn.Module):
+    """Soft light/polar role embeddings from species and radial context.
+
+    A weak H/C prior is overridable by local chemistry. FF4 does not supply
+    site charges before the trunk, so ionic environments must be inferred;
+    neither fragment labels nor downstream charges enter the router.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.neighbor = nn.Linear(128, 32, bias=False)
+        self.score = nn.Sequential(nn.Linear(160, 32), nn.SiLU(), nn.Linear(32, 1))
+        self.roles = nn.Parameter(torch.empty(2, 128))
+        nn.init.normal_(self.roles, std=0.1)
+
+    def forward(self, s, z, i, j, weights):
+        neighbor = self.neighbor(s)
+        context = torch.zeros_like(neighbor).index_add(0, i, neighbor[j] * weights)
+        logits = self.score(torch.cat((s, context), 1))
+        light = ((z == 1) | (z == 6)).to(s.dtype)[:, None]
+        polar = torch.sigmoid(logits + 1 - 2 * light)
+        return s + (1 - polar) * self.roles[0] + polar * self.roles[1]
+
+
 class E2FormerTrunk(nn.Module):
     """Three node-centric attention layers with the FF4 feature interface."""
 
     num_features = 128
     degrees = (1, 2, 3, 4)
 
-    def __init__(self, cutoff: float = 4.5):
+    def __init__(self, cutoff: float = 4.5, *, role: bool = False):
         super().__init__()
         if cutoff <= 0:
             raise ValueError("cutoff must be positive")
@@ -107,6 +131,8 @@ class E2FormerTrunk(nn.Module):
         self.readout = nn.Linear(8, 1, bias=False)
         self.extra = nn.Linear(128, 2)
         self.radial_gate = nn.Linear(32, 2, bias=False)
+        # Keep all shared parameter draws and base checkpoint keys identical.
+        self.router = _RoleRouter() if role else None
 
     def operators(self, r: Tensor) -> tuple[Tensor, Tensor]:
         """Pack node polynomials once for all layers, never per edge."""
@@ -180,6 +206,8 @@ class E2FormerTrunk(nn.Module):
         if edge_gate is not None:
             cut = cut * edge_gate
         radial = torch.exp(-10 * (d[:, None] - self.centers).square())
+        if self.router is not None:
+            s = self.router(s, z, i, j, radial * cut[:, None])
         # A common origin cancels exactly, including on inter-monomer edges.
         operators = self.operators((R - R.mean(0)) * (2 / self.cutoff))
         a = s.new_zeros((s.shape[0], 8, 8))

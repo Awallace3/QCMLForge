@@ -1143,7 +1143,7 @@ class FF4FullEnergy(nn.Module):
         """Build a trainable G2-compatible trunk and fresh heads, with no checkpoint.
 
         ``backbone`` selects ``hybrid`` or ``hybrid_depthwise`` (3 Å local)
-        or ``so3krates``, ``e2former_l2``, ``spin2``, ``spin2_attn``,
+        or ``so3krates``, ``e2former_l2``, ``e2former_l2_role``, ``spin2``, ``spin2_attn``,
         ``spin3``, ``spin3_attn``, ``spin4``
         (three layers). All use the topology radius.
         ``group_size`` sets the hybrid's short-edge channel block width.
@@ -1161,10 +1161,10 @@ class FF4FullEnergy(nn.Module):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
             trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
-        elif backbone == "e2former_l2":
+        elif backbone in ("e2former_l2", "e2former_l2_role"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
-            trunk = E2FormerTrunk(cutoff)
+            trunk = E2FormerTrunk(cutoff, role=backbone.endswith("_role"))
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
