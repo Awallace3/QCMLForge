@@ -785,7 +785,8 @@ def test_compiled_ff4_modular_blocks_dynamic_shapes_match_eager():
             assert torch.allclose(gc, ge, atol=5e-4, rtol=1e-4), f"compiled 2nd-order grad mismatch {k}: max={(gc - ge).abs().max()}"
         if idx == 0:
             n_graphs_2nd = counters["stats"]["unique_graphs"]
-            assert n_graphs_2nd == 9
+            # Nine physics/trunk graphs plus geometry forward and its pullback.
+            assert n_graphs_2nd == 11
         else:
             assert counters["stats"]["unique_graphs"] == n_graphs_2nd
 
