@@ -8,6 +8,7 @@ import torch
 
 from apnet_pt.ff1.trunk import ANG2BOHR
 from apnet_pt.ff2.batching import dimer_layout
+from apnet_pt.ff2.kernels import safe_unit
 from apnet_pt.total_energy import FF5FullEnergy, compile_ff4, continuous_dimer_batch
 from apnet_pt.total_energy.dispersion import (
     AngularDispersion,
@@ -15,6 +16,55 @@ from apnet_pt.total_energy.dispersion import (
     SiteATM,
     oscillator_energy,
 )
+from apnet_pt.total_energy.ff4 import BOHR2ANG, smooth_switch
+
+
+@pytest.mark.parametrize("screen", ["none", "topo"])
+def test_compiled_geometry_force_loss(screen):
+    """Compare the force pullback and its backward to ordinary autograd."""
+    torch.manual_seed(316)
+    model = FF5FullEnergy(
+        head_seed=43, physics_dtype=torch.double, elst_screen=screen
+    ).te.double()
+    runner = compile_ff4(model, backend="eager")
+    forward = runner.compiled_blocks["geometry"]
+    backward = runner._get_vjp_blocks()["geometry"]
+    screens = [
+        (model.screen_elst_logits, "elst"),
+        (model.screen_exch_logits, "exch"),
+        (model.screen_ct_logits, "ct"),
+        (model.screen_pol_logits, "pol_field"),
+    ]
+    for size in (5, 7):
+        xyz = (3 * torch.randn(size, 3, dtype=torch.double)).requires_grad_()
+        i, j = torch.triu_indices(size, size, offset=1)
+        near = torch.arange(1, len(i), 2)
+        probs = torch.randn(len(near), 4, dtype=xyz.dtype).softmax(-1).requires_grad_()
+        r, unit = safe_unit(xyz[j] - xyz[i])
+        ang = r * BOHR2ANG
+        switch = smooth_switch(ang[near], model.r_on_topo, model.r_cut_topo)
+        expected = (r, unit, ang) + tuple(
+            torch.ones_like(r)
+            if kind == "elst" and screen == "none"
+            else model._apply_screen(
+                near, switch, probs, logits, len(i), r.dtype, kind=kind
+            )
+            for logits, kind in screens
+        )
+        args = xyz, probs, i, j, near
+        torch.testing.assert_close(forward(*args), expected)
+        cot = tuple(torch.randn_like(t, requires_grad=True) for t in expected)
+        objective = sum((a * b).sum() for a, b in zip(expected, cot))
+        reference = torch.autograd.grad(objective, (xyz, probs), create_graph=True)
+        actual = backward(*args, *cot)
+        torch.testing.assert_close(actual, reference)
+        inputs = (xyz, probs, *(p for p, _ in screens if p.requires_grad), *cot)
+
+        def outer(grads):
+            loss = sum(g.square().sum() for g in grads)
+            return torch.autograd.grad(loss, inputs, allow_unused=True)
+
+        torch.testing.assert_close(outer(actual), outer(reference))
 
 
 @pytest.mark.parametrize("site", [False, True])

@@ -1460,6 +1460,31 @@ class FF4FullEnergy(nn.Module):
             (near_idx,), s_near
         )
 
+    def _block_geometry(
+        self, xyz: Tensor, probs: Tensor, i: Tensor, j: Tensor, near: Tensor
+    ) -> tuple[Tensor, ...]:
+        """Shared pair geometry (bohr and Å) and topology screens for force training."""
+        r, unit = K.safe_unit(xyz[j] - xyz[i])
+        ang = r * BOHR2ANG
+        switch = smooth_switch(ang[near], self.r_on_topo, self.r_cut_topo)
+
+        def screen(logits, kind):
+            return self._apply_screen(
+                near, switch, probs, logits, i.shape[0], r.dtype, kind=kind
+            )
+
+        elst = (
+            screen(self.screen_elst_logits, "elst")
+            if self.elst_screen == "topo"
+            else torch.ones_like(r)
+        )
+        return (
+            r, unit, ang, elst,
+            screen(self.screen_exch_logits, "exch"),
+            screen(self.screen_ct_logits, "ct"),
+            screen(self.screen_pol_logits, "pol_field"),
+        )
+
     @staticmethod
     def _ensure_slots(batch: dict, n_struct: int) -> tuple[Tensor, Tensor]:
         if "slots" in batch and "atom_local" in batch:
@@ -2795,6 +2820,7 @@ class CompiledFF4(nn.Module):
             "topo_adapter": _wrap_dynamic_block(
                 model._block_topo_adapter_props, **options
             ),
+            "geometry": _wrap_dynamic_block(model._block_geometry, **options),
             "elst": _wrap_dynamic_block(model._block_elst, **options),
             "elst_point": _wrap_dynamic_block(model._block_elst_point, **options),
             "sr": _wrap_dynamic_block(model._block_sr, **options),
@@ -3052,6 +3078,17 @@ class CompiledFF4(nn.Module):
             self._vjp_blocks["bond_topo_vjp"] = _wrap_dynamic_block(
                 _bond_topo_vjp, dim1_args=(6,), **opts
             )
+
+        def _geometry_vjp(xyz, probs, i, j, near, *cotangents):
+            # Recompute distances instead of retaining the eager VJP tape across
+            # electrostatics, short-range terms and polarization.
+            def geometry(x, p):
+                return m._block_geometry(x, p, i, j, near)
+
+            _, pullback = torch.func.vjp(geometry, xyz, probs)
+            return pullback(cotangents)
+
+        self._vjp_blocks["geometry"] = _wrap_dynamic_block(_geometry_vjp, **opts)
         if "atm" in self.compiled_blocks:
             self._vjp_blocks["atm"] = _compile_atm(m, True, opts)
         return self._vjp_blocks
@@ -3193,30 +3230,10 @@ class CompiledFF4(nn.Module):
             topo_elst = m.elst_screen == "topo"
             x_split = m._point_split_threshold()
 
-            def _geom_screen(Rb_in, tp_in):
-                r_b_, rhat_ = K.safe_unit(Rb_in[j] - Rb_in[i])
-                r_ang_ = r_b_ * BOHR2ANG
-                fsw = smooth_switch(r_ang_[near_idx], m.r_on_topo, m.r_cut_topo).to(pd)
-                se = (
-                    m._apply_screen(
-                        near_idx, fsw, tp_in, m.screen_elst_logits, n_pairs, pd, kind="elst"
-                    )
-                    if topo_elst
-                    else r_b_.new_ones(n_pairs)
-                )
-                sx = m._apply_screen(
-                    near_idx, fsw, tp_in, m.screen_exch_logits, n_pairs, pd, kind="exch"
-                )
-                sc = m._apply_screen(
-                    near_idx, fsw, tp_in, m.screen_ct_logits, n_pairs, pd, kind="ct"
-                )
-                gp = m._apply_screen(
-                    near_idx, fsw, tp_in, m.screen_pol_logits, n_pairs, pd, kind="pol_field"
-                )
-                return r_b_, rhat_, r_ang_, se, sx, sc, gp
-
-            gs_out, gs_vjp = torch.func.vjp(_geom_screen, R_b, topo_probs_near)
-            r_b, rhat, r_ang, s_elst, s_exch, s_ct, g_pol = gs_out
+            geometry_args = R_b, topo_probs_near, i, j, near_idx
+            r_b, rhat, r_ang, s_elst, s_exch, s_ct, g_pol = fwd["geometry"](
+                *geometry_args
+            )
 
             cot_at = {k: torch.zeros_like(at[k]) for k in _ATOM_PROP_KEYS}
 
@@ -3372,8 +3389,8 @@ class CompiledFF4(nn.Module):
                 cot_at[k] = cot_at[k] + g
 
             # 4. Pair geometry + screening pullback
-            cot_Rb_pair, cot_tp = gs_vjp(
-                (cot_rb, cot_rh, cot_ra, cot_se, cot_sx, cot_sc, cot_gp)
+            cot_Rb_pair, cot_tp = vjp["geometry"](
+                *geometry_args, cot_rb, cot_rh, cot_ra, cot_se, cot_sx, cot_sc, cot_gp
             )
 
             # 5. Per-theory phi residual + element shift
