@@ -653,6 +653,7 @@ class GlobalQEqLayer(nn.Module):
         flow_cap: float = 1.5,
         signed_eta: bool = False,
         signed_eta_tau: float = 0.02,
+        formal_classes: bool = False,
         max_z: int = elements.MAX_Z,
         bond_dim: int = 0,
     ):
@@ -670,6 +671,9 @@ class GlobalQEqLayer(nn.Module):
             raise ValueError(f"flow_cap must be positive, got {self.flow_cap}")
         self.signed_eta = bool(signed_eta)
         self.signed_eta_tau = float(signed_eta_tau)
+        if formal_classes and prior != "topo_bond_flow":
+            raise ValueError("formal_classes requires topo_bond_flow")
+        self.formal_classes = formal_classes
         if self.signed_eta_tau <= 0.0:
             raise ValueError(f"signed_eta_tau must be positive, got {self.signed_eta_tau}")
         if self.signed_eta and self.eta_log_cap is None:
@@ -809,6 +813,12 @@ class GlobalQEqLayer(nn.Module):
                 z.shape[0], h, edge_i, edge_j, edge_rbf, edge_gate
             )
             q_formal = self.chi0(z_idx).squeeze(-1).double() + dchi
+            if self.formal_classes:
+                # Latent integer states, not a rounding operation on partial
+                # charges. The separate continuous antisymmetric flow is intact.
+                levels = torch.arange(-2, 3, device=h.device, dtype=q_formal.dtype)
+                logits = -2.0 * (q_formal[:, None] - levels).square()
+                q_formal = (logits.softmax(-1) * levels).sum(-1)
             q_unc = q_flow + q_formal
             if self.signed_eta:
                 return self._equilibrate_signed(
@@ -904,6 +914,7 @@ class FF4FullEnergy(nn.Module):
         qeq_flow_cap: float = 1.5,
         qeq_signed_eta: bool = False,
         qeq_signed_eta_tau: float = 0.02,
+        qeq_formal_classes: bool = False,
         use_charge_embed: bool = True,
         freeze_trunk: bool = False,
         elst_screen: str = "none",
@@ -916,6 +927,7 @@ class FF4FullEnergy(nn.Module):
         use_disp: bool = True,
         sr_shell: bool = False,
         transverse_invariants: bool = False,
+        transverse_decay: bool = False,
         alpha_anisotropy: bool = False,
         pol_field: str = "net_multipole",
         learnable_a_pol_field: bool = True,
@@ -924,6 +936,7 @@ class FF4FullEnergy(nn.Module):
         phi_layers: int = 2,
         use_phi: bool = True,
         pair_residual: bool = False,
+        pair_bond: bool = False,
         pair_angular: bool = False,
         pair_angular_inner: tuple[float, float] | None = None,
         use_shift: bool = True,
@@ -936,6 +949,12 @@ class FF4FullEnergy(nn.Module):
     ):
         super().__init__()
         self.double_helix = isinstance(so3lr_trunk, DoubleHelixTrunk)
+        if pair_bond and not (
+            pair_residual and self.double_helix and so3lr_trunk.return_bonds
+            and topo_mode == "trunk_head"
+        ):
+            raise ValueError("pair_bond needs DH bond outputs, trunk_head and pair_residual")
+        self.pair_bond = pair_bond
         bond_dim = 0
         if self.double_helix and so3lr_trunk.unified:
             if topo_mode != "trunk_head" or qeq_prior != "topo_bond_flow":
@@ -984,6 +1003,9 @@ class FF4FullEnergy(nn.Module):
         self.many_body: nn.Module | None = None
         self.sr_shell = bool(sr_shell)
         self.transverse_invariants = bool(transverse_invariants)
+        if transverse_decay and transverse_invariants:
+            raise ValueError("choose either transverse amplitude or decay")
+        self.transverse_decay = transverse_decay
         self.alpha_anisotropy = bool(alpha_anisotropy)
         self.pol_field = str(pol_field)
         self.learnable_a_pol_field = bool(learnable_a_pol_field)
@@ -1048,6 +1070,7 @@ class FF4FullEnergy(nn.Module):
             bond_dim=bond_dim,
             signed_eta=qeq_signed_eta,
             signed_eta_tau=qeq_signed_eta_tau,
+            formal_classes=qeq_formal_classes,
         ).to(trunk_dtype)
         self._local_q = self.qeq.prior in ("so3lr_q_local", "topo_bond_flow")
         self._use_q_so3lr = self.qeq.prior in ("so3lr_q", "so3lr_q_local")
@@ -1164,7 +1187,8 @@ class FF4FullEnergy(nn.Module):
         if pair_residual and self.r_cut_topo < PairResidual.cutoff:
             raise ValueError("pair residual needs a neighbor radius of at least 4.5 Å")
         self.pair_residual = (
-            PairResidual(n_feat, angular=pair_angular, inner=pair_angular_inner).to(trunk_dtype)
+            PairResidual(n_feat, angular=pair_angular, inner=pair_angular_inner,
+                         bond_dim=so3lr_trunk.bond_dim if pair_bond else 0).to(trunk_dtype)
             if pair_residual else None
         )
 
@@ -1196,7 +1220,11 @@ class FF4FullEnergy(nn.Module):
         elif backbone in ("dh_trunk", "dh_unified"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
-            trunk = DoubleHelixTrunk(cutoff, unified=backbone == "dh_unified")
+            trunk = DoubleHelixTrunk(
+                cutoff, unified=backbone == "dh_unified",
+                return_bonds=kwargs.get("pair_bond", False),
+                repeat_last=kwargs.pop("helix_recurrent", False),
+            )
         elif backbone == "so3krates":
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
@@ -1699,6 +1727,8 @@ class FF4FullEnergy(nn.Module):
         prop_head: Callable[[Tensor], Tensor] | None = None,
         bond: Tensor | None = None,
     ) -> tuple[Tensor, ...]:
+        if bond is not None and not self.so3lr_trunk.unified:
+            bond = None
         td, pd = self.trunk_dtype, self.physics_dtype
         U_ev, T_ev = ev_cartesian(ev, self.so3lr_trunk.degrees)
         w_msg_vec = self._msg_weights_vec(td)
@@ -1838,6 +1868,14 @@ class FF4FullEnergy(nn.Module):
             pre_j, b_j, d_j, c_j = xi_j[:, 0], xi_j[:, 1], xi_j[:, 3], xi_j[:, 4]
             B_ij = B[i] * torch.exp(b_i)
             B_ji = B[j] * torch.exp(b_j)
+            if self.transverse_decay:
+                # Symmetric bounded modulation of the shared exchange/CT range.
+                twist = physics.transverse_invariants(
+                    rhat, vi[:, :, 1], ti[..., 1], vj[:, :, 1], tj[..., 1]
+                )
+                db = (twist.tanh() * self.kappa_ex_raw.tanh().to(pd)).sum(-1)
+                scale = torch.exp(0.1 * db.tanh())
+                B_ij, B_ji = B_ij * scale, B_ji * scale
             if self.transverse_invariants:
                 omega = physics.transverse_invariants(
                     rhat, vi[:, :, 2], ti[..., 2], vj[:, :, 2], tj[..., 2]
@@ -2400,6 +2438,7 @@ class FF4FullEnergy(nn.Module):
 
         return {
             "R_b": R_b,
+            "bond": bonds[0] if self.pair_bond else None,
             "x": x,
             "ev": ev,
             "h": h,
@@ -2460,6 +2499,7 @@ class FF4FullEnergy(nn.Module):
         return self.pair_residual(
             batch["R"], phys["h"], phys["q"], at["mu"], at["th"],
             batch["ai"][idx], batch["aj"][idx],
+            phys["bond"] if self.pair_bond else None,
         ).to(self.physics_dtype)
 
     @staticmethod
@@ -3538,16 +3578,19 @@ class CompiledFF4(nn.Module):
                 cot_q_phi = torch.zeros_like(q)
 
             if m.pair_residual is not None:
-                def _pair_fn(pos, features, charges, mu, th):
+                def _pair_fn(pos, features, charges, mu, th, *edge):
                     pairs = m.pair_residual(
-                        pos, features, charges, mu, th, i[near_idx], j[near_idx],
+                        pos, features, charges, mu, th, i[near_idx], j[near_idx], *edge,
                     ).to(pd)
                     return pairs.to(torch.float64).sum() * EV_PER_KCAL, pairs
 
+                pair_args = (R, h, q, at["mu"], at["th"])
+                if m.pair_bond:
+                    pair_args = (*pair_args, bonds[0])
                 pair_grads, (_, pair_delta) = torch.func.grad_and_value(
-                    _pair_fn, argnums=(0, 1, 2, 3, 4), has_aux=True
-                )(R, h, q, at["mu"], at["th"])
-                direct, gh, gq, gmu, gth = pair_grads
+                    _pair_fn, argnums=tuple(range(len(pair_args))), has_aux=True
+                )(*pair_args)
+                direct, gh, gq, gmu, gth, *edge_grad = pair_grads
                 cot_h_phi = cot_h_phi + gh
                 cot_q_phi = cot_q_phi + gq
                 cot_at["mu"] = cot_at["mu"] + gmu
@@ -3589,6 +3632,8 @@ class CompiledFF4(nn.Module):
                     cot_h_phi, cot_q_phi, cot_tp, *(cot_at[k] for k in _ATOM_PROP_KEYS),
                 )
                 cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap, *cot_bond = tap_grads
+                if m.pair_bond:
+                    cot_bond[0] = cot_bond[0] + edge_grad[0]
                 if use_undir:
                     assert x0_trunk is not None
                     cot_R_td_trunk = vjp["trunk_undir_vjp"](

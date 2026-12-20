@@ -79,19 +79,23 @@ class DoubleHelixTrunk(nn.Module):
 
     Each bond residual carries a C2 envelope, including the initial state.
     Thus adding a zero-weight pair cannot change a neighbor's angular field.
-    ``unified`` exposes the final invariant edge tensor in input pair order.
+    ``unified`` exposes bonds to topology/QEq; ``return_bonds`` can expose
+    them independently for a pair energy. ``repeat_last`` ties updates 3 and 4.
     """
 
     num_features = 128
     bond_dim = 64
     degrees = (1, 2, 3, 4)
 
-    def __init__(self, cutoff: float = 4.5, *, unified: bool = False):
+    def __init__(self, cutoff: float = 4.5, *, unified: bool = False,
+                 return_bonds: bool = False, repeat_last: bool = False):
         super().__init__()
         if cutoff <= 0:
             raise ValueError("cutoff must be positive")
         self.cutoff = cutoff
         self.unified = unified
+        self.return_bonds = unified or return_bonds
+        self.repeat_last = repeat_last
         self.register_buffer("centers", torch.linspace(0, cutoff, 32))
         self.register_buffer(
             "parity", torch.tensor([-1.0] * 3 + [1.0] * 5 + [-1.0] * 7 + [1.0] * 9)
@@ -151,13 +155,15 @@ class DoubleHelixTrunk(nn.Module):
         a = x.new_zeros((x.shape[0], 8, 16))
         for layer in self.layers:
             x, a, e = layer(x, a, e, i, j, y[:, :8], reverse[:, :8], cut[:, None])
+        if self.repeat_last:
+            x, a, e = self.layers[-1](x, a, e, i, j, y[:, :8], reverse[:, :8], cut[:, None])
         inv = torch.cat((x, torch.log1p(a.square().sum(1))), -1)
         g3, g4 = self.high(e).split(1, -1)
         gate = torch.cat((g3.expand(-1, 7), g4.expand(-1, 9)), -1)
         high = _scatter(x.shape[0], i, j, gate * y[:, 8:], gate * reverse[:, 8:])
         ev = torch.cat((self.readout(a).squeeze(-1), high), -1)
         out = self.project(rms_norm(inv)), ev, x.new_zeros(z.shape)
-        return (*out, e) if self.unified else out
+        return (*out, e) if self.return_bonds else out
 
     def forward(
         self, z: Tensor, R: Tensor, edges: Tensor, *args, **kwargs

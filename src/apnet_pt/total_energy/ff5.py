@@ -186,6 +186,11 @@ class FF5FullEnergy(FF4WaveI):
     disp order. The per-theory ``energy_phi`` remains exclusive to TE.
     ``pair_angular=True`` additionally resolves relative rotations around
     the pair axis using transverse multipole contractions in both routes.
+    With a Double Helix backbone, ``pair_bond=True`` augments the shared
+    residual with a zero-start readout of the final bonds; ``helix_recurrent``
+    reuses the final layer for a fourth update. ``qeq_formal_classes`` uses
+    soft integer states for the pre-flow charge prior. ``transverse_decay``
+    modulates the exchange and charge-transfer range rather than amplitude.
     ``pair_angular_inner=(2.0, 2.8)`` for example suppresses only the
     transverse term below 2 Å and switches it fully on by 2.8 Å.
     """

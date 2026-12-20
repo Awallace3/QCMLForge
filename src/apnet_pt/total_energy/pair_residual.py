@@ -19,6 +19,8 @@ class PairResidual(nn.Module):
     quadrupole orientations. The new branch starts at exactly zero.
     Optional ``inner=(start, end)`` in Å switches only that branch on
     smoothly from zero at start to full strength at end.
+    ``bond_dim`` enables a zero-initialized correction from invariant
+    undirected bond states in the same order as ``i, j``.
     """
 
     cutoff = 4.5
@@ -27,6 +29,7 @@ class PairResidual(nn.Module):
     def __init__(
         self, n_feat: int, *, angular: bool = False,
         inner: tuple[float, float] | None = None,
+        bond_dim: int = 0,
     ) -> None:
         super().__init__()
         if inner is not None:
@@ -50,6 +53,11 @@ class PairResidual(nn.Module):
         if self.angular is not None:
             nn.init.zeros_(self.angular.weight)
             nn.init.zeros_(self.angular.bias)
+        self.bond = None
+        if bond_dim:
+            self.bond = nn.Sequential(nn.Linear(bond_dim, 64), nn.SiLU(), nn.Linear(64, 4))
+            nn.init.zeros_(self.bond[-1].weight)
+            nn.init.zeros_(self.bond[-1].bias)
 
     def forward(
         self,
@@ -60,6 +68,7 @@ class PairResidual(nn.Module):
         th: Tensor,
         i: Tensor,
         j: Tensor,
+        bond: Tensor | None = None,
     ) -> Tensor:
         """Return one four-vector per near pair, with positions in Å."""
         diff = pos[j] - pos[i]
@@ -80,9 +89,16 @@ class PairResidual(nn.Module):
         t = ((self.cutoff - r) / (self.cutoff - self.switch_on)).clamp(0, 1)
         switch = t.pow(3) * (10 + t * (6 * t - 15))
         if self.angular is None:
-            return self.net(inputs) * switch.to(h.dtype)[:, None]
-
-        hidden = self.net[:-1](inputs)
+            delta = self.net(inputs)
+        else:
+            hidden = self.net[:-1](inputs)
+            delta = self.net[-1](hidden)
+        if self.bond is not None:
+            if bond is None:
+                raise ValueError("missing pair-aligned bond features")
+            delta = delta + self.bond(bond)
+        if self.angular is None:
+            return delta * switch.to(h.dtype)[:, None]
         dip, quad = mu.to(h.dtype), th.to(h.dtype)
         omega = transverse_invariants(unit, dip[i], quad[i], dip[j], quad[j])
         # Bound the contractions smoothly for large ionic multipoles.
@@ -93,4 +109,4 @@ class PairResidual(nn.Module):
             u = ((r - start) / (end - start)).clamp(0, 1)
             gate = u.pow(3) * (10 + u * (6 * u - 15))
             twist = twist * gate.to(h.dtype)[:, None]
-        return (self.net[-1](hidden) + twist) * switch.to(h.dtype)[:, None]
+        return (delta + twist) * switch.to(h.dtype)[:, None]

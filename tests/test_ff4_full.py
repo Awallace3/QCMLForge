@@ -157,13 +157,18 @@ def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
         assert p.grad.abs().sum() > 0, name
 
 
-@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified", "dh_sp_atm", "dh_angular"])
+@pytest.mark.parametrize("arm", [
+    "dh_trunk", "dh_unified", "dh_sp_atm", "dh_angular",
+    "dh_bond", "dh_q4", "dh_x", "dh_recurrent",
+])
 def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     torch.manual_seed(42)
-    sp = arm in ("dh_sp_atm", "dh_angular")
+    sp = arm not in ("dh_trunk", "dh_unified")
     model = FF4FullEnergy.from_scratch(
         "dh_trunk" if sp else arm, pair_residual=sp,
         pair_angular=arm == "dh_angular",
+        pair_bond=arm == "dh_bond", qeq_formal_classes=arm == "dh_q4",
+        transverse_decay=arm == "dh_x", helix_recurrent=arm == "dh_recurrent",
         pair_angular_inner=(2.0, 2.8) if arm == "dh_angular" else None,
         head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
         use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
@@ -177,6 +182,12 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
             model.pair_residual.net[-1].weight.normal_(0, 0.03)
             if arm == "dh_angular":
                 model.pair_residual.angular.weight.normal_(0, 0.03)
+            if arm == "dh_bond":
+                model.pair_residual.bond[-1].weight.normal_(0, 0.03)
+            if arm == "dh_x":
+                model.kappa_ex_raw.fill_(0.3)
+            if arm == "dh_q4":
+                model.qeq.chi_mlp[-1].weight.normal_(0, 0.03)
         # Exercise nonzero electrostatics, bond flow and learned energy gradients.
         for net in (model.phi, model.prop_head, model.qeq.flow_mlp):
             net[-1].weight.normal_(0, 0.03)
@@ -204,6 +215,13 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     torch.testing.assert_close((minus - plus) / (2 * h), (out["forces"] * direction).sum())
     out["forces"].square().mean().backward()
     refs = {name: p.grad for name, p in model.so3lr_trunk.named_parameters()}
+    extra = {
+        "dh_x": model.kappa_ex_raw, "dh_q4": model.qeq.chi0.weight,
+        "dh_bond": model.pair_residual.bond[-1].weight if arm == "dh_bond" else None,
+    }.get(arm)
+    if extra is not None:
+        grad = extra.grad
+        assert grad.abs().sum() > 0
     if arm == "dh_angular":
         angular_grad = model.pair_residual.angular.weight.grad
         assert angular_grad.abs().sum() > 0
@@ -215,6 +233,8 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     for key in ("energy", "forces"):
         torch.testing.assert_close(out[key], got[key], atol=1e-9, rtol=1e-8)
     got["forces"].square().mean().backward()
+    if extra is not None:
+        torch.testing.assert_close(extra.grad, grad, atol=1e-9, rtol=1e-6)
     if arm == "dh_angular":
         torch.testing.assert_close(model.pair_residual.angular.weight.grad, angular_grad)
     for name, p in model.so3lr_trunk.named_parameters():
