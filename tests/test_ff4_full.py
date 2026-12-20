@@ -157,12 +157,13 @@ def test_hybrid_g2_symmetry_forces_and_training_gradients(backbone, group_size):
         assert p.grad.abs().sum() > 0, name
 
 
-@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified", "dh_sp_atm"])
+@pytest.mark.parametrize("arm", ["dh_trunk", "dh_unified", "dh_sp_atm", "dh_angular"])
 def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     torch.manual_seed(42)
-    sp = arm == "dh_sp_atm"
+    sp = arm in ("dh_sp_atm", "dh_angular")
     model = FF4FullEnergy.from_scratch(
         "dh_trunk" if sp else arm, pair_residual=sp,
+        pair_angular=arm == "dh_angular",
         head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
         use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
         physics_dtype=torch.float64, learnable_a_pol_field=True,
@@ -173,6 +174,8 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
 
             model.many_body = SiteATM(AtomicATM(beta=1.2, cutoff=10.0))
             model.pair_residual.net[-1].weight.normal_(0, 0.03)
+            if arm == "dh_angular":
+                model.pair_residual.angular.weight.normal_(0, 0.03)
         # Exercise nonzero electrostatics, bond flow and learned energy gradients.
         for net in (model.phi, model.prop_head, model.qeq.flow_mlp):
             net[-1].weight.normal_(0, 0.03)
@@ -200,6 +203,9 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     torch.testing.assert_close((minus - plus) / (2 * h), (out["forces"] * direction).sum())
     out["forces"].square().mean().backward()
     refs = {name: p.grad for name, p in model.so3lr_trunk.named_parameters()}
+    if arm == "dh_angular":
+        angular_grad = model.pair_residual.angular.weight.grad
+        assert angular_grad.abs().sum() > 0
     model.zero_grad(set_to_none=True)
     torch._dynamo.reset()
     compiled = compile_ff4(model, backend="aot_eager", fullgraph=True)
@@ -208,6 +214,8 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     for key in ("energy", "forces"):
         torch.testing.assert_close(out[key], got[key], atol=1e-9, rtol=1e-8)
     got["forces"].square().mean().backward()
+    if arm == "dh_angular":
+        torch.testing.assert_close(model.pair_residual.angular.weight.grad, angular_grad)
     for name, p in model.so3lr_trunk.named_parameters():
         assert refs[name] is not None and refs[name].abs().sum() > 0, name
         torch.testing.assert_close(refs[name], p.grad, atol=1e-8, rtol=1e-6)

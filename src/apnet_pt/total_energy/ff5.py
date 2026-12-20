@@ -184,6 +184,8 @@ class FF5FullEnergy(FF4WaveI):
     is separate from the analytical polarization and charge-transfer terms.
     Both routes expose ``pair_residual_components_kcal`` in elst, exch, ind,
     disp order. The per-theory ``energy_phi`` remains exclusive to TE.
+    ``pair_angular=True`` additionally resolves relative rotations around
+    the pair axis using transverse multipole contractions in both routes.
     """
 
     backbone = "spin2_attn"

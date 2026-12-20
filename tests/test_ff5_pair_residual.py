@@ -7,7 +7,7 @@ from apnet_pt.total_energy import AtomicATM, FF5FullEnergy, SiteATM, continuous_
 from apnet_pt.total_energy.ff4 import EV_PER_KCAL, compile_ff4
 
 
-def model(enabled=True, dh_atm=False):
+def model(enabled=True, dh_atm=False, angular=False):
     torch.manual_seed(42)
     return FF5FullEnergy(
         groups=["toy"],
@@ -16,6 +16,7 @@ def model(enabled=True, dh_atm=False):
         trunk_dtype=torch.double,
         physics_dtype=torch.double,
         pair_residual=enabled,
+        pair_angular=angular,
         backbone="dh_trunk" if dh_atm else "spin2_attn",
         many_body=SiteATM(AtomicATM(beta=1.2, cutoff=10.0)) if dh_atm else None,
     )
@@ -88,15 +89,42 @@ def test_shared_pairs_and_private_phi(dh_atm):
     assert m.te.pair_residual.net[-1].weight.grad.abs().sum() > 0
 
 
-def test_pair_invariants_and_smooth_cutoff():
-    head = model().te.pair_residual
+def test_transverse_pair_resolves_relative_twist():
+    with pytest.raises(ValueError, match="pair_residual"):
+        model(False, angular=True)
+    head = model(angular=True).te.pair_residual
+    base = model().te.pair_residual
+    pos = torch.tensor([[0., 0., 0.], [3., 0., 0.]], dtype=torch.double)
+    h, q = torch.randn(2, 128).double(), torch.zeros(2).double()
+    mu = torch.tensor([[0., 1., 0.], [0., 1., 0.]], dtype=torch.double)
+    th = torch.zeros(2, 3, 3, dtype=torch.double)
+    i, j = torch.tensor([0]), torch.tensor([1])
+    with torch.no_grad():
+        base.net[-1].weight.normal_()
+        head.load_state_dict(base.state_dict(), strict=False)
+        ref = base(pos, h, q, mu, th, i, j)
+        assert torch.equal(head(pos, h, q, mu, th, i, j), ref)
+        head.angular.bias[0] = 1
+        parallel = head(pos, h, q, mu, th, i, j)
+        mu[1] = mu.new_tensor([0., 0., 1.])
+        assert torch.equal(base(pos, h, q, mu, th, i, j), ref)
+        assert torch.equal(head(pos, h, q, mu, th, i, j), ref)
+        assert parallel[0, 0] > ref[0, 0]
+
+
+@pytest.mark.parametrize("angular", [False, True])
+def test_pair_invariants_and_smooth_cutoff(angular):
+    head = model(angular=angular).te.pair_residual
     with torch.no_grad():
         head.net[-1].weight.normal_(std=0.1)
+        if angular:
+            head.angular.weight.normal_(std=0.1)
     r = torch.tensor([3.0, 4.49999, 4.5, 5.0], dtype=torch.double, requires_grad=True)
     pos = torch.cat([r.new_zeros(1, 3), r[:, None] * r.new_tensor([1, 0, 0])])
     h, q, mu, th = (
         torch.randn(5, *s, dtype=r.dtype) for s in ((128,), (), (3,), (3, 3))
     )
+    th = (th + th.mT) / 2
     i, j = torch.zeros(4, dtype=torch.long), torch.arange(1, 5)
     y = head(pos, h, q, mu, th, i, j)
     u = -torch.linalg.qr(torch.randn(3, 3, dtype=r.dtype))[0]

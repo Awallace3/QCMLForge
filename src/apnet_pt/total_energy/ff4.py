@@ -924,6 +924,7 @@ class FF4FullEnergy(nn.Module):
         phi_layers: int = 2,
         use_phi: bool = True,
         pair_residual: bool = False,
+        pair_angular: bool = False,
         use_shift: bool = True,
         trunk_dtype: torch.dtype = torch.float32,
         physics_dtype: torch.dtype = torch.float64,
@@ -1155,10 +1156,13 @@ class FF4FullEnergy(nn.Module):
         self.shift: ElementShift | None = (
             ElementShift(self.groups) if (self.use_shift and self.groups) else None
         )
+        if pair_angular and not pair_residual:
+            raise ValueError("pair_angular requires pair_residual=True")
         if pair_residual and self.r_cut_topo < PairResidual.cutoff:
             raise ValueError("pair residual needs a neighbor radius of at least 4.5 Å")
         self.pair_residual = (
-            PairResidual(n_feat).to(trunk_dtype) if pair_residual else None
+            PairResidual(n_feat, angular=pair_angular).to(trunk_dtype)
+            if pair_residual else None
         )
 
     @classmethod

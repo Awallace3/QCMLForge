@@ -4,6 +4,7 @@ import torch
 from torch import Tensor, nn
 
 from ..ff1.trunk import GaussianRBF
+from ..ff2.physics import transverse_invariants
 
 
 class PairResidual(nn.Module):
@@ -12,12 +13,16 @@ class PairResidual(nn.Module):
     Only shared (pre-fork) properties enter the network, so the correction is
     identical on the TE and SAPT routes even after the property heads diverge.
     No monomer labels, theory index or fragment-specific features are used.
+
+    With ``angular=True``, the axial hidden state also predicts four
+    coefficients per component for the relative transverse dipole and
+    quadrupole orientations. The new branch starts at exactly zero.
     """
 
     cutoff = 4.5
     switch_on = 3.8
 
-    def __init__(self, n_feat: int) -> None:
+    def __init__(self, n_feat: int, *, angular: bool = False) -> None:
         super().__init__()
         self.project = nn.Linear(n_feat, 32)
         self.rbf = GaussianRBF(16, self.cutoff)
@@ -30,6 +35,10 @@ class PairResidual(nn.Module):
         )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
+        self.angular = nn.Linear(64, 4 * 4) if angular else None
+        if self.angular is not None:
+            nn.init.zeros_(self.angular.weight)
+            nn.init.zeros_(self.angular.bias)
 
     def forward(
         self,
@@ -59,4 +68,13 @@ class PairResidual(nn.Module):
         # Evaluate from the zero end to avoid cancellation close to cutoff.
         t = ((self.cutoff - r) / (self.cutoff - self.switch_on)).clamp(0, 1)
         switch = t.pow(3) * (10 + t * (6 * t - 15))
-        return self.net(inputs) * switch.to(h.dtype)[:, None]
+        if self.angular is None:
+            return self.net(inputs) * switch.to(h.dtype)[:, None]
+
+        hidden = self.net[:-1](inputs)
+        dip, quad = mu.to(h.dtype), th.to(h.dtype)
+        omega = transverse_invariants(unit, dip[i], quad[i], dip[j], quad[j])
+        # Bound the contractions smoothly for large ionic multipoles.
+        coeff = self.angular(hidden).reshape(-1, 4, 4)
+        twist = (coeff * omega.tanh()[:, None, :]).sum(-1)
+        return (self.net[-1](hidden) + twist) * switch.to(h.dtype)[:, None]
