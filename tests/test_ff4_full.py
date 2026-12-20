@@ -164,6 +164,7 @@ def test_double_helix_physics_and_fullgraph_force_vjp(arm):
     model = FF4FullEnergy.from_scratch(
         "dh_trunk" if sp else arm, pair_residual=sp,
         pair_angular=arm == "dh_angular",
+        pair_angular_inner=(2.0, 2.8) if arm == "dh_angular" else None,
         head_seed=43, groups=["toy|PBE0+MBD"], qeq_signed_eta=True,
         use_nlh=True, elst_screen="topo", trunk_dtype=torch.float64,
         physics_dtype=torch.float64, learnable_a_pol_field=True,

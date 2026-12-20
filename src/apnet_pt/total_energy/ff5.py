@@ -186,6 +186,8 @@ class FF5FullEnergy(FF4WaveI):
     disp order. The per-theory ``energy_phi`` remains exclusive to TE.
     ``pair_angular=True`` additionally resolves relative rotations around
     the pair axis using transverse multipole contractions in both routes.
+    ``pair_angular_inner=(2.0, 2.8)`` for example suppresses only the
+    transverse term below 2 Å and switches it fully on by 2.8 Å.
     """
 
     backbone = "spin2_attn"

@@ -17,13 +17,24 @@ class PairResidual(nn.Module):
     With ``angular=True``, the axial hidden state also predicts four
     coefficients per component for the relative transverse dipole and
     quadrupole orientations. The new branch starts at exactly zero.
+    Optional ``inner=(start, end)`` in Å switches only that branch on
+    smoothly from zero at start to full strength at end.
     """
 
     cutoff = 4.5
     switch_on = 3.8
 
-    def __init__(self, n_feat: int, *, angular: bool = False) -> None:
+    def __init__(
+        self, n_feat: int, *, angular: bool = False,
+        inner: tuple[float, float] | None = None,
+    ) -> None:
         super().__init__()
+        if inner is not None:
+            if not angular:
+                raise ValueError("inner switch requires angular=True")
+            if len(inner) != 2 or not 0 <= inner[0] < inner[1] <= self.switch_on:
+                raise ValueError("inner switch must satisfy 0 <= start < end <= 3.8 Å")
+        self.inner = inner
         self.project = nn.Linear(n_feat, 32)
         self.rbf = GaussianRBF(16, self.cutoff)
         self.net = nn.Sequential(
@@ -77,4 +88,9 @@ class PairResidual(nn.Module):
         # Bound the contractions smoothly for large ionic multipoles.
         coeff = self.angular(hidden).reshape(-1, 4, 4)
         twist = (coeff * omega.tanh()[:, None, :]).sum(-1)
+        if self.inner is not None:
+            start, end = self.inner
+            u = ((r - start) / (end - start)).clamp(0, 1)
+            gate = u.pow(3) * (10 + u * (6 * u - 15))
+            twist = twist * gate.to(h.dtype)[:, None]
         return (self.net[-1](hidden) + twist) * switch.to(h.dtype)[:, None]

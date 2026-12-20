@@ -112,6 +112,34 @@ def test_transverse_pair_resolves_relative_twist():
         assert parallel[0, 0] > ref[0, 0]
 
 
+def test_angular_inner_switch_leaves_axial_path_and_two_derivatives_intact():
+    from apnet_pt.total_energy.pair_residual import PairResidual
+
+    for inner in [(-1, 1), (3, 2), (2, 4), (2, 2)]:
+        with pytest.raises(ValueError, match="inner"):
+            PairResidual(5, angular=True, inner=inner)
+    with pytest.raises(ValueError, match="angular"):
+        PairResidual(5, inner=(2, 2.8))
+    head = PairResidual(5, angular=True, inner=(2., 2.8)).double()
+    with torch.no_grad():
+        head.net[-1].bias.fill_(2)
+        head.angular.bias[0] = 1
+    r = torch.tensor([1., 2., 2.4, 2.8, 3.], dtype=torch.double, requires_grad=True)
+    pos = torch.cat([r.new_zeros(1, 3), r[:, None] * r.new_tensor([1, 0, 0])])
+    mu = r.new_tensor([0, 1, 0]).expand(6, -1)
+    y = head(pos, r.new_zeros(6, 5), r.new_zeros(6), mu, r.new_zeros(6, 3, 3),
+             torch.zeros(5, dtype=torch.long), torch.arange(1, 6))
+    torch.testing.assert_close(
+        y[:, 0], 2 + r.new_tensor([0, 0, 0.5, 1, 1]) * r.new_tensor(1.).tanh()
+    )
+    torch.testing.assert_close(y[:, 1:], torch.full_like(y[:, 1:], 2))
+    dy = torch.autograd.grad(y.sum(), r, create_graph=True)[0]
+    ddy = torch.autograd.grad(dy.sum(), r)[0]
+    assert dy[2] > 0
+    assert dy[[1, 3]].abs().max() < 1e-10
+    assert ddy[[1, 3]].abs().max() < 1e-10
+
+
 @pytest.mark.parametrize("angular", [False, True])
 def test_pair_invariants_and_smooth_cutoff(angular):
     head = model(angular=angular).te.pair_residual
