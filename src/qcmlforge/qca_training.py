@@ -23,6 +23,7 @@ in one environment and read in another. Nothing here imports PyTorch, and only
 """
 
 import gc
+import os.path as osp
 import shutil
 import sys
 from collections import Counter
@@ -286,7 +287,7 @@ def _check_not_open(caches: list[Path]) -> None:
     if lmdb_utils is None:
         return
     gc.collect()  # datasets that are already unreachable close themselves
-    in_use = lmdb_utils.open_lmdb_paths() & {str(p.absolute()) for p in caches}
+    in_use = lmdb_utils.open_lmdb_paths() & {osp.abspath(p) for p in caches}
     if in_use:
         raise RuntimeError(
             f"a dataset still has {sorted(in_use)} open; delete the models and "

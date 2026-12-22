@@ -268,8 +268,9 @@ def test_rewriting_an_open_lmdb_is_rejected(dimers, tmp_path):
     df = qt.sapt_dimers(dimers, SPEC)
     train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)
     dataset = _split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)
-    with pytest.raises(RuntimeError, match="open"):
-        qt.write_dimers(df[:2], df[2:3], tmp_path)
+    for root in (tmp_path, tmp_path / ".." / tmp_path.name):
+        with pytest.raises(RuntimeError, match="open"):
+            qt.write_dimers(df[:2], df[2:3], root)
     assert len(pd.read_pickle(train)) == 4
     assert len(dataset) == 6
     del dataset
