@@ -1,0 +1,27 @@
+# QCFractal compute manager template (qcfractalcompute >= 0.59).
+#   qcfractal-compute-manager --config examples/qca/manager.yml
+# Fill in the server block and paths; keep the filled copy out of git (it
+# holds a password).
+cluster: my_workstation          # name shown in the server's manager list
+loglevel: INFO
+logfile: qcfractal-manager.log
+update_frequency: 30.0           # seconds between server heartbeats
+max_idle_time: 900               # exit after 15 min with no claimable tasks; omit to run forever
+base_folder: /path/to/manager_base
+
+server:
+  fractal_uri: http://127.0.0.1:7777
+  username: compute_user         # a user with the "compute" role
+  password: CHANGE_ME
+  verify: false                  # true for a server with a real TLS certificate
+
+executors:
+  local_cpu:
+    type: local                  # "slurm" submits pilot jobs instead (partition, account, walltime, ...)
+    max_workers: 1               # concurrent tasks on this machine
+    cores_per_worker: 8
+    memory_per_worker: 32        # GiB; QCEngine passes it on as psi4's memory
+    scratch_directory: /path/to/fast/scratch   # psi4 DF and SAPT files land here
+    compute_tags: ["*"]          # "*" claims every tag; list tags to restrict, e.g. [my_tag]
+    environments:
+      use_manager_environment: true   # run tasks with this env's psi4/qcmanybody

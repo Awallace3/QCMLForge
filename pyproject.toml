@@ -47,6 +47,7 @@ dirty_template = "{tag}.{ccount}+git.{sha}.dirty"
 testpaths = ["tests"]
 markers = [
     "gpu: tests that run on CUDA; skipped when no CUDA device is available",
+    "qcarchive: end-to-end QCFractal snowflake runs; need examples/qca/environment.yml",
     "mcp: tests requiring the optional MCP server dependency",
     "pretrained_models(*groups): tests requiring downloadable pretrained models",
     "slow: tests with long-running model or integration workloads",
