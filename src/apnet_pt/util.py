@@ -371,7 +371,7 @@ def load_dimer_dataset(
             # Convert frag2 from 1-indexed dimer to 0-indexed monB
             # Subtract nA to shift from dimer indexing to monB indexing,
             # then subtract 1 to convert from 1-indexed to 0-indexed
-            frag2_indices[i] = [int(idx - nA) for idx in frag2_indices[i]]
+            frag2_indices[i] = [int(idx - nA - 1) for idx in frag2_indices[i]]
             # print(f"{frag1_indices[i] = }")
             # print(f"{frag2_indices[i] = }")
 
@@ -602,7 +602,7 @@ def load_monomer_dataset(
             if cartesian_multipoles_in is not None:
                 cartesian_multipoles.append(cartesian_multipoles_in[i])
         except Exception as e:
-            pass
+            print(f"  Skipping monomer {i}: {type(e).__name__}: {e}")
 
     if hirshfeld_props:
         return (
