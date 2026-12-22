@@ -40,6 +40,11 @@ def reads_raw_file(raw_path, split, spec_type):
     return split in Path(raw_path).stem
 
 
+def remaining_rows(max_size, n_loaded):
+    """Rows still to load so that several raw files share one `max_size`."""
+    return None if max_size is None else max(0, max_size - n_loaded)
+
+
 def qcel_inputs_are_split_db(qcel_molecules):
     return (
         qcel_molecules is not None
@@ -1389,7 +1394,7 @@ class ap2_fused_module_dataset(Dataset):
                 print("Loading dimers...")
                 RA, RB, ZA, ZB, TQA, TQB, target = util.load_dimer_dataset(
                     raw_path,
-                    self.MAX_SIZE,
+                    remaining_rows(self.MAX_SIZE, len(RAs)),
                     return_qcel_mols=False,
                     return_qcel_mons=False,
                     columns=["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"],
@@ -1926,7 +1931,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
                     continue
                 RA, RB, ZA, ZB, TQA, TQB, target = util.load_dimer_dataset(
                     raw_path,
-                    self.MAX_SIZE,
+                    remaining_rows(self.MAX_SIZE, len(RAs)),
                     return_qcel_mols=False,
                     return_qcel_mons=False,
                     columns=["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"],

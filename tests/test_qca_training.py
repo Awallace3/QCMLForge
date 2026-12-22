@@ -231,6 +231,66 @@ def test_split_all_reads_both_files(dataset_class, dimers, fsapt, tmp_path):
     assert [size(s) for s in ("all", "train", "test")] == [3, 2, 1]
 
 
+def _split_all_dataset(dataset_class, root, **options):
+    return dataset_class(
+        root=str(root),
+        spec_type="qca",
+        split="all",
+        atom_model=AtomModel().model,
+        skip_compile=True,
+        **options,
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [ap2_fused_module_dataset, ap2_fused_module_dataset_lmdb]
+)
+@pytest.mark.parametrize("max_size, expected", [(1, 1), (5, 5), (100, 6)])
+def test_max_size_spans_both_sapt_files(
+    dataset_class, max_size, expected, dimers, tmp_path
+):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(df[:4], df[4:], tmp_path)
+    dataset = _split_all_dataset(dataset_class, tmp_path, max_size=max_size)
+    assert len(dataset) == expected
+
+
+@pytest.mark.parametrize("max_size, expected", [(1, 1), (10, 10), (100, 12)])
+def test_max_size_spans_both_fsapt_files(max_size, expected, fsapt, tmp_path):
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    dataset = _split_all_dataset(
+        ap3_fused_fsapt_module_dataset_lmdb, tmp_path, max_size=max_size
+    )
+    assert len(dataset) == expected
+
+
+def test_rewriting_an_open_lmdb_is_rejected(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)
+    dataset = _split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)
+    with pytest.raises(RuntimeError, match="open"):
+        qt.write_dimers(df[:2], df[2:3], tmp_path)
+    assert len(pd.read_pickle(train)) == 4
+    assert len(dataset) == 6
+    del dataset
+    qt.write_dimers(df[:2], df[2:3], tmp_path)
+    assert len(_split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)) == 3
+
+
+def test_skipped_monomers_keep_hirshfeld_rows_aligned(monomers, tmp_path):
+    df = qt.mbis_monomers(monomers[1], SPEC)[:4].copy()
+    df["volume ratios"] = [np.full((3, 1), float(i)) for i in range(4)]
+    df["valence widths"] = [np.full((3, 1), 10.0 + i) for i in range(4)]
+    df["molecular_multiplicity"] = [1, 2, 1, 1]  # impossible for water: skipped
+    (path,) = qt.write_monomers(df, tmp_path)
+    molecules, multipoles, charges, ratios, widths = util.load_monomer_dataset(
+        path, hirshfeld_props=True
+    )
+    assert {len(x) for x in (molecules, multipoles, charges, ratios, widths)} == {3}
+    assert [r[0, 0] for r in ratios] == [0.0, 2.0, 3.0]
+    assert [w[0, 0] for w in widths] == [10.0, 12.0, 13.0]
+
+
 def test_rejected_split_keeps_the_old_files(dimers, tmp_path):
     df = qt.sapt_dimers(dimers, SPEC)
     train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)

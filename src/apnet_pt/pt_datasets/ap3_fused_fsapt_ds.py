@@ -32,7 +32,7 @@ from time import time
 from pathlib import Path
 from importlib import resources
 from apnet_pt import constants
-from .ap2_fused_ds import reads_raw_file
+from .ap2_fused_ds import reads_raw_file, remaining_rows
 from .ap3_fused_ds import dimer_fused_data, qcel_inputs_are_split_db
 import json
 
@@ -1224,7 +1224,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 RA, RB, ZA, ZB, TQA, TQB, target, frag1_ind, frag2_ind = (
                     util.load_dimer_dataset(
                         raw_path,
-                        self.MAX_SIZE,
+                        remaining_rows(self.MAX_SIZE, len(RAs)),
                         return_qcel_mols=False,
                         return_qcel_mons=False,
                         return_fragment_indices=True,

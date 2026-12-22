@@ -600,6 +600,7 @@ def load_monomer_dataset(
     monomers = []
     cartesian_multipoles = []
     total_charge = []
+    kept = []
     for i in range(N):
         # try will catch any errors in the data and skip that row
         try:
@@ -609,6 +610,7 @@ def load_monomer_dataset(
             total_charge.append(TQ[i])
             if cartesian_multipoles_in is not None:
                 cartesian_multipoles.append(cartesian_multipoles_in[i])
+            kept.append(i)
         except Exception as e:
             print(f"  Skipping monomer {i}: {type(e).__name__}: {e}")
 
@@ -617,8 +619,8 @@ def load_monomer_dataset(
             monomers,
             cartesian_multipoles,
             total_charge,
-            volume_ratios,
-            valence_widths,
+            volume_ratios[kept],
+            valence_widths[kept],
         )
 
     return monomers, cartesian_multipoles, total_charge

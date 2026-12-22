@@ -22,7 +22,9 @@ in one environment and read in another. Nothing here imports PyTorch, and only
 `fsapt_fragments` needs psi4.
 """
 
+import gc
 import shutil
+import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -273,12 +275,34 @@ def split_by_entry(
     )
 
 
+def _check_not_open(caches: list[Path]) -> None:
+    """Raise if a dataset in this process still has one of `caches` open.
+
+    Deleting an open LMDB directory would leave new datasets reading the old
+    rows. The registry is looked up, not imported, to stay free of PyTorch: if
+    its module was never loaded, nothing is open.
+    """
+    lmdb_utils = sys.modules.get("apnet_pt.lmdb_utils")
+    if lmdb_utils is None:
+        return
+    gc.collect()  # datasets that are already unreachable close themselves
+    in_use = lmdb_utils.open_lmdb_paths() & {str(p.absolute()) for p in caches}
+    if in_use:
+        raise RuntimeError(
+            f"a dataset still has {sorted(in_use)} open; delete the models and "
+            "datasets that use it, or write to another root"
+        )
+
+
 def _write(frames, names, processed, root) -> list[Path]:
     """Write `frames`, dropping the loaders' stale `processed` glob matches."""
-    # Check every frame first, so a rejected split leaves the old files alone.
+    # Do every check first, so a rejected write leaves the old files alone.
     for frame, name in zip(frames, names):
         if frame.empty:
             raise ValueError(f"no rows to write to {name}")
+    folder = Path(root) / "processed"
+    caches = [path for pattern in processed for path in folder.glob(pattern)]
+    _check_not_open(caches)
     raw = Path(root) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     paths = [raw / name for name in names]
@@ -290,8 +314,7 @@ def _write(frames, names, processed, root) -> list[Path]:
         frame.columns = frame.columns.astype(object)
         frame.to_pickle(path)
         print(f"Wrote {len(frame)} rows to {path}")
-    folder = Path(root) / "processed"
-    for stale in [path for pattern in processed for path in folder.glob(pattern)]:
+    for stale in caches:
         if stale.is_dir():
             shutil.rmtree(stale)
         else:
