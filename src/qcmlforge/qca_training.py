@@ -205,6 +205,11 @@ def fsapt_fragments(
         sides = []
         for key, atoms in zip(("fragments_a", "fragments_b"), molecule.fragments):
             side = {name: list(ids) for name, ids in partition.get(key, {}).items()}
+            if "All" in side:
+                raise ValueError(
+                    f"{entry_name!r}: {key} has a fragment named 'All', which "
+                    "psi4 uses for the total rows; rename it"
+                )
             assigned = sorted(i for ids in side.values() for i in ids)
             if assigned != [int(i) + 1 for i in atoms]:
                 raise ValueError(
@@ -270,12 +275,14 @@ def split_by_entry(
 
 def _write(frames, names, processed, root) -> list[Path]:
     """Write `frames`, dropping the loaders' stale `processed` glob matches."""
+    # Check every frame first, so a rejected split leaves the old files alone.
+    for frame, name in zip(frames, names):
+        if frame.empty:
+            raise ValueError(f"no rows to write to {name}")
     raw = Path(root) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     paths = [raw / name for name in names]
     for frame, path in zip(frames, paths):
-        if frame.empty:
-            raise ValueError(f"no rows to write to {path}")
         # pandas 3 pickles its string dtype in a form pandas 2 cannot read, and
         # the training environment may have either, so store plain objects.
         strings = frame.select_dtypes("string").columns
@@ -283,7 +290,8 @@ def _write(frames, names, processed, root) -> list[Path]:
         frame.columns = frame.columns.astype(object)
         frame.to_pickle(path)
         print(f"Wrote {len(frame)} rows to {path}")
-    for stale in (Path(root) / "processed").glob(processed):
+    folder = Path(root) / "processed"
+    for stale in [path for pattern in processed for path in folder.glob(pattern)]:
         if stale.is_dir():
             shutil.rmtree(stale)
         else:
@@ -293,7 +301,7 @@ def _write(frames, names, processed, root) -> list[Path]:
 
 def write_monomers(df: pd.DataFrame, root: str | Path) -> list[Path]:
     """Write `mbis_monomers` output; ``AtomModel.train`` splits it itself."""
-    return _write([df], [MONOMER_FILE], "data_spec_qca_*.pt", root)
+    return _write([df], [MONOMER_FILE], ["data_spec_qca_*.pt"], root)
 
 
 def write_dimers(
@@ -301,7 +309,10 @@ def write_dimers(
 ) -> list[Path]:
     """Write a train/test pair of `sapt_dimers` rows."""
     return _write(
-        [train, test], DIMER_FILES, "dimer_ap2_fused_*_spec_qca_*", root
+        [train, test],
+        DIMER_FILES,
+        ["dimer_ap2_fused*_spec_qca_*", "lmdb_ap2_fused*_spec_qca"],
+        root,
     )
 
 
@@ -310,5 +321,5 @@ def write_fsapt_fragments(
 ) -> list[Path]:
     """Write a train/test pair of `fsapt_fragments` rows."""
     return _write(
-        [train, test], FSAPT_FILES, "lmdb_ap3_fused_fsapt_*_spec_qca", root
+        [train, test], FSAPT_FILES, ["lmdb_ap3_fused_fsapt*_spec_qca"], root
     )

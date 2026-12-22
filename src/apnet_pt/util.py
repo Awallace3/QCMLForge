@@ -169,7 +169,7 @@ def dimerdata_to_qcel(RA, RB, ZA, ZB, aQA, aQB):
     return dimer
 
 
-def monomerdata_to_qcel(R, Z, aQ):
+def monomerdata_to_qcel(R, Z, aQ, multiplicity=1):
     """ML-ready numpy arrays to qcel mol"""
 
     n = R.shape[0]
@@ -178,7 +178,7 @@ def monomerdata_to_qcel(R, Z, aQ):
 
     assert abs(tQ - aQ * n) < 1e-6
 
-    block = f"{tQ} {1}\n"
+    block = f"{tQ} {int(multiplicity)}\n"
     for i in range(n):
         block += f"{constants.z_to_elem[Z[i]]} {R[i, 0]} {R[i, 1]} {R[i, 2]}\n"
 
@@ -536,7 +536,8 @@ def load_monomer_dataset(
     `R` is atomic positions in Angstrom (:class:`~numpy.ndarray` of `float` with shape (`n`,3)).
     `total_charge` are monomer charges (int).
 
-    The columns [`cartesian_multipoles`, `volume_ratios`, and `valence_widths`] are optional.
+    The columns [`cartesian_multipoles`, `volume_ratios`, `valence_widths`, and `molecular_multiplicity`] are optional.
+    `molecular_multiplicity` is the spin multiplicity (int), 1 when the column is absent.
     `cartesian_multipoles` describes atom-centered charges, dipoles, and quadrupoles (:class:`~numpy.ndarray` of `float` with shape (`n`, 10). The ordering convention is [q, u_x, u_y, u_z, Q_xx, Q_xy, Q_xz, Q_yy, Q_yz, Q_zz], all in a.u.)
     `volume_ratios` is the ratio of the volume of the atom-in-molecule to the free atom (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), unitless
     `valence_widths` is the width describing the valence electron density (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), TODO: check units. a.u. ? inverse width?
@@ -581,6 +582,11 @@ def load_monomer_dataset(
     TQ = df[TQ_label].tolist()
     aQ = [TQ[i] / np.sum(Z[i] > 0) for i in range(N)]
 
+    if "molecular_multiplicity" in df.columns:
+        multiplicity = df["molecular_multiplicity"].tolist()
+    else:
+        multiplicity = [1] * N
+
     # cartesian_multipoles_in = df['multipoles_A'].to_numpy()
     if cartesian_multipoles_label is not None:
         cartesian_multipoles_in = df[cartesian_multipoles_label].to_numpy()
@@ -597,7 +603,9 @@ def load_monomer_dataset(
     for i in range(N):
         # try will catch any errors in the data and skip that row
         try:
-            monomers.append(monomerdata_to_qcel(R[i], Z[i], aQ[i]))
+            monomers.append(
+                monomerdata_to_qcel(R[i], Z[i], aQ[i], multiplicity[i])
+            )
             total_charge.append(TQ[i])
             if cartesian_multipoles_in is not None:
                 cartesian_multipoles.append(cartesian_multipoles_in[i])

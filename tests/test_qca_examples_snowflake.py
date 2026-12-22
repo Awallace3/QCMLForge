@@ -214,3 +214,13 @@ def test_fsapt_partition_must_cover_every_atom(frames):
     }
     with pytest.raises(ValueError, match="exactly one fragment"):
         qt.fsapt_fragments(ds, "fisapt0/sto-3g", fragments=partial)
+
+
+def test_fsapt_fragment_name_all_is_rejected(frames):
+    ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
+    named_all = {
+        name: {**parts, "fragments_a": {"All": list(range(1, 10))}}
+        for name, parts in qd.FSAPT_FRAGMENTS.items()
+    }
+    with pytest.raises(ValueError, match="named 'All'"):
+        qt.fsapt_fragments(ds, "fisapt0/sto-3g", fragments=named_all)

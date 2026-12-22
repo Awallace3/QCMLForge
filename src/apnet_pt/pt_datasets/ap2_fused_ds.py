@@ -33,6 +33,13 @@ def spec_type_uses_split_files(spec_type):
     return spec_type in AP2_FUSED_SPLIT_SPEC_TYPES
 
 
+def reads_raw_file(raw_path, split, spec_type):
+    """Whether a split dataset reads `raw_path`; "all" reads both QCA files."""
+    if spec_type == "qca" and split == "all":
+        return True
+    return split in Path(raw_path).stem
+
+
 def qcel_inputs_are_split_db(qcel_molecules):
     return (
         qcel_molecules is not None
@@ -1375,7 +1382,7 @@ class ap2_fused_module_dataset(Dataset):
                 if self.split_db:
                     split_name = self.split_name
                     print(f"{split_name=}")
-                    if self.split not in Path(raw_path).stem:
+                    if not reads_raw_file(raw_path, self.split, self.spec_type):
                         print(f"{self.split} is skipping {raw_path}")
                         continue
                 print(f"raw_path: {raw_path}")
@@ -1666,7 +1673,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         self.lmdb = lmdb
         self.print_level = print_level
         try:
-            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, None]
+            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, "qca", None]
         except Exception:
             print("Currently spec_type must be 1 or 2 for SAPT0/jun-cc-pVDZ")
             raise ValueError
@@ -1913,7 +1920,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
                 targets = targets[: self.MAX_SIZE]
         else:
             for raw_path in self.raw_paths:
-                if self.split_db and self.split not in Path(raw_path).stem:
+                if self.split_db and not reads_raw_file(
+                    raw_path, self.split, self.spec_type
+                ):
                     continue
                 RA, RB, ZA, ZB, TQA, TQB, target = util.load_dimer_dataset(
                     raw_path,

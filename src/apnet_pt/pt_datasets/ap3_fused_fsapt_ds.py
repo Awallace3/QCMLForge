@@ -32,6 +32,7 @@ from time import time
 from pathlib import Path
 from importlib import resources
 from apnet_pt import constants
+from .ap2_fused_ds import reads_raw_file
 from .ap3_fused_ds import dimer_fused_data, qcel_inputs_are_split_db
 import json
 
@@ -1214,7 +1215,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 split_name = ""
                 if self.spec_type in [2, 5, 6, 7, 8, 9, "qca"]:
                     split_name = f"_{self.split}" if self.split != "all" else ""
-                    if self.split not in Path(raw_path).stem:
+                    if not reads_raw_file(raw_path, self.split, self.spec_type):
                         print(f"{self.split} is skipping {raw_path}")
                         continue
 

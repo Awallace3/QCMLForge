@@ -18,6 +18,10 @@ from apnet_pt.AtomPairwiseModels.apnet2_fused import (
     APNet2_AM_Model,
     sum_fragment_pairs,
 )
+from apnet_pt.pt_datasets.ap2_fused_ds import (
+    ap2_fused_module_dataset,
+    ap2_fused_module_dataset_lmdb,
+)
 from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_collate_update,
     ap3_fused_fsapt_module_dataset_lmdb,
@@ -182,6 +186,59 @@ def test_atom_model_trains_from_qca_files(monomers, tmp_path):
     assert any(not torch.equal(b, a) for b, a in zip(before, after))
 
 
+def test_open_shell_monomers_are_kept(tmp_path):
+    methyl = _molecule("0 2\nC 0 0 0\nH 1.08 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0")
+    water = _molecule(f"0 1\n{WATER}")
+    ds = _dataset([("methyl", methyl, _mbis(4)), ("water", water, _mbis(3))])
+    (path,) = qt.write_monomers(qt.mbis_monomers(ds, SPEC), tmp_path)
+    molecules, *_ = util.load_monomer_dataset(path)
+    assert [m.molecular_multiplicity for m in molecules] == [2, 1]
+    model = AtomModel(
+        ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False
+    )
+    assert len(model.dataset) == 2
+
+
+@pytest.mark.parametrize(
+    "dataset_class",
+    [
+        ap2_fused_module_dataset,
+        ap2_fused_module_dataset_lmdb,
+        ap3_fused_fsapt_module_dataset_lmdb,
+    ],
+)
+def test_split_all_reads_both_files(dataset_class, dimers, fsapt, tmp_path):
+    """Also after a rewrite, which must drop the "all" cache."""
+    if dataset_class is ap3_fused_fsapt_module_dataset_lmdb:
+        df, write = fsapt, qt.write_fsapt_fragments
+    else:
+        df, write = qt.sapt_dimers(dimers, SPEC), qt.write_dimers
+
+    def size(split):
+        return len(
+            dataset_class(
+                root=str(tmp_path),
+                spec_type="qca",
+                split=split,
+                atom_model=AtomModel().model,
+                skip_compile=True,
+            )
+        )
+
+    write(df[:4], df[4:6], tmp_path)
+    assert [size(s) for s in ("all", "train", "test")] == [6, 4, 2]
+    write(df[:2], df[2:3], tmp_path)
+    assert [size(s) for s in ("all", "train", "test")] == [3, 2, 1]
+
+
+def test_rejected_split_keeps_the_old_files(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)
+    with pytest.raises(ValueError, match="no rows"):
+        qt.write_dimers(df, df[:0], tmp_path)
+    assert len(pd.read_pickle(train)) == 4
+
+
 def test_ap2_trains_from_qca_files(dimers, tmp_path):
     split = qt.split_by_entry(qt.sapt_dimers(dimers, SPEC), test_fraction=0.34)
     qt.write_dimers(*split, tmp_path)
@@ -250,11 +307,11 @@ def test_ap2_fragment_energies_match_the_pair_table(fsapt, tmp_path):
     and disjoint fragments add up to the dimer."""
     model = _fsapt_model(fsapt, tmp_path)
     data = [model.dataset[1][i] for i in range(len(model.dataset[1]))]
-    batch = ap3_fused_fsapt_collate_update(data)
+    batch = ap3_fused_fsapt_collate_update(data).to(model.device)
     model.model.eval()
     with torch.no_grad():
         outputs = model.model(batch)
-    fragments = sum_fragment_pairs(batch, *outputs[1:4]).numpy()
+    fragments = sum_fragment_pairs(batch, *outputs[1:4]).cpu().numpy()
 
     test_entry = qt.split_by_entry(fsapt, test_fraction=0.25)[1]["entry_name"][0]
     molecule = _dimer(0.1 * int(test_entry.removeprefix("dimer")))
