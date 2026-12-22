@@ -17,6 +17,7 @@ import shutil
 import threading
 
 import numpy as np
+import pandas as pd
 import pytest
 
 pytest.importorskip("qcfractal")
@@ -33,6 +34,7 @@ from qcfractalcompute.config import (  # noqa: E402
 from qcfractalcompute.process_targets import QCFComputeThread  # noqa: E402
 
 from qcmlforge import qca_datasets as qd  # noqa: E402
+from qcmlforge import qca_training as qt  # noqa: E402
 
 pytestmark = [
     pytest.mark.qcarchive,
@@ -48,12 +50,14 @@ def _run_all(client):
     return {
         "dft": qd.dft_singlepoint_example(client, basis="sto-3g"),
         "saptdft": qd.saptdft_singlepoint_example(client, basis="sto-3g"),
+        "mbis": qd.mbis_monomer_example(client, basis="sto-3g"),
+        "fsapt": qd.fsapt_example(client, basis="sto-3g"),
         "manybody": qd.manybody_ie_example(client, basis="sto-3g"),
         "qmmm": qd.qmmm_example(client, basis="sto-3g"),
     }
 
 
-N_WORKERS = 20  # every task at once: 14 records plus 6 manybody children
+N_WORKERS = 20  # 25 records plus 6 manybody children
 CORES_PER_WORKER = max(1, min(4, (os.cpu_count() or 1) // N_WORKERS))
 
 
@@ -98,7 +102,9 @@ def frames(tmp_path_factory):
             for r in client.query_records(status="error")
         ]
         assert not errors, "\n".join(errors)
-        yield _run_all(client)
+        frames = _run_all(client)
+        frames["client"] = client
+        yield frames
     finally:
         manager.stop()
         snowflake.stop()
@@ -139,3 +145,72 @@ def test_qmmm_interaction_energies(frames):
     assert sorted(df.index) == ["benzene_dimer", "water_dimer"]
     assert np.isfinite(df[["cx", "lig", "prot", "ie"]]).all().all()
     assert df.loc["water_dimer", "ie"] < 0
+
+
+def _dataset(frames, name):
+    return frames["client"].get_dataset("singlepoint", name)
+
+
+def test_mbis_training_rows_reproduce_the_scf_dipole(frames):
+    """Charges and dipoles, in the written geometry's frame, rebuild the
+    molecular dipole, so units, frame and atom order all agree. The tolerance
+    covers the MBIS quadrature error of psi4's default grid."""
+    ds = _dataset(frames, "Example: HF MBIS multipoles (monomers)")
+    df = qt.mbis_monomers(ds, "hf/sto-3g MBIS").set_index("entry_name")
+    assert len(df) == len(frames["mbis"]) == 9
+    for name, _, record in ds.iterate_records(status="complete"):
+        row = df.loc[name]
+        multipoles = row["cartesian_multipoles"]
+        positions = row["R"] / qt.BOHR_TO_ANGSTROM
+        dipole = multipoles[:, 0] @ positions + multipoles[:, 1:4].sum(axis=0)
+        np.testing.assert_allclose(dipole, record.properties["scf dipole"], atol=1e-3)
+
+
+def test_sapt_training_rows_match_the_example(frames):
+    ds = _dataset(frames, "Example: SAPT(PBE0) (S22)")
+    df = qt.sapt_dimers(ds, "saptdft_dhf/sto-3g").set_index("entry_name")
+    expected = frames["saptdft"].set_index("entry").loc[df.index]
+    for column, term in {"Elst_aug": "elst", "Disp_aug": "disp"}.items():
+        np.testing.assert_allclose(df[column], expected[term])
+
+
+def test_fsapt_training_rows_sum_to_the_dimer(frames):
+    ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
+    df = qt.fsapt_fragments(ds, "fisapt0/sto-3g")
+    assert df.groupby("entry_name").size().to_dict() == {
+        "ethanol_methylamine": 5,  # 2 x 2 pairs plus All/All
+        "ethanol_water": 3,
+    }
+    dimers = frames["fsapt"].set_index("entry")
+    columns = {
+        "F-Electrostatics": "elst",
+        "F-Exchange": "exch",
+        "F-Induction": "ind",
+        "F-Dispersion": "disp",
+        "F-Total": "total",
+    }
+    for entry, group in df.groupby("entry_name"):
+        pairs = group[group["Frag1"] != "All"]
+        total = group[group["Frag1"] == "All"]
+        for column, term in columns.items():
+            assert pairs[column].sum() == pytest.approx(dimers.loc[entry, term], abs=1e-4)
+            assert total[column].item() == pytest.approx(dimers.loc[entry, term], abs=1e-4)
+
+
+def test_written_files_avoid_the_pandas_3_string_dtype(frames, tmp_path):
+    ds = _dataset(frames, "Example: SAPT(PBE0) (S22)")
+    dimers = qt.sapt_dimers(ds, "saptdft_dhf/sto-3g")
+    for path in qt.write_dimers(*qt.split_by_entry(dimers), tmp_path):
+        df = pd.read_pickle(path)
+        assert df.columns.dtype == object
+        assert df["entry_name"].dtype == object
+
+
+def test_fsapt_partition_must_cover_every_atom(frames):
+    ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
+    partial = {
+        name: {**parts, "fragments_a": {"Methyl": [1, 4, 5, 6]}}
+        for name, parts in qd.FSAPT_FRAGMENTS.items()
+    }
+    with pytest.raises(ValueError, match="exactly one fragment"):
+        qt.fsapt_fragments(ds, "fisapt0/sto-3g", fragments=partial)

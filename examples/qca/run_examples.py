@@ -5,7 +5,7 @@ workers in this process; everything is deleted on exit). STO-3G with
 the default stock-psi4 settings finishes in a minute or two:
 
     python examples/qca/run_examples.py --snowflake --basis sto-3g \
-        dft saptdft manybody qmmm
+        dft saptdft mbis fsapt manybody qmmm
 
 Existing server (QCF_URL, QCF_USERNAME, QCF_PASSWORD in the environment).
 This submits and prints the status table; run the same command again after
@@ -32,6 +32,8 @@ from qcmlforge import qca_datasets as qd
 EXAMPLES = {
     "dft": qd.dft_singlepoint_example,
     "saptdft": qd.saptdft_singlepoint_example,
+    "mbis": qd.mbis_monomer_example,
+    "fsapt": qd.fsapt_example,
     "manybody": qd.manybody_ie_example,
     "qmmm": qd.qmmm_example,
     "cdk2": qd.cdk2_qmmm_example,

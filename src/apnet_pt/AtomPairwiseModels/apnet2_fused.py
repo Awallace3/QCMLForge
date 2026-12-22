@@ -14,6 +14,10 @@ from ..pt_datasets.ap2_fused_ds import (
     ap2_fused_collate_update_no_target,
     qcel_dimer_to_fused_data,
 )
+from ..pt_datasets.ap3_fused_fsapt_ds import (
+    ap3_fused_fsapt_collate_update,
+    ap3_fused_fsapt_module_dataset_lmdb,
+)
 from .. import constants
 from .. import model_io
 from ..training_tracking import (
@@ -135,6 +139,38 @@ class DistanceLayer(nn.Module):
 
 def unwrap_model(model):
     return model.module if isinstance(model, DDP) else model
+
+
+def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
+    """
+    Sum atom-pair energies over each dimer's F-SAPT fragment pair.
+
+    Parameters:
+        batch: Output of ``ap3_fused_fsapt_collate_update``; ``frag1_ind`` and
+            ``frag2_ind`` list each dimer's fragment atoms in batch numbering.
+        E_sr, E_elst_sr, E_elst_lr (torch.Tensor): Per-edge energies returned by
+            ``APNet2_AM_MPNN.forward``.
+
+    Returns:
+        torch.Tensor: ``(ndimer, 4)`` elst, exch, indu, disp energies.
+    """
+    in_frag1 = E_sr.new_zeros(batch.ZA.size(0))
+    in_frag2 = E_sr.new_zeros(batch.ZB.size(0))
+    in_frag1[torch.cat(batch.frag1_ind)] = 1.0
+    in_frag2[torch.cat(batch.frag2_ind)] = 1.0
+    ndimer = batch.total_charge_A.size(0)
+
+    mask_sr = in_frag1[batch.e_ABsr_source] * in_frag2[batch.e_ABsr_target]
+    mask_lr = in_frag1[batch.e_ABlr_source] * in_frag2[batch.e_ABlr_target]
+    components = scatter_sum_compile(
+        E_sr * mask_sr.unsqueeze(-1), batch.dimer_ind, dim_size=ndimer, reduce="add"
+    )
+    elst = scatter_sum_compile(
+        E_elst_sr * mask_sr, batch.dimer_ind, dim_size=ndimer, reduce="add"
+    ) + scatter_sum_compile(
+        E_elst_lr * mask_lr, batch.dimer_ind_lr, dim_size=ndimer, reduce="add"
+    )
+    return torch.cat([components[:, :1] + elst.unsqueeze(-1), components[:, 1:]], dim=1)
 
 
 class APNet2_AM_MPNN(nn.Module):
@@ -719,10 +755,14 @@ class APNet2_AM_Model:
         quadrupole_scale=1.0,
         elst_include_uQ_QQ=False,
         parameter_initialization="pytorch",
+        ds_type="total_component_energies",
     ):
         """
         If pre_trained_model_path is provided, the model will be loaded from
         the path and all other parameters will be ignored except for dataset.
+
+        ds_type="fsapt_energies" loads F-SAPT fragment-pair energies instead of
+        dimer energies, and `train` then fits sums over each fragment pair.
 
         use_GPU will check for a GPU and use it if available unless set to false.
         """
@@ -854,7 +894,14 @@ class APNet2_AM_Model:
         self.atom_model.to(device)
         self.model.to(device)
 
-        ds_split_db = ap2_fused_module_dataset.is_split_db_config(
+        dataset_classes = {
+            "total_component_energies": ap2_fused_module_dataset,
+            "fsapt_energies": ap3_fused_fsapt_module_dataset_lmdb,
+        }
+        if ds_type not in dataset_classes:
+            raise ValueError(f"ds_type must be one of {list(dataset_classes)}")
+        dataset_class = dataset_classes[ds_type]
+        ds_split_db = dataset_class.is_split_db_config(
             self.ds_spec_type, ds_qcel_molecules
         )
         self.dataset = dataset
@@ -863,7 +910,7 @@ class APNet2_AM_Model:
         if not ignore_database_null and self.dataset is None and not ds_split_db:
 
             def setup_ds(fp=ds_force_reprocess):
-                return ap2_fused_module_dataset(
+                return dataset_class(
                     root=ds_root,
                     r_cut=r_cut,
                     r_cut_im=r_cut_im,
@@ -895,7 +942,7 @@ class APNet2_AM_Model:
 
             def setup_ds(fp=ds_force_reprocess):
                 return [
-                    ap2_fused_module_dataset(
+                    dataset_class(
                         root=ds_root,
                         r_cut=r_cut,
                         r_cut_im=r_cut_im,
@@ -914,7 +961,7 @@ class APNet2_AM_Model:
                         qcel_molecules=ds_qcel_molecules[0],
                         energy_labels=ds_energy_labels[0],
                     ),
-                    ap2_fused_module_dataset(
+                    dataset_class(
                         root=ds_root,
                         r_cut=r_cut,
                         r_cut_im=r_cut_im,
@@ -1328,6 +1375,15 @@ units angstrom
     def __cleanup(self):
         dist.destroy_process_group()
 
+    @staticmethod
+    def _component_predictions(batch, outputs):
+        """Predicted and reference components: per dimer, or per fragment pair
+        when the batch carries F-SAPT fragments."""
+        if "frag1_ind" in batch:
+            # F-SAPT labels carry the total as a fifth column.
+            return sum_fragment_pairs(batch, *outputs[1:4]), batch.y[:, :4]
+        return outputs[0].reshape(-1, 4), batch.y
+
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
@@ -1341,13 +1397,12 @@ units angstrom
             # optimizer.zero_grad(set_to_none=True)
             optimizer.zero_grad()
             batch = batch.to(rank_device, non_blocking=True)
-            E_sr_dimer, E_sr, E_elst_sr, E_elst_lr, hAB, hBA = self.model(batch)
-            preds = E_sr_dimer.reshape(-1, 4)
-            comp_errors = preds - batch.y
+            preds, labels = self._component_predictions(batch, self.model(batch))
+            comp_errors = preds - labels
             batch_loss = (
                 torch.mean(torch.square(comp_errors))
                 if (loss_fn is None)
-                else loss_fn(preds, batch.y)
+                else loss_fn(preds, labels)
             )
             batch_loss.backward()
             optimizer.step()
@@ -1374,13 +1429,12 @@ units angstrom
         with torch.no_grad():
             for n, batch in enumerate(dataloader):
                 batch = batch.to(rank_device, non_blocking=True)
-                E_sr_dimer, _, _, _, _, _ = self.model(batch)
-                preds = E_sr_dimer.reshape(-1, 4)
-                comp_errors = preds - batch.y
+                preds, labels = self._component_predictions(batch, self.model(batch))
+                comp_errors = preds - labels
                 batch_loss = (
                     torch.mean(torch.square(comp_errors))
                     if (loss_fn is None)
-                    else loss_fn(preds, batch.y)
+                    else loss_fn(preds, labels)
                 )
                 total_loss += batch_loss.item()
                 comp_errors_t.append(comp_errors.detach().cpu())
@@ -1806,7 +1860,11 @@ units angstrom
 
         # (2) Dataloaders
         # if self.ds_spec_type in [1, 5, 6]:
-        collate_fn = ap2_fused_collate_update
+        collate_fn = (
+            ap3_fused_fsapt_collate_update
+            if isinstance(train_dataset, ap3_fused_fsapt_module_dataset_lmdb)
+            else ap2_fused_collate_update
+        )
         # Give the shuffling sampler its own generator: RandomSampler otherwise
         # reseeds from the global torch RNG each epoch, so anything that draws
         # from it first (e.g. the init policy) also reorders batches.
@@ -2049,6 +2107,13 @@ units angstrom
             test_dataset = self.dataset[test_indices]
             batch_size = train_dataset.training_batch_size
         self.batch_size = batch_size
+        if isinstance(train_dataset, ap3_fused_fsapt_module_dataset_lmdb) and (
+            world_size > 1 or transfer_learning
+        ):
+            raise NotImplementedError(
+                "F-SAPT training supports neither world_size > 1 nor "
+                "transfer_learning=True"
+            )
         print("~~ Training APNet2Model ~~", flush=True)
         print(
             f"    Training on {len(train_dataset)} samples, Testing on {

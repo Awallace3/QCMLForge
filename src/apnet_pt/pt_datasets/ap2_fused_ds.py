@@ -26,7 +26,7 @@ from apnet_pt import constants
 import h5py
 
 
-AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10})
+AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
@@ -1022,11 +1022,12 @@ class ap2_fused_module_dataset(Dataset):
             5. testing small
             6. testing 12k
             7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
+            "qca": train/test files written by qcmlforge.qca_training
             None: assumes that data is passed as qcel_molecules and energy labels
         """
         self.print_level = print_level
         try:
-            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, None]
+            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, "qca", None]
         except Exception:
             print("Currently spec_type must be 1 or 2 for SAPT0/jun-cc-pVDZ")
             raise ValueError
@@ -1174,6 +1175,8 @@ class ap2_fused_module_dataset(Dataset):
                 "225K_saptpbe0-d4_totals_train.pkl",
                 "225K_saptpbe0-d4_totals_test.pkl",
             ]
+        elif self.spec_type == "qca":
+            return ["dimers_qca_train.pkl", "dimers_qca_test.pkl"]
         elif self.spec_type is None:
             os.system(f"touch {self.raw_dir}/tmp.txt")
             return ["tmp.txt"]
@@ -1261,6 +1264,11 @@ class ap2_fused_module_dataset(Dataset):
     def download(self):
         if self.energy_labels and self.qcel_molecules:
             return
+        if self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_dir} is missing {self.raw_file_names}; write them "
+                "with qcmlforge.qca_training"
+            )
 
         print(
             "Downloading Splinter dataset of ~1.6M Dimers. This might take a while..."

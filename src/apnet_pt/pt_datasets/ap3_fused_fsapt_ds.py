@@ -663,7 +663,7 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         )
 
 
-AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8})
+AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8, "qca"})
 
 
 def fsapt_spec_type_uses_split_files(spec_type):
@@ -724,7 +724,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             pre_transform: Optional transform applied before saving processed examples.
             r_cut (float): Short-range cutoff (angstroms) used when building fused data objects.
             r_cut_im (float): Interaction-model cutoff (angstroms) used for long-range/short-range splitting.
-            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, or None) that selects expected raw-file layout.
+            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, "qca", or None) that selects expected raw-file layout.
             max_size (int or None): Optional upper limit on number of processed dimers to store.
             force_reprocess (bool): If true, reinitialize LMDB and force reprocessing on next process() call.
             skip_processed (bool): If true, skip using already-processed LMDB files when loading models from disk.
@@ -768,7 +768,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         self.json = json
         self.print_level = print_level
         try:
-            assert spec_type in [5, 6, 7, 8, None]
+            assert spec_type in [5, 6, 7, 8, "qca", None]
         except Exception:
             print("Currently spec_type must be 5 or None")
             raise ValueError
@@ -971,6 +971,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         - spec_type == 6: "fsapt_train_simple.pkl", "fsapt_test_simple.pkl"
         - spec_type == 7: "fsapt_train_simple_2.pkl", "fsapt_test_simple_2.pkl"
         - spec_type == 8: "90K_fsaptpbe0-d4_fsapt_train.pkl", "90K_fsaptpbe0-d4_fsapt_test.pkl"
+        - spec_type == "qca": the files written by qcmlforge.qca_training
 
         Returns:
             list[str]: Two filenames [train, test] for the current spec_type.
@@ -995,6 +996,8 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 "90K_fsaptpbe0-d4_fsapt_train.pkl",
                 "90K_fsaptpbe0-d4_fsapt_test.pkl",
             ]
+        elif self.spec_type == "qca":
+            return ["fsapt_qca_train.pkl", "fsapt_qca_test.pkl"]
 
     @property
     def processed_file_names(self):
@@ -1058,6 +1061,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         """
         if self.energy_labels and self.qcel_molecules:
             return
+        if self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_dir} is missing {self.raw_file_names}; write them "
+                "with qcmlforge.qca_training"
+            )
         print(self.processed_paths)
         print(self.raw_file_names)
         raise NotImplementedError(
@@ -1204,7 +1212,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         else:
             for raw_path in self.raw_paths:
                 split_name = ""
-                if self.spec_type in [2, 5, 6, 7, 8, 9]:
+                if self.spec_type in [2, 5, 6, 7, 8, 9, "qca"]:
                     split_name = f"_{self.split}" if self.split != "all" else ""
                     if self.split not in Path(raw_path).stem:
                         print(f"{self.split} is skipping {raw_path}")
