@@ -97,6 +97,11 @@ pip install --no-deps -e .
 python -m pytest tests/test_qca_examples_snowflake.py
 ```
 
+## Co-training datasets
+
+For joint total-energy/force and SAPT training, see the
+[memory-mapped dataset and batching example](docs/cotrain-datasets.md).
+
 ## Inference
 ### Pretrained weights
 Pretrained weights are not shipped with the package. They are downloaded from
