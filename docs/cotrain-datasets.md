@@ -55,6 +55,20 @@ After step `k` (counting from 1), each rank has consumed
 with the same settings and use `start_idx=k` to resume. Do not slice or
 reshuffle the input lists before resuming.
 
+## SAPT split from QCArchive
+
+`qcmlforge.qca_training` writes the SAPT side from finished records:
+
+```python
+from qcmlforge import qca_datasets as qd, qca_training as qt
+
+ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
+train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"))
+qt.write_cotrain_dimers(train, test, "sapt")  # sapt/train and sapt/test
+```
+
+`examples/qca/` runs this end to end. There is no writer for the TE side yet.
+
 ## Split format
 
 Each `<root>/<split>/manifest.json` has `format`, `split`, `records` and

@@ -7,6 +7,8 @@ Collect records    Write                    Train
 `sapt_dimers`      `write_dimers`           ``APNet2_AM_Model`` (SAPT terms)
 `fsapt_fragments`  `write_fsapt_fragments`  ``APNet2_AM_Model`` finetuning
                                             (``ds_type="fsapt_energies"``)
+`sapt_dimers`      `write_cotrain_dimers`   ``cotrain.MinimalDimerStore``
+                                            (joint total-energy training)
 =================  =======================  ================================
 
 Collecting takes a qcportal singlepoint dataset and a specification name, and
@@ -15,6 +17,7 @@ collect only part of a large dataset. Writing puts it in
 ``<root>/raw/`` under the file names that ``spec_type="qca"`` reads, with
 ``root`` being the model's ``ds_root``. It also deletes what the loaders cached
 in ``<root>/processed/`` from an earlier version of the same file.
+`write_cotrain_dimers` has its own layout; see its docstring.
 
 Geometries are written in angstrom, multipoles in atomic units and energies in
 kcal/mol. The files hold only NumPy arrays and scalars, so they can be written
@@ -23,6 +26,8 @@ in one environment and read in another. Nothing here imports PyTorch, and only
 """
 
 import gc
+import hashlib
+import json
 import os.path as osp
 import shutil
 import sys
@@ -41,6 +46,8 @@ QUADRUPOLE_COMPONENTS = np.triu_indices(3)  # xx, xy, xz, yy, yz, zz
 MONOMER_FILE = "monomers_qca.pkl"
 DIMER_FILES = ("dimers_qca_train.pkl", "dimers_qca_test.pkl")
 FSAPT_FILES = ("fsapt_qca_train.pkl", "fsapt_qca_test.pkl")
+COTRAIN_FORMAT = "mastiff-classical-store-v1"
+COMPONENT_COLUMNS = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]
 
 
 def _complete_records(ds, specification_name, n_fragments, entry_names):
@@ -347,3 +354,61 @@ def write_fsapt_fragments(
     return _write(
         [train, test], FSAPT_FILES, ["lmdb_ap3_fused_fsapt*_spec_qca"], root
     )
+
+
+def _write_cotrain_split(df: pd.DataFrame, folder: Path) -> Path:
+    """Write one split; its manifest is absent until every array is in place."""
+    natoms = np.array([df["ZA"].map(len), df["ZB"].map(len)], dtype=np.int64).T
+    monomers = [
+        (row[f"Z{label}"], row[f"R{label}"])
+        for row in df[["ZA", "RA", "ZB", "RB"]].to_dict("records")
+        for label in "AB"
+    ]
+    arrays = {
+        "atom_offsets": np.concatenate([[0], natoms.sum(axis=1).cumsum()]),
+        "natoms": natoms,
+        "charges": df[["TQA", "TQB"]].to_numpy(dtype=np.int64),
+        "z": np.concatenate([z for z, _ in monomers]).astype(np.int64),
+        "R": np.concatenate([r for _, r in monomers]).astype(np.float64),
+        "targets": df[COMPONENT_COLUMNS].to_numpy(dtype=np.float64),
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest_path = folder / "manifest.json"
+    manifest_path.unlink(missing_ok=True)
+    files = {}
+    for name, array in arrays.items():
+        # Replace, never overwrite: another process may have the file mapped.
+        path = folder / f"{name}.npy"
+        temporary = folder / f"{name}.npy.tmp"
+        with temporary.open("wb") as stream:
+            np.save(stream, array)
+        with temporary.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        files[name] = {"bytes": temporary.stat().st_size, "sha256": digest}
+        temporary.replace(path)
+    manifest = {
+        "format": COTRAIN_FORMAT,
+        "split": folder.name,
+        "records": len(df),
+        "files": files,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    print(f"Wrote {len(df)} rows to {folder}")
+    return folder
+
+
+def write_cotrain_dimers(
+    train: pd.DataFrame, test: pd.DataFrame, root: str | Path
+) -> list[Path]:
+    """Write a train/test pair of `sapt_dimers` rows for co-training.
+
+    Creates ``<root>/train`` and ``<root>/test``, which
+    ``apnet_pt.pt_datasets.cotrain.MinimalDimerStore(root, split)`` reads. Row
+    ``i`` of a split is row ``i`` of its DataFrame. The format has no column for
+    the total energy, only its four components.
+    """
+    splits = {"train": train, "test": test}
+    for split, df in splits.items():
+        if df.empty:
+            raise ValueError(f"no rows to write to {split}")
+    return [_write_cotrain_split(df, Path(root) / s) for s, df in splits.items()]

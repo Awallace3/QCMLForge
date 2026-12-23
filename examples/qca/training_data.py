@@ -37,7 +37,10 @@ def write_training_files(client, root: str, basis: str | None) -> None:
         dataset("Example: SAPT(PBE0) (S22)"),
         f"saptdft_dhf/{basis or 'aug-cc-pv(d+d)z'}",
     )
-    qt.write_dimers(*qt.split_by_entry(dimers), root)
+    train, test = qt.split_by_entry(dimers)
+    qt.write_dimers(train, test, root)
+    # The same dimers as NumPy files, for joint training with total energies.
+    qt.write_cotrain_dimers(train, test, f"{root}/cotrain")
 
     # Finetuning: one row per fragment pair, partitioned by entry attributes.
     fragments = qt.fsapt_fragments(
@@ -50,7 +53,7 @@ def write_training_files(client, root: str, basis: str | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--root", required=True, help="directory for raw/*.pkl")
+    parser.add_argument("--root", required=True, help="directory for raw/ and cotrain/")
     parser.add_argument("--snowflake", action="store_true")
     parser.add_argument("--basis", help="basis the examples ran with, e.g. sto-3g")
     parser.add_argument("--workers", type=int, default=8)

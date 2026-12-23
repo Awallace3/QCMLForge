@@ -32,6 +32,7 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_collate_update,
     ap3_fused_fsapt_module_dataset_lmdb,
 )
+from apnet_pt.pt_datasets.cotrain import MinimalDimerStore
 from qcmlforge import qca_training as qt
 
 HARTREE = qt.HARTREE_TO_KCALMOL
@@ -415,6 +416,42 @@ def test_ap2_trains_from_qca_files(dimers, tmp_path):
     assert [len(d) for d in model.dataset] == [4, 2]
     np.testing.assert_allclose(model.dataset[0][0].y, [-3.0, 2.0, -1.0, -0.5])
     model.train(n_epochs=1, skip_compile=True, dataloader_num_workers=0)
+
+
+def test_cotrain_dimers_round_trip(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    df["Elst_aug"] = np.arange(6.0)  # tell the rows apart
+    qt.write_cotrain_dimers(df[:4], df[4:], tmp_path)
+    for split, rows in (("train", df[:4]), ("test", df[4:])):
+        store = MinimalDimerStore(tmp_path, split)  # verifies the checksums
+        assert len(store) == len(rows)
+        order = np.arange(len(rows))[::-1]
+        graph, is_b, charge_a, targets, _ = store.batch_continuous_cpu(order)
+        for i, (_, row) in enumerate(rows.iloc[order].iterrows()):
+            atoms = graph["atom_dimer"] == i
+            for label, side in (("A", ~is_b), ("B", is_b)):
+                np.testing.assert_array_equal(graph["z"][atoms & side], row[f"Z{label}"])
+                np.testing.assert_array_equal(graph["R"][atoms & side], row[f"R{label}"])
+            assert charge_a[i] == row["TQA"]
+            assert graph["charge"][i] == row["TQA"] + row["TQB"]
+            np.testing.assert_array_equal(
+                targets[i],
+                row[["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]].astype(float),
+            )
+
+
+def test_rewriting_cotrain_dimers_keeps_open_stores_valid(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_cotrain_dimers(df[:4], df[4:], tmp_path)
+    store = MinimalDimerStore(tmp_path, "train")
+    before = np.array(store.R)
+    with pytest.raises(ValueError, match="no rows"):
+        qt.write_cotrain_dimers(df[:1], df[:0], tmp_path)
+    assert len(MinimalDimerStore(tmp_path, "train")) == 4
+    qt.write_cotrain_dimers(df[4:5], df[5:], tmp_path)
+    np.testing.assert_array_equal(store.R, before)  # still maps the old file
+    assert len(MinimalDimerStore(tmp_path, "train")) == 1
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 def test_rewriting_files_replaces_processed_data(monomers, dimers, fsapt, tmp_path):

@@ -80,6 +80,7 @@ load with `ds_spec_type="qca"`:
 | MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
 | SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
+| SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | your own loop over `MinimalDimerStore` ([docs](../../docs/cotrain-datasets.md)) |
 
 The whole path takes about a minute at STO-3G. Collecting F-SAPT needs psi4
 and training needs PyTorch, so the two scripts run in different environments
@@ -92,6 +93,9 @@ conda activate qcml
 python examples/qca/train_from_qca.py --root data_qca
 ```
 
+`train_from_qca.py` prints one sample and one batch of each PyTorch dataset
+before training on it.
+
 For your own dataset:
 
 ```python
@@ -100,6 +104,27 @@ from qcmlforge import qca_datasets as qd, qca_training as qt
 ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
 train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"), test_fraction=0.1)
 qt.write_dimers(train, test, "data_qca")
+```
+
+The models build their PyTorch dataset from these files when given
+`ds_root="data_qca", ds_spec_type="qca"`. To use the dataset yourself:
+
+```python
+from torch.utils.data import DataLoader
+
+from apnet_pt.AtomModels.ap2_atom_model import AtomModel
+from apnet_pt.pt_datasets.ap2_fused_ds import (
+    ap2_fused_collate_update,
+    ap2_fused_module_dataset,
+)
+
+dataset = ap2_fused_module_dataset(
+    root="data_qca", spec_type="qca", split="train",
+    atom_model=AtomModel().model, skip_compile=True,
+)
+dataset[0].y  # [elst, exch, ind, disp] in kcal/mol
+for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_update):
+    batch.y  # (n_dimers, 4)
 ```
 
 `train_models.py` reads the same files with `--spec_type_am qca` or
