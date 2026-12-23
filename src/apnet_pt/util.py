@@ -236,6 +236,26 @@ def load_bms_dimer(file):
     return dimer, label
 
 
+def _monomer_atom_indices(indices, offset: int, natom: int) -> list[int]:
+    """Convert 1-based dimer atom numbers to 0-based atoms of one monomer.
+
+    The monomer's atoms are ``offset + 1`` to ``offset + natom``. The All/All
+    rows of ``90K_fsaptpbe0-d4_fsapt_*.pkl`` start monomer B one too low and
+    list all of it plus the last atom of A. Exactly that list is read as the
+    whole monomer; any other atom outside the monomer is an error.
+    """
+    atoms = np.asarray(indices, dtype=np.int64) - offset - 1
+    if len(atoms) == natom + 1 and np.array_equal(atoms, np.arange(-1, natom)):
+        atoms = atoms[1:]
+    if len(atoms) == 0 or atoms.min() < 0 or atoms.max() >= natom:
+        raise ValueError(
+            f"fragment atoms {np.asarray(indices).tolist()} are not all in "
+            f"{offset + 1} to {offset + natom}; count them from 1 over the "
+            "whole dimer"
+        )
+    return atoms.tolist()
+
+
 def load_dimer_dataset(
     file,
     max_size=None,
@@ -316,16 +336,14 @@ def load_dimer_dataset(
         N = len(df)
 
         def extract_mol_data(mol):
-            monA, monB = mol.get_fragment(0), mol.get_fragment(1)
+            # Slicing is ~100x faster than get_fragment, which revalidates.
+            geometry = np.asarray(mol.geometry, dtype=np.float32).reshape(-1, 3)
+            geometry = geometry * np.float32(constants.au2ang)
+            numbers = np.asarray(mol.atomic_numbers, dtype=np.int64)
+            A, B = mol.fragments[:2]
+            TQA, TQB = mol.fragment_charges[:2]
+            return geometry[A], geometry[B], numbers[A], numbers[B], TQA, TQB
 
-            RA = torch.tensor(monA.geometry, dtype=torch.float32) * constants.au2ang
-            RB = torch.tensor(monB.geometry, dtype=torch.float32) * constants.au2ang
-            ZA = torch.tensor(monA.atomic_numbers, dtype=torch.int64)
-            ZB = torch.tensor(monB.atomic_numbers, dtype=torch.int64)
-
-            TQA = torch.tensor(monA.molecular_charge, dtype=torch.float32)
-            TQB = torch.tensor(monB.molecular_charge, dtype=torch.float32)
-            return RA.numpy(), RB.numpy(), ZA.numpy(), ZB.numpy(), TQA.item(), TQB.item()
         rows = [extract_mol_data(mol) for mol in df["qcel_molecule"]]
         RA, RB, ZA, ZB, TQA, TQB = zip(*rows) if rows else ([], [], [], [], [], [])
     else:
@@ -367,33 +385,16 @@ def load_dimer_dataset(
 
         return dimers, labels
     if return_fragment_indices:
-        frag1_indices = df["Frag1_indices"].tolist()
-        # frag2_indices are defined in the dimer geometry context (1-indexed),
-        # but we need them in the monomer B context (0-indexed), so subtract
-        # nA (number of atoms in monomer A) + 1 to convert to 0-indexed monB.
-        frag2_indices = df["Frag2_indices"].tolist()
-        for i in range(N):
-            # print(f"\n{i=}")
-            # Convert frag1 from 1-indexed dimer to 0-indexed monA
-            frag1_indices[i] = [int(idx - 1) for idx in frag1_indices[i]]
-            # Get number of atoms in monomer A (NOT the fragment length!)
-            nA = len(ZA[i])
-            # Convert frag2 from 1-indexed dimer to 0-indexed monB
-            # Subtract nA to shift from dimer indexing to monB indexing,
-            # then subtract 1 to convert from 1-indexed to 0-indexed
-            frag2_indices[i] = [int(idx - nA - 1) for idx in frag2_indices[i]]
-            # print(f"{frag1_indices[i] = }")
-            # print(f"{frag2_indices[i] = }")
-
-            assert np.all(np.array(frag1_indices[i]) >= 0), (
-                "Fragment 1 indices are negative after conversion. "
-                "Ensure Frag1_indices in the dataset are 1-indexed dimer coordinates."
-            )
-            assert np.all(np.array(frag2_indices[i]) >= 0), (
-                "Fragment 2 indices are negative after conversion. "
-                "Ensure Frag2_indices in the dataset are 1-indexed dimer coordinates "
-                "with monB atoms starting at index nA+1."
-            )
+        frag1_indices, frag2_indices = [], []
+        for i, (frag1, frag2) in enumerate(
+            zip(df["Frag1_indices"], df["Frag2_indices"])
+        ):
+            nA, nB = len(ZA[i]), len(ZB[i])
+            try:
+                frag1_indices.append(_monomer_atom_indices(frag1, 0, nA))
+                frag2_indices.append(_monomer_atom_indices(frag2, nA, nB))
+            except ValueError as error:
+                raise ValueError(f"{file}, row {i}: {error}") from None
         return RA, RB, ZA, ZB, TQA, TQB, labels, frag1_indices, frag2_indices
     return RA, RB, ZA, ZB, TQA, TQB, labels
 

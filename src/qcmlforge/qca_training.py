@@ -36,6 +36,8 @@ import qcelemental as qcel
 
 HARTREE_TO_KCALMOL = 627.5094737775374
 BOHR_TO_ANGSTROM = qcel.constants.conversion_factor("bohr", "angstrom")
+MIN_CC_SINGLE_BOND = 1.42  # angstrom; aromatic and double bonds are shorter
+FSAPT_SUM_TOLERANCE = 0.01  # kcal/mol
 QUADRUPOLE_COMPONENTS = np.triu_indices(3)  # xx, xy, xz, yy, yz, zz
 
 MONOMER_FILE = "monomers_qca.pkl"
@@ -164,6 +166,78 @@ def sapt_dimers(
     return pd.DataFrame(rows)
 
 
+def functional_group_fragments(molecule) -> dict:
+    """Partition a dimer into functional groups for :func:`fsapt_fragments`.
+
+    Each monomer is cut at its acyclic C-C single bonds, the bonds psi4
+    recommends for F-SAPT. Neighbouring saturated hydrocarbon carbons stay
+    together, so ethylbenzene gives C2H5 and C6H5. Every atom belongs to exactly
+    one fragment, and therefore the fragment pairs add up to the dimer.
+
+    Returns
+    -------
+    dict
+        ``{"fragments_a": {name: atoms}, "fragments_b": {name: atoms}}``, with
+        atoms counted from 1 over the dimer and names such as ``"A1_C6H5"``.
+    """
+    symbols = [str(symbol) for symbol in molecule.symbols]
+    xyz = np.asarray(molecule.geometry, dtype=float).reshape(-1, 3)
+    sides = {}
+    for key, atoms in zip(("fragments_a", "fragments_b"), molecule.fragments):
+        atoms = [int(i) for i in atoms]
+        bonded = {i: set() for i in atoms}
+        if len(atoms) > 1:
+            for i, j in qcel.molutil.guess_connectivity(
+                [symbols[i] for i in atoms], xyz[atoms]
+            ):
+                bonded[atoms[i]].add(atoms[j])
+                bonded[atoms[j]].add(atoms[i])
+        alkyl = {
+            i
+            for i in atoms
+            if symbols[i] == "C"
+            and len(bonded[i]) == 4
+            and all(symbols[j] in "CH" for j in bonded[i])
+        }
+        cuts = [
+            (i, j)
+            for i in atoms
+            for j in bonded[i]
+            if i < j
+            and symbols[i] == symbols[j] == "C"
+            and not {i, j} <= alkyl
+            and np.linalg.norm(xyz[i] - xyz[j]) * BOHR_TO_ANGSTROM > MIN_CC_SINGLE_BOND
+            and j not in _connected(i, bonded, without=j)
+        ]
+        for i, j in cuts:
+            bonded[i].discard(j)
+            bonded[j].discard(i)
+        sides[key], left = {}, set(atoms)
+        while left:
+            group = _connected(min(left), bonded)
+            left -= group
+            counts = Counter(symbols[i] for i in group)
+            formula = "".join(
+                f"{symbol}{counts[symbol] if counts[symbol] > 1 else ''}"
+                for symbol in sorted(counts, key=lambda x: (x != "C", x != "H", x))
+            )
+            name = f"{key[-1].upper()}{len(sides[key]) + 1}_{formula}"
+            sides[key][name] = sorted(i + 1 for i in group)
+    return sides
+
+
+def _connected(start: int, bonded: dict, without: int | None = None) -> set:
+    """Atoms reachable from `start`, ignoring the start-`without` bond."""
+    seen, stack = {start}, [start]
+    while stack:
+        atom = stack.pop()
+        for other in bonded[atom] - seen:
+            if atom != start or other != without:
+                seen.add(other)
+                stack.append(other)
+    return seen
+
+
 def fsapt_fragments(
     ds,
     specification_name: str,
@@ -178,13 +252,20 @@ def fsapt_fragments(
     energies in the record. The partition is applied here, so the same record
     can be split into different fragments without recomputing it.
 
+    Records whose fragment energies do not add up to their SAPT components are
+    skipped and counted. psi4's SAPT(DFT) stores such records when it cannot
+    scale the F-SAPT induction to the dimer value, and some development versions
+    stored them for every dimer. So are records that psi4 cannot partition
+    because an orbital spreads over more than two fragments.
+
     Parameters
     ----------
     fragments
         Partition of each entry: ``{entry_name: {"fragments_a": {name: atoms},
         "fragments_b": {name: atoms}}}``. Atoms count from 1 over the whole
         dimer, and every atom must belong to a fragment. Defaults to these two
-        keys in each entry's ``attributes``.
+        keys in each entry's ``attributes``. :func:`functional_group_fragments`
+        makes them from a geometry.
     include_total
         Add an ``All``/``All`` row with the whole-dimer energies whenever there
         is more than one fragment pair.
@@ -194,6 +275,7 @@ def fsapt_fragments(
     if fragments is None:
         fragments = {entry.name: entry.attributes for entry in ds.iterate_entries(entry_names)}
     rows = []
+    inconsistent, failed = 0, {}
     for entry_name, record in _complete_records(
         ds, specification_name, 2, entry_names
     ):
@@ -221,17 +303,23 @@ def fsapt_fragments(
                 )
             sides.append(side)
         properties["fsapt_ab_size"] = np.ravel(properties["fsapt_ab_size"])
-        table = pd.DataFrame(
-            run_fsapt_analysis(
+        try:
+            energies = run_fsapt_analysis(
                 *sides,
                 atomic_results=SimpleNamespace(
                     molecule=molecule, extras={"extra_properties": properties}
                 ),
                 print_output=False,
             )
-        )
+        except Exception as error:  # psi4 raises plain Exceptions here
+            failed[entry_name] = f"{type(error).__name__}: {error}"
+            continue
+        table = pd.DataFrame(energies)
         is_pair = (table["Frag1"] != "All") & (table["Frag2"] != "All")
         is_total = (table["Frag1"] == "All") & (table["Frag2"] == "All")
+        if not _sums_to_sapt(table[is_total].iloc[0], properties):
+            inconsistent += 1
+            continue
         keep = is_pair | (is_total & (include_total and is_pair.sum() > 1))
         for pair in table[keep].to_dict("records"):
             rows.append(
@@ -252,7 +340,37 @@ def fsapt_fragments(
                     "F-Total": pair["Total"],
                 }
             )
+    if inconsistent:
+        print(
+            f"Skipped {inconsistent} records: fragment energies do not add up "
+            "to the SAPT components"
+        )
+    if failed:
+        entry_name, error = next(iter(failed.items()))
+        message = (
+            f"psi4 could not partition {len(failed)} records, such as "
+            f"{entry_name!r}: {error}"
+        )
+        if not rows:
+            raise ValueError(message)
+        print(f"Skipped: {message}")
     return pd.DataFrame(rows)
+
+
+def _sums_to_sapt(total, properties: dict) -> bool:
+    """Whether psi4's All/All row reproduces the record's SAPT components."""
+    sums = {
+        "elst": total["Elst"],
+        "exch": total["Exch"],
+        "ind": total["IndAB"] + total["IndBA"],
+        "disp": total["Disp"] + total["EDisp"],
+    }
+    return all(
+        abs(energy - properties[f"sapt {term} energy"] * HARTREE_TO_KCALMOL)
+        < FSAPT_SUM_TOLERANCE
+        for term, energy in sums.items()
+        if properties.get(f"sapt {term} energy") is not None
+    )
 
 
 def split_by_entry(
