@@ -26,11 +26,23 @@ from apnet_pt import constants
 import h5py
 
 
-AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10})
+AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
     return spec_type in AP2_FUSED_SPLIT_SPEC_TYPES
+
+
+def reads_raw_file(raw_path, split, spec_type):
+    """Whether a split dataset reads `raw_path`; "all" reads both QCA files."""
+    if spec_type == "qca" and split == "all":
+        return True
+    return split in Path(raw_path).stem
+
+
+def remaining_rows(max_size, n_loaded):
+    """Rows still to load so that several raw files share one `max_size`."""
+    return None if max_size is None else max(0, max_size - n_loaded)
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
@@ -1022,11 +1034,12 @@ class ap2_fused_module_dataset(Dataset):
             5. testing small
             6. testing 12k
             7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
+            "qca": train/test files written by qcmlforge.qca_training
             None: assumes that data is passed as qcel_molecules and energy labels
         """
         self.print_level = print_level
         try:
-            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, None]
+            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, "qca", None]
         except Exception:
             print("Currently spec_type must be 1 or 2 for SAPT0/jun-cc-pVDZ")
             raise ValueError
@@ -1174,6 +1187,8 @@ class ap2_fused_module_dataset(Dataset):
                 "225K_saptpbe0-d4_totals_train.pkl",
                 "225K_saptpbe0-d4_totals_test.pkl",
             ]
+        elif self.spec_type == "qca":
+            return ["dimers_qca_train.pkl", "dimers_qca_test.pkl"]
         elif self.spec_type is None:
             os.system(f"touch {self.raw_dir}/tmp.txt")
             return ["tmp.txt"]
@@ -1261,6 +1276,11 @@ class ap2_fused_module_dataset(Dataset):
     def download(self):
         if self.energy_labels and self.qcel_molecules:
             return
+        if self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_dir} is missing {self.raw_file_names}; write them "
+                "with qcmlforge.qca_training"
+            )
 
         print(
             "Downloading Splinter dataset of ~1.6M Dimers. This might take a while..."
@@ -1367,14 +1387,14 @@ class ap2_fused_module_dataset(Dataset):
                 if self.split_db:
                     split_name = self.split_name
                     print(f"{split_name=}")
-                    if self.split not in Path(raw_path).stem:
+                    if not reads_raw_file(raw_path, self.split, self.spec_type):
                         print(f"{self.split} is skipping {raw_path}")
                         continue
                 print(f"raw_path: {raw_path}")
                 print("Loading dimers...")
                 RA, RB, ZA, ZB, TQA, TQB, target = util.load_dimer_dataset(
                     raw_path,
-                    self.MAX_SIZE,
+                    remaining_rows(self.MAX_SIZE, len(RAs)),
                     return_qcel_mols=False,
                     return_qcel_mons=False,
                     columns=["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"],
@@ -1658,7 +1678,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         self.lmdb = lmdb
         self.print_level = print_level
         try:
-            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, None]
+            assert spec_type in [1, 2, 5, 6, 7, 8, 9, 10, "qca", None]
         except Exception:
             print("Currently spec_type must be 1 or 2 for SAPT0/jun-cc-pVDZ")
             raise ValueError
@@ -1905,11 +1925,13 @@ class ap2_fused_module_dataset_lmdb(Dataset):
                 targets = targets[: self.MAX_SIZE]
         else:
             for raw_path in self.raw_paths:
-                if self.split_db and self.split not in Path(raw_path).stem:
+                if self.split_db and not reads_raw_file(
+                    raw_path, self.split, self.spec_type
+                ):
                     continue
                 RA, RB, ZA, ZB, TQA, TQB, target = util.load_dimer_dataset(
                     raw_path,
-                    self.MAX_SIZE,
+                    remaining_rows(self.MAX_SIZE, len(RAs)),
                     return_qcel_mols=False,
                     return_qcel_mons=False,
                     columns=["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"],

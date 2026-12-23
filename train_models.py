@@ -658,6 +658,13 @@ def train_pairwise_model(
             param_start_std=param_start_std,
         )
     else:
+        # Of the models built here, only APNet2-fused can fit F-SAPT fragments.
+        ds_kwargs = {"ds_type": ds_type} if apnet_model_type == "APNet2-fused" else {}
+        if ds_type == "fsapt_energies":
+            # The F-SAPT LMDB requires chunks of at least one atomic batch.
+            ds_datapoint_storage_n_objects = max(
+                ds_datapoint_storage_n_objects, ds_atomic_batch_size
+            )
         apnet = APNet(
             atom_model_pre_trained_path=am_model_path,
             pre_trained_model_path=pretrained_model,
@@ -679,6 +686,7 @@ def train_pairwise_model(
             ds_datapoint_storage_n_objects=ds_datapoint_storage_n_objects,
             ds_prebatched=True,
             ds_random_seed=random_seed,
+            **ds_kwargs,
         )
     dataset = getattr(apnet, "dataset", None)
     if maybe_skip_training_after_dataset_setup(
@@ -769,6 +777,11 @@ def parse_param_list(param_str):
         return float(param_str)
 
 
+def parse_spec_type(value):
+    """Dataset spec_type: an integer, or "qca" for qcmlforge.qca_training files."""
+    return value if value == "qca" else int(value)
+
+
 def main():
     """
     Parse command-line arguments and run configured model training routines.
@@ -856,15 +869,15 @@ def main():
     )
     args.add_argument(
         "--spec_type_am",
-        type=int,
+        type=parse_spec_type,
         default=3,
-        help="dataset spec_type recommended: (3 for AM)",
+        help="dataset spec_type recommended: (3 for AM; qca for qca_training files)",
     )
     args.add_argument(
         "--spec_type_ap",
-        type=int,
+        type=parse_spec_type,
         default=2,
-        help="dataset spec_type recommended: (2 for AP2)",
+        help="dataset spec_type recommended: (2 for AP2; qca for qca_training files)",
     )
     args.add_argument(
         "--data_dir",
@@ -1079,7 +1092,7 @@ def main():
         "--ds_type",
         type=str,
         default="total_component_energies",
-        help="Dataset type for APNet3-fused only (default: total_component_energies, other options: fsapt_energies)",
+        help="Dataset type for APNet2-fused and APNet3-fused (default: total_component_energies, other options: fsapt_energies)",
     )
     args.add_argument(
         "--include_total_mse",

@@ -32,8 +32,13 @@ from time import time
 from pathlib import Path
 from importlib import resources
 from apnet_pt import constants
+from .ap2_fused_ds import reads_raw_file, remaining_rows
 from .ap3_fused_ds import dimer_fused_data, qcel_inputs_are_split_db
 import json
+
+# Bump whenever caches built from the raw files by older code become wrong.
+# 2: fragment B indices count from 0 (unversioned caches are off by one atom).
+FSAPT_CACHE_VERSION = 2
 
 ###############################
 #######   PairDataset   #######
@@ -663,7 +668,7 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         )
 
 
-AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8})
+AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8, "qca"})
 
 
 def fsapt_spec_type_uses_split_files(spec_type):
@@ -724,7 +729,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             pre_transform: Optional transform applied before saving processed examples.
             r_cut (float): Short-range cutoff (angstroms) used when building fused data objects.
             r_cut_im (float): Interaction-model cutoff (angstroms) used for long-range/short-range splitting.
-            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, or None) that selects expected raw-file layout.
+            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, "qca", or None) that selects expected raw-file layout.
             max_size (int or None): Optional upper limit on number of processed dimers to store.
             force_reprocess (bool): If true, reinitialize LMDB and force reprocessing on next process() call.
             skip_processed (bool): If true, skip using already-processed LMDB files when loading models from disk.
@@ -768,7 +773,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         self.json = json
         self.print_level = print_level
         try:
-            assert spec_type in [5, 6, 7, 8, None]
+            assert spec_type in [5, 6, 7, 8, "qca", None]
         except Exception:
             print("Currently spec_type must be 5 or None")
             raise ValueError
@@ -879,6 +884,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
         self._init_lmdb_path(root)
         self._init_lmdb()
+        self._check_cache_version()
 
         super(ap3_fused_fsapt_module_dataset_lmdb, self).__init__(
             root, transform, pre_transform
@@ -947,6 +953,30 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 self._raw_cursor = 0
                 return
 
+    def _check_cache_version(self):
+        """Raise if the cache was built from raw files by an older loader.
+
+        `force_reprocess` does not help such a cache, because processing resumes
+        after the rows already stored. Caches of caller-provided molecules
+        (``spec_type=None``) never went through the raw-file loader.
+        """
+        if self.lmdb_env is None or self.spec_type is None:
+            return
+        with self.lmdb_env.begin() as txn:
+            metadata_bytes = txn.get(b"__metadata__")
+        if metadata_bytes is None:
+            return
+        version = self.json.loads(metadata_bytes.decode("utf-8")).get("cache_version")
+        if version != FSAPT_CACHE_VERSION:
+            self._close_lmdb()
+            raise RuntimeError(
+                f"The F-SAPT cache {self.lmdb_path} has version {version}, but "
+                f"this code needs {FSAPT_CACHE_VERSION}. Caches without a version "
+                "can have monomer B fragments shifted by one atom. Move or delete "
+                "that folder to rebuild it from the raw files; force_reprocess "
+                "does not replace it."
+            )
+
     def _close_lmdb(self):
         """Close LMDB environment"""
         if self.lmdb_env is not None:
@@ -971,6 +1001,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         - spec_type == 6: "fsapt_train_simple.pkl", "fsapt_test_simple.pkl"
         - spec_type == 7: "fsapt_train_simple_2.pkl", "fsapt_test_simple_2.pkl"
         - spec_type == 8: "90K_fsaptpbe0-d4_fsapt_train.pkl", "90K_fsaptpbe0-d4_fsapt_test.pkl"
+        - spec_type == "qca": the files written by qcmlforge.qca_training
 
         Returns:
             list[str]: Two filenames [train, test] for the current spec_type.
@@ -995,6 +1026,8 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 "90K_fsaptpbe0-d4_fsapt_train.pkl",
                 "90K_fsaptpbe0-d4_fsapt_test.pkl",
             ]
+        elif self.spec_type == "qca":
+            return ["fsapt_qca_train.pkl", "fsapt_qca_test.pkl"]
 
     @property
     def processed_file_names(self):
@@ -1058,6 +1091,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         """
         if self.energy_labels and self.qcel_molecules:
             return
+        if self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_dir} is missing {self.raw_file_names}; write them "
+                "with qcmlforge.qca_training"
+            )
         print(self.processed_paths)
         print(self.raw_file_names)
         raise NotImplementedError(
@@ -1138,6 +1176,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 "r_cut": self.r_cut,
                 "r_cut_im": self.r_cut_im,
                 "spec_type": self.spec_type,
+                "cache_version": FSAPT_CACHE_VERSION,
             }
             txn.put(b"__metadata__", self.json.dumps(metadata).encode("utf-8"))
 
@@ -1204,9 +1243,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         else:
             for raw_path in self.raw_paths:
                 split_name = ""
-                if self.spec_type in [2, 5, 6, 7, 8, 9]:
+                if self.spec_type in [2, 5, 6, 7, 8, 9, "qca"]:
                     split_name = f"_{self.split}" if self.split != "all" else ""
-                    if self.split not in Path(raw_path).stem:
+                    if not reads_raw_file(raw_path, self.split, self.spec_type):
                         print(f"{self.split} is skipping {raw_path}")
                         continue
 
@@ -1215,7 +1254,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 RA, RB, ZA, ZB, TQA, TQB, target, frag1_ind, frag2_ind = (
                     util.load_dimer_dataset(
                         raw_path,
-                        self.MAX_SIZE,
+                        remaining_rows(self.MAX_SIZE, len(RAs)),
                         return_qcel_mols=False,
                         return_qcel_mons=False,
                         return_fragment_indices=True,

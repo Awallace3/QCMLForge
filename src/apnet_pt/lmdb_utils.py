@@ -6,6 +6,12 @@ _LMDB_ENV_REGISTRY = {}
 _LMDB_ENV_LOCK = Lock()
 
 
+def open_lmdb_paths() -> set[str]:
+    """Absolute paths of the LMDB environments open in this process."""
+    with _LMDB_ENV_LOCK:
+        return set(_LMDB_ENV_REGISTRY)
+
+
 def acquire_lmdb_env(
     lmdb_module,
     path,

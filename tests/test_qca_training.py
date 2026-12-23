@@ -1,0 +1,513 @@
+"""QCArchive records -> training files -> AtomModel, AP2 and AP2-FSAPT training.
+
+Records are stand-ins with the fields qcportal returns, so no server or psi4 is
+needed. tests/test_qca_examples_snowflake.py covers real records.
+"""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import lmdb
+import numpy as np
+import pandas as pd
+import pytest
+import qcelemental as qcel
+import torch
+
+from apnet_pt import util
+from apnet_pt.AtomModels.ap2_atom_model import AtomModel
+from apnet_pt.AtomPairwiseModels.apnet2_fused import (
+    APNet2_AM_Model,
+    sum_fragment_pairs,
+)
+from apnet_pt.pt_datasets.ap2_fused_ds import (
+    ap2_fused_module_dataset,
+    ap2_fused_module_dataset_lmdb,
+)
+from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
+    ap3_fused_fsapt_collate_update,
+    ap3_fused_fsapt_module_dataset_lmdb,
+)
+from qcmlforge import qca_training as qt
+
+HARTREE = qt.HARTREE_TO_KCALMOL
+SPEC = "spec"
+WATER = "O 0.0 0.0 0.0\nH 0.76 0.0 0.5\nH -0.76 0.0 0.5"
+
+
+def _molecule(text):
+    return qcel.models.Molecule.from_data(
+        text + "\nunits angstrom\nno_com\nno_reorient", dtype="psi4"
+    )
+
+
+def _dimer(shift):
+    return _molecule(
+        f"0 1\n{WATER}\n--\n1 1\n"
+        f"N 0.0 0.0 {3 + shift}\nH 0.9 0.0 {3.3 + shift}\nH -0.5 0.8 {3.3 + shift}\n"
+        f"H -0.5 -0.8 {3.3 + shift}\nH 0.0 0.0 {2 + shift}"
+    )
+
+
+def _dataset(records):
+    """Stand-in for a qcportal singlepoint dataset of complete records."""
+    return SimpleNamespace(
+        name="fake",
+        specification_names=[SPEC],
+        iterate_records=lambda entry_names, specification_names, status: (
+            (name, SPEC, SimpleNamespace(molecule=mol, properties=props))
+            for name, mol, props in records
+            if entry_names is None or name in entry_names
+        ),
+    )
+
+
+def _mbis(natom, seed=0):
+    rng = np.random.default_rng(seed)
+    quadrupoles = rng.normal(size=(natom, 3, 3))
+    return {
+        "mbis charges": (rng.normal(size=(natom, 1))).tolist(),
+        "mbis dipoles": rng.normal(size=(natom, 3)).ravel().tolist(),  # flattened
+        "mbis quadrupoles": quadrupoles + quadrupoles.transpose(0, 2, 1),
+        "mbis volume ratios": np.ones((natom, 1)),
+    }
+
+
+@pytest.fixture
+def monomers():
+    waters = [
+        (f"water{i}", _molecule(f"0 1\n{WATER}{i}"), _mbis(3, i))
+        for i in range(10)
+    ]
+    return waters, _dataset([*waters, ("dimer", _dimer(0.0), _mbis(8))])
+
+
+@pytest.fixture
+def dimers():
+    terms = {"elst": -3.0, "exch": 2.0, "ind": -1.0, "disp": -0.5, "total": -2.5}
+    return _dataset(
+        [
+            (
+                f"dimer{i}",
+                _dimer(0.1 * i),
+                {f"sapt {k} energy": v / HARTREE for k, v in terms.items()},
+            )
+            for i in range(6)
+        ]
+    )
+
+
+@pytest.fixture
+def fsapt():
+    """Two fragments on the 5-atom B monomer plus the total, for 4 dimers."""
+    rows = []
+    for i in range(4):
+        base = {"entry_name": f"dimer{i}", **qt._monomers(_dimer(0.1 * i))}
+        for name, atoms in (("NH2", [4, 5, 6]), ("HH", [7, 8]), ("All", range(4, 9))):
+            rows.append(
+                base
+                | {
+                    "Frag1": "Water",
+                    "Frag2": name,
+                    "Frag1_indices": [1, 2, 3],
+                    "Frag2_indices": list(atoms),
+                    "F-Electrostatics": -1.0,
+                    "F-Exchange": 0.5,
+                    "F-Induction": -0.2,
+                    "F-Dispersion": -0.1,
+                    "F-Total": -0.8,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_mbis_monomers_layout_and_units(monomers):
+    waters, ds = monomers
+    df = qt.mbis_monomers(ds, SPEC)
+    assert len(df) == len(waters)  # the dimer is skipped
+    _, molecule, properties = waters[0]
+    row = df.iloc[0]
+    np.testing.assert_allclose(row["R"][1], [0.76, 0.0, 0.5], atol=1e-8)
+    multipoles = row["cartesian_multipoles"]
+    assert multipoles.shape == (3, 10)
+    np.testing.assert_allclose(
+        multipoles[:, 1:4].ravel(), properties["mbis dipoles"]
+    )
+    q = properties["mbis quadrupoles"]
+    expected = [q[2, i, j] for i, j in ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))]
+    np.testing.assert_allclose(multipoles[2, 4:], expected)
+    assert row["volume ratios"].shape == (3, 1)
+
+
+def test_mbis_monomers_needs_multipoles(dimers):
+    ds = _dataset([("water", _molecule(f"0 1\n{WATER}"), {})])
+    with pytest.raises(ValueError, match="mbis_charges"):
+        qt.mbis_monomers(ds, SPEC)
+    with pytest.raises(ValueError, match="available"):
+        qt.mbis_monomers(ds, "missing")
+
+
+def test_sapt_dimers_units_and_charges(dimers):
+    df = qt.sapt_dimers(dimers, SPEC)
+    assert len(qt.sapt_dimers(dimers, SPEC, entry_names=["dimer3"])) == 1
+    row = df.iloc[0]
+    assert (row["TQA"], row["TQB"]) == (0, 1)
+    assert list(row["ZB"]) == [7, 1, 1, 1, 1]
+    np.testing.assert_allclose(row["RB"][0], [0.0, 0.0, 3.0], atol=1e-8)
+    labels = row[["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]].astype(float)
+    np.testing.assert_allclose(labels, [-3.0, 2.0, -1.0, -0.5])
+
+
+def test_split_keeps_entries_together(fsapt):
+    train, test = qt.split_by_entry(fsapt, test_fraction=0.25)
+    assert set(train["entry_name"]).isdisjoint(test["entry_name"])
+    assert (len(train), len(test)) == (9, 3)
+
+
+def test_missing_qca_files_do_not_trigger_a_download(tmp_path):
+    with pytest.raises(FileNotFoundError, match="qca_training"):
+        APNet2_AM_Model(
+            ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False
+        )
+
+
+def test_atom_model_trains_from_qca_files(monomers, tmp_path):
+    waters, ds = monomers
+    qt.write_monomers(qt.mbis_monomers(ds, SPEC), tmp_path)
+    model = AtomModel(
+        ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False
+    )
+    assert len(model.dataset) == len(waters)
+    item = model.dataset[0]
+    q = waters[0][2]["mbis quadrupoles"]
+    traceless = q - np.trace(q, axis1=1, axis2=2)[:, None, None] * np.eye(3) / 3
+    np.testing.assert_allclose(item.quadrupoles, traceless, atol=1e-6)
+    before = [p.detach().clone() for p in model.model.parameters()]
+    model.train(n_epochs=1, batch_size=4, skip_compile=True)
+    after = list(model.model.parameters())
+    assert any(not torch.equal(b, a) for b, a in zip(before, after))
+
+
+def test_open_shell_monomers_are_kept(tmp_path):
+    methyl = _molecule("0 2\nC 0 0 0\nH 1.08 0 0\nH -0.54 0.935 0\nH -0.54 -0.935 0")
+    water = _molecule(f"0 1\n{WATER}")
+    ds = _dataset([("methyl", methyl, _mbis(4)), ("water", water, _mbis(3))])
+    (path,) = qt.write_monomers(qt.mbis_monomers(ds, SPEC), tmp_path)
+    molecules, *_ = util.load_monomer_dataset(path)
+    assert [m.molecular_multiplicity for m in molecules] == [2, 1]
+    model = AtomModel(
+        ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False
+    )
+    assert len(model.dataset) == 2
+
+
+@pytest.mark.parametrize(
+    "dataset_class",
+    [
+        ap2_fused_module_dataset,
+        ap2_fused_module_dataset_lmdb,
+        ap3_fused_fsapt_module_dataset_lmdb,
+    ],
+)
+def test_split_all_reads_both_files(dataset_class, dimers, fsapt, tmp_path):
+    """Also after a rewrite, which must drop the "all" cache."""
+    if dataset_class is ap3_fused_fsapt_module_dataset_lmdb:
+        df, write = fsapt, qt.write_fsapt_fragments
+    else:
+        df, write = qt.sapt_dimers(dimers, SPEC), qt.write_dimers
+
+    def size(split):
+        return len(
+            dataset_class(
+                root=str(tmp_path),
+                spec_type="qca",
+                split=split,
+                atom_model=AtomModel().model,
+                skip_compile=True,
+            )
+        )
+
+    write(df[:4], df[4:6], tmp_path)
+    assert [size(s) for s in ("all", "train", "test")] == [6, 4, 2]
+    write(df[:2], df[2:3], tmp_path)
+    assert [size(s) for s in ("all", "train", "test")] == [3, 2, 1]
+
+
+def _split_all_dataset(dataset_class, root, **options):
+    return dataset_class(
+        root=str(root),
+        spec_type="qca",
+        split="all",
+        atom_model=AtomModel().model,
+        skip_compile=True,
+        **options,
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [ap2_fused_module_dataset, ap2_fused_module_dataset_lmdb]
+)
+@pytest.mark.parametrize("max_size, expected", [(1, 1), (5, 5), (100, 6)])
+def test_max_size_spans_both_sapt_files(
+    dataset_class, max_size, expected, dimers, tmp_path
+):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(df[:4], df[4:], tmp_path)
+    dataset = _split_all_dataset(dataset_class, tmp_path, max_size=max_size)
+    assert len(dataset) == expected
+
+
+@pytest.mark.parametrize("max_size, expected", [(1, 1), (10, 10), (100, 12)])
+def test_max_size_spans_both_fsapt_files(max_size, expected, fsapt, tmp_path):
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    dataset = _split_all_dataset(
+        ap3_fused_fsapt_module_dataset_lmdb, tmp_path, max_size=max_size
+    )
+    assert len(dataset) == expected
+
+
+def test_rewriting_an_open_lmdb_is_rejected(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)
+    dataset = _split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)
+    for root in (tmp_path, tmp_path / ".." / tmp_path.name):
+        with pytest.raises(RuntimeError, match="open"):
+            qt.write_dimers(df[:2], df[2:3], root)
+    assert len(pd.read_pickle(train)) == 4
+    assert len(dataset) == 6
+    del dataset
+    qt.write_dimers(df[:2], df[2:3], tmp_path)
+    assert len(_split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)) == 3
+
+
+@pytest.mark.parametrize("max_size, kept", [(None, 3), (2, 2), (0, 0)])
+def test_qcel_molecule_rows_stay_aligned(max_size, kept, tmp_path):
+    """Rows with unsupported elements go from the labels and fragments too."""
+    df = pd.DataFrame(
+        {
+            "qcel_molecule": [
+                _molecule(f"0 1\n{x} 0 5 0\n{y} 0 5 1.3\n--\n0 1\n{WATER}")
+                for x, y in [("F", "H"), ("He", "He"), ("Cl", "H"), ("Br", "H")]
+            ],
+            "E": [0.0, 1.0, 2.0, 3.0],
+            "Frag1_indices": [[1], [2], [1, 2], [2]],
+            "Frag2_indices": [[3], [4], [5], [3, 4]],
+        }
+    )
+    path = tmp_path / "dimers.pkl"
+    df.to_pickle(path)
+    options = dict(max_size=max_size, columns=["E"], return_qcel_mols=False)
+    _, _, ZA, ZB, *_, labels, frag1, frag2 = util.load_dimer_dataset(
+        path, return_fragment_indices=True, **options
+    )
+    assert [int(z[0]) for z in ZA] == [9, 17, 35][:kept]
+    assert len(ZB) == kept
+    assert labels[:, 0].tolist() == [0.0, 2.0, 3.0][:kept]
+    assert frag1 == [[0], [0, 1], [1]][:kept]
+    assert frag2 == [[0], [2], [0, 1]][:kept]
+
+
+def _set_cache_version(path, version):
+    """Rewrite an F-SAPT cache's metadata as if other code had built it."""
+    with lmdb.open(str(path)) as env, env.begin(write=True) as txn:
+        metadata = json.loads(txn.get(b"__metadata__"))
+        metadata.pop("cache_version")
+        if version is not None:
+            metadata["cache_version"] = version
+        txn.put(b"__metadata__", json.dumps(metadata).encode())
+
+
+@pytest.mark.parametrize("version", [None, 1])
+@pytest.mark.parametrize("force_reprocess", [False, True])
+def test_outdated_fsapt_cache_is_rejected(version, force_reprocess, fsapt, tmp_path):
+    def dataset(**options):
+        return _split_all_dataset(
+            ap3_fused_fsapt_module_dataset_lmdb, tmp_path, **options
+        )
+
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    assert len(dataset()) == 12
+    assert len(dataset()) == 12  # a current cache reopens
+    cache = tmp_path / "processed" / "lmdb_ap3_fused_fsapt_spec_qca"
+    _set_cache_version(cache, version)
+    with pytest.raises(RuntimeError, match="shifted by one atom"):
+        dataset(force_reprocess=force_reprocess)
+    assert cache.exists()
+    shutil.rmtree(cache)
+    assert len(dataset()) == 12
+
+
+def test_model_rejects_an_outdated_fsapt_cache(fsapt, tmp_path):
+    _fsapt_model(fsapt, tmp_path)
+    cache = tmp_path / "processed" / "lmdb_ap3_fused_fsapt_train_spec_qca"
+    _set_cache_version(cache, None)
+    with pytest.raises(RuntimeError, match="shifted by one atom"):
+        APNet2_AM_Model(
+            atom_model=AtomModel().model,
+            ds_root=str(tmp_path),
+            ds_spec_type="qca",
+            ds_type="fsapt_energies",
+            ignore_database_null=False,
+            ds_skip_compile=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "multiplicity, affected, message",
+    [
+        ([1, 1, 1, 1], False, "ok"),
+        ([1, 2, 1, 1], True, "first at row 1"),
+        ([1, 1, 1, 2], False, "only at the end"),
+    ],
+)
+def test_hirshfeld_check_script(multiplicity, affected, message, monomers, tmp_path):
+    """NH2 radicals stand in for the rows the old singlet-only loader skipped."""
+    df = qt.mbis_monomers(monomers[1], SPEC)[:4].copy()
+    df["volume ratios"] = df["valence widths"] = [np.ones((3, 1))] * 4
+    radical = np.asarray(multiplicity) == 2
+    df["Z"] = [np.array([7, 1, 1]) if r else z for r, z in zip(radical, df["Z"])]
+    df["molecular_multiplicity"] = multiplicity
+    (path,) = qt.write_monomers(df, tmp_path)
+    script = Path(__file__).parents[1] / "scripts" / "check_hirshfeld_skips.py"
+    result = subprocess.run(
+        [sys.executable, script, path, "--workers", "1"], capture_output=True, text=True
+    )
+    assert result.returncode == int(affected), result.stderr
+    assert message in result.stdout
+
+
+def test_skipped_monomers_keep_hirshfeld_rows_aligned(monomers, tmp_path):
+    df = qt.mbis_monomers(monomers[1], SPEC)[:4].copy()
+    df["volume ratios"] = [np.full((3, 1), float(i)) for i in range(4)]
+    df["valence widths"] = [np.full((3, 1), 10.0 + i) for i in range(4)]
+    df["molecular_multiplicity"] = [1, 2, 1, 1]  # impossible for water: skipped
+    (path,) = qt.write_monomers(df, tmp_path)
+    molecules, multipoles, charges, ratios, widths = util.load_monomer_dataset(
+        path, hirshfeld_props=True
+    )
+    assert {len(x) for x in (molecules, multipoles, charges, ratios, widths)} == {3}
+    assert [r[0, 0] for r in ratios] == [0.0, 2.0, 3.0]
+    assert [w[0, 0] for w in widths] == [10.0, 12.0, 13.0]
+
+
+def test_rejected_split_keeps_the_old_files(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    train, _ = qt.write_dimers(df[:4], df[4:], tmp_path)
+    with pytest.raises(ValueError, match="no rows"):
+        qt.write_dimers(df, df[:0], tmp_path)
+    assert len(pd.read_pickle(train)) == 4
+
+
+def test_ap2_trains_from_qca_files(dimers, tmp_path):
+    split = qt.split_by_entry(qt.sapt_dimers(dimers, SPEC), test_fraction=0.34)
+    qt.write_dimers(*split, tmp_path)
+    model = APNet2_AM_Model(
+        atom_model=AtomModel().model,
+        ds_root=str(tmp_path),
+        ds_spec_type="qca",
+        ignore_database_null=False,
+        ds_skip_compile=True,
+    )
+    assert [len(d) for d in model.dataset] == [4, 2]
+    np.testing.assert_allclose(model.dataset[0][0].y, [-3.0, 2.0, -1.0, -0.5])
+    model.train(n_epochs=1, skip_compile=True, dataloader_num_workers=0)
+
+
+def test_rewriting_files_replaces_processed_data(monomers, dimers, fsapt, tmp_path):
+    def sizes():
+        common = dict(
+            ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False
+        )
+        ap2 = dict(atom_model=AtomModel().model, ds_skip_compile=True, **common)
+        return (
+            len(AtomModel(**common).dataset),
+            [len(d) for d in APNet2_AM_Model(**ap2).dataset],
+            [len(d) for d in APNet2_AM_Model(ds_type="fsapt_energies", **ap2).dataset],
+        )
+
+    waters = qt.mbis_monomers(monomers[1], SPEC)
+    sapt = qt.sapt_dimers(dimers, SPEC)
+    qt.write_monomers(waters, tmp_path)
+    qt.write_dimers(sapt[:4], sapt[4:], tmp_path)
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    assert sizes() == (10, [4, 2], [9, 3])
+    qt.write_monomers(waters[:5], tmp_path)
+    qt.write_dimers(sapt[:2], sapt[2:3], tmp_path)
+    qt.write_fsapt_fragments(fsapt[:3], fsapt[3:5], tmp_path)
+    assert sizes() == (5, [2, 1], [3, 2])
+
+
+def test_fragment_indices_become_monomer_indices(fsapt, tmp_path):
+    """Dimer atoms are 1-based, so monomer B's first atom is nA + 1."""
+    path = tmp_path / "fsapt.pkl"
+    fsapt.to_pickle(path)
+    *_, frag1, frag2 = util.load_dimer_dataset(
+        path, columns=["F-Total"], return_qcel_mols=False, return_fragment_indices=True
+    )
+    assert frag1[0] == [0, 1, 2]
+    assert frag2[:3] == [[0, 1, 2], [3, 4], [0, 1, 2, 3, 4]]
+
+
+def _fsapt_model(fsapt, root):
+    qt.write_fsapt_fragments(*qt.split_by_entry(fsapt, test_fraction=0.25), root)
+    torch.manual_seed(0)
+    return APNet2_AM_Model(
+        atom_model=AtomModel().model,
+        ds_root=str(root),
+        ds_spec_type="qca",
+        ds_type="fsapt_energies",
+        ignore_database_null=False,
+        ds_skip_compile=True,
+    )
+
+
+def test_ap2_fragment_energies_match_the_pair_table(fsapt, tmp_path):
+    """Batched fragment sums equal sums over predict_qcel_mols' pair energies,
+    and disjoint fragments add up to the dimer."""
+    model = _fsapt_model(fsapt, tmp_path)
+    data = [model.dataset[1][i] for i in range(len(model.dataset[1]))]
+    batch = ap3_fused_fsapt_collate_update(data).to(model.device)
+    model.model.eval()
+    with torch.no_grad():
+        outputs = model.model(batch)
+    fragments = sum_fragment_pairs(batch, *outputs[1:4]).cpu().numpy()
+
+    test_entry = qt.split_by_entry(fsapt, test_fraction=0.25)[1]["entry_name"][0]
+    molecule = _dimer(0.1 * int(test_entry.removeprefix("dimer")))
+    dimer, pairs = model.predict_qcel_mols([molecule], return_pairs=True)
+    for item, energy in zip(data, fragments):
+        expected = pairs[0][:, item.frag1_ind][:, :, item.frag2_ind].sum((1, 2))
+        np.testing.assert_allclose(energy, expected, rtol=1e-4, atol=1e-5)
+    sizes = [len(item.frag2_ind) for item in data]
+    parts = fragments[[sizes.index(3), sizes.index(2)]].sum(0)
+    np.testing.assert_allclose(parts, fragments[sizes.index(5)], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(parts, dimer[0], rtol=1e-4, atol=1e-5)
+
+
+def test_ap2_finetunes_on_fsapt_fragments(fsapt, tmp_path):
+    model = _fsapt_model(fsapt, tmp_path)
+    assert isinstance(model.dataset[0], ap3_fused_fsapt_module_dataset_lmdb)
+    assert [len(d) for d in model.dataset] == [9, 3]
+    model.model(model.example_input())  # materialize the lazy first layers
+    model.freeze_parameters_except_readouts()
+    embed = model.model.embed_layer.weight.detach().clone()
+    readout = model.model.readout_layer_exch[0].weight.detach().clone()
+    model.train(
+        n_epochs=3,
+        lr=1e-3,
+        skip_compile=True,
+        dataloader_num_workers=0,
+        pretrain_test_loss=False,
+    )
+    assert torch.equal(embed, model.model.embed_layer.weight)
+    assert not torch.equal(readout, model.model.readout_layer_exch[0].weight)
+
+
+@pytest.mark.parametrize("option", [{"world_size": 2}, {"transfer_learning": True}])
+def test_unsupported_fsapt_training_options_raise(fsapt, tmp_path, option):
+    with pytest.raises(NotImplementedError, match="F-SAPT"):
+        _fsapt_model(fsapt, tmp_path).train(n_epochs=1, **option)
