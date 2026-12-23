@@ -300,9 +300,22 @@ def load_dimer_dataset(
 
     # if qcel_molecules is a column, use this as the source of truth to generate RA, RB, ZA, ZB, TQA, TQB
     if 'qcel_molecule' in df.columns:
+        # Filter and truncate df itself, so the labels and fragment indices taken
+        # from it below keep matching the geometries.
+        n_rows = len(df)
+        df = df[
+            [
+                all(z in allowed_elements for z in mol.atomic_numbers)
+                for mol in df["qcel_molecule"]
+            ]
+        ]
+        if len(df) != n_rows:
+            print(f"  Removed {n_rows - len(df)} rows with invalid elements")
+        if max_size is not None:
+            df = df.head(max_size)
+        N = len(df)
+
         def extract_mol_data(mol):
-            if all([z in allowed_elements for z in mol.atomic_numbers]) is False:
-                return None, None, None, None, None, None
             monA, monB = mol.get_fragment(0), mol.get_fragment(1)
 
             RA = torch.tensor(monA.geometry, dtype=torch.float32) * constants.au2ang
@@ -313,11 +326,8 @@ def load_dimer_dataset(
             TQA = torch.tensor(monA.molecular_charge, dtype=torch.float32)
             TQB = torch.tensor(monB.molecular_charge, dtype=torch.float32)
             return RA.numpy(), RB.numpy(), ZA.numpy(), ZB.numpy(), TQA.item(), TQB.item()
-        v = df['qcel_molecule'].apply(extract_mol_data).tolist()
-        # Filter out any None entries due to invalid elements
-        v = [entry for entry in v if entry[0] is not None]
-        N = len(v)
-        RA, RB, ZA, ZB, TQA, TQB = zip(*v)
+        rows = [extract_mol_data(mol) for mol in df["qcel_molecule"]]
+        RA, RB, ZA, ZB, TQA, TQB = zip(*rows) if rows else ([], [], [], [], [], [])
     else:
         len_df_start = len(df)
         df = df[df["ZA"].apply(lambda x: all([z in allowed_elements for z in x]))].copy()

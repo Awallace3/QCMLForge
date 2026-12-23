@@ -284,6 +284,33 @@ def test_rewriting_an_open_lmdb_is_rejected(dimers, tmp_path):
     assert len(_split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)) == 3
 
 
+@pytest.mark.parametrize("max_size, kept", [(None, 3), (2, 2), (0, 0)])
+def test_qcel_molecule_rows_stay_aligned(max_size, kept, tmp_path):
+    """Rows with unsupported elements go from the labels and fragments too."""
+    df = pd.DataFrame(
+        {
+            "qcel_molecule": [
+                _molecule(f"0 1\n{x} 0 5 0\n{y} 0 5 1.3\n--\n0 1\n{WATER}")
+                for x, y in [("F", "H"), ("He", "He"), ("Cl", "H"), ("Br", "H")]
+            ],
+            "E": [0.0, 1.0, 2.0, 3.0],
+            "Frag1_indices": [[1], [2], [1, 2], [2]],
+            "Frag2_indices": [[3], [4], [5], [3, 4]],
+        }
+    )
+    path = tmp_path / "dimers.pkl"
+    df.to_pickle(path)
+    options = dict(max_size=max_size, columns=["E"], return_qcel_mols=False)
+    _, _, ZA, ZB, *_, labels, frag1, frag2 = util.load_dimer_dataset(
+        path, return_fragment_indices=True, **options
+    )
+    assert [int(z[0]) for z in ZA] == [9, 17, 35][:kept]
+    assert len(ZB) == kept
+    assert labels[:, 0].tolist() == [0.0, 2.0, 3.0][:kept]
+    assert frag1 == [[0], [0, 1], [1]][:kept]
+    assert frag2 == [[0], [2], [0, 1]][:kept]
+
+
 def _set_cache_version(path, version):
     """Rewrite an F-SAPT cache's metadata as if other code had built it."""
     with lmdb.open(str(path)) as env, env.begin(write=True) as txn:
