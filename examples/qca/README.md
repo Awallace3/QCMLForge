@@ -1,17 +1,19 @@
 # QCArchive dataset examples
 
-`qcmlforge.qca_datasets` has five worked QCArchive examples. Each function
+`qcmlforge.qca_datasets` has seven worked QCArchive examples. Each function
 runs the full dataset lifecycle against a QCFractal server: it creates the
 dataset, adds the entries and a specification, submits, prints
 `ds.status_table()`, and collects finished records into a pandas DataFrame.
 
-The systems are small S22 dimers. What matters is the specifications, whose
+The systems are small dimers, mostly from S22. What matters is the specifications, whose
 keywords are copied from the group's production datasets.
 
 | Example | Function | Systems | Specification |
 |---|---|---|---|
 | `dft` | `dft_singlepoint_example` | water dimer, benzene | PBE0 energy + MBIS charges, and gradient |
 | `saptdft` | `saptdft_singlepoint_example` | water, ammonia dimers | SAPT(PBE0) with iterative GRAC; `-D4(I)`, CPKS, and cuEST with `upstream_psi4=False` |
+| `mbis` | `mbis_monomer_example` | benzene and 8 dimer monomers | HF MBIS multipoles, for atomic-model training |
+| `fsapt` | `fsapt_example` | ethanol with water, methylamine | F-SAPT0, with fragments in the entry attributes |
 | `manybody` | `manybody_ie_example` | water, ammonia dimers | wB97M-V counterpoise interaction energy (qcmanybody) |
 | `qmmm` | `qmmm_example` | water, benzene dimers + a TIP3P MM water | B3LYP QM/MM IE = E(cx) - E(lig) - E(prot) |
 | `cdk2` | `cdk2_qmmm_example` | CDK2 protein-ligand systems from SPARCLE-QC | `qmmm_example` on real systems |
@@ -39,7 +41,7 @@ conda activate qcml-qca                            # postgresql, psi4, qcmanybod
 pip install --no-deps -e .                         # from the repository root
 ```
 
-`--no-deps` keeps PyTorch out. The examples need only qcportal, qcelemental,
+`--no-deps` keeps PyTorch out. The dataset examples need only qcportal, qcelemental,
 and pandas.
 
 ## Run
@@ -56,7 +58,7 @@ The same run from the command line prints the DataFrames:
 
 ```bash
 python examples/qca/run_examples.py --snowflake --basis sto-3g \
-    --workers 20 dft saptdft manybody qmmm
+    --workers 20 dft saptdft mbis fsapt manybody qmmm
 ```
 
 Against an existing server:
@@ -67,6 +69,57 @@ Against an existing server:
    submit. Run it again later to collect.
 3. Serve `my_tag` with a compute manager: fill in a copy of `manager.yml`,
    then run `qcfractal-compute-manager --config my_manager.yml`.
+
+## Train on the records
+
+`qcmlforge.qca_training` turns finished records into the files that the models
+load with `ds_spec_type="qca"`:
+
+| Records | Collect | Write | Train |
+|---|---|---|---|
+| MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
+| SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
+| F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
+
+The whole path takes about a minute at STO-3G. Collecting F-SAPT needs psi4
+and training needs PyTorch, so the two scripts run in different environments
+and share only the files under `--root`:
+
+```bash
+conda activate qcml-qca
+python examples/qca/training_data.py --root data_qca --snowflake --basis sto-3g
+conda activate qcml
+python examples/qca/train_from_qca.py --root data_qca
+```
+
+For your own dataset:
+
+```python
+from qcmlforge import qca_datasets as qd, qca_training as qt
+
+ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
+train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"), test_fraction=0.1)
+qt.write_dimers(train, test, "data_qca")
+```
+
+`train_models.py` reads the same files with `--spec_type_am qca` or
+`--spec_type_ap qca`. Add `--ds_type fsapt_energies` to finetune
+`APNet2-fused` on fragments.
+
+- **One specification per call.** If a dataset spreads its records over several
+  specifications, as `pdb13k SAPT(PBE0)-D4(I) dHF-ind` does, `pd.concat` the
+  frames. Check that no entry appears twice.
+- **Level of theory is up to you.** The label columns are always called
+  `Elst_aug` and so on, whatever the basis.
+- **Splits are by entry name.** Conformers or scan points of one system have
+  different names and can land on both sides. Split those yourself.
+- **Atomic models take monomers only.** `mbis_monomers` skips molecules with
+  more than one fragment. The loaders skip molecules with elements they do not
+  support.
+- **F-SAPT fragments** list atoms from 1 over the whole dimer and must cover
+  every atom. Cut through single bonds. Pass `fragments=` to repartition
+  finished records without recomputing them.
+- **F-SAPT training** runs on one process only.
 
 ## Subtleties
 

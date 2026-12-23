@@ -653,7 +653,7 @@ class atomic_module_dataset(Dataset):
             ValueError: If spec_type is not one of the supported integers.
         """
         try:
-            assert spec_type in [1, 2, 3, 4, 6, 9, 10, 11, 12]
+            assert spec_type in [1, 2, 3, 4, 6, 9, 10, 11, 12, "qca"]
         except Exception:
             print(
                 "Currently spec_type must be 1, 2, or 3 for HF/jun-cc-pV(D+d)Z (CMPNN), PBE0/aug-cc-pV(T+D)Z (CMPNN), or HF/jun-cc-pV(D+D)Z (APNET2) respectively. Only 1 and 2 are available for download at the moment."
@@ -754,6 +754,8 @@ class atomic_module_dataset(Dataset):
                 return [
                     f"SPICE_monomer_spec_{self.spec_type}.pkl",
                 ]
+            elif self.spec_type == "qca":  # from qcmlforge.qca_training
+                return ["monomers_qca.pkl"]
         raise ValueError("spec_type must be 1, 2, or 3!")
         return []
 
@@ -844,6 +846,11 @@ class atomic_module_dataset(Dataset):
             assert len(df2) > 0
             df2.to_pickle(f"{self.root}/raw/monomers_cmpnn_spec_2.pkl")
             return
+        elif self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_dir} is missing {self.raw_file_names}; write them "
+                "with qcmlforge.qca_training"
+            )
         else:
             raise ValueError("spec_type must be 1 or 2 for current downloads!")
 

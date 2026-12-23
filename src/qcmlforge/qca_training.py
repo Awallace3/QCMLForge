@@ -1,0 +1,349 @@
+"""Turn finished QCArchive records into qcmlforge training files.
+
+=================  =======================  ================================
+Collect records    Write                    Train
+=================  =======================  ================================
+`mbis_monomers`    `write_monomers`         ``AtomModel`` (MBIS multipoles)
+`sapt_dimers`      `write_dimers`           ``APNet2_AM_Model`` (SAPT terms)
+`fsapt_fragments`  `write_fsapt_fragments`  ``APNet2_AM_Model`` finetuning
+                                            (``ds_type="fsapt_energies"``)
+=================  =======================  ================================
+
+Collecting takes a qcportal singlepoint dataset and a specification name, and
+returns a DataFrame with one row per training example. Pass ``entry_names`` to
+collect only part of a large dataset. Writing puts it in
+``<root>/raw/`` under the file names that ``spec_type="qca"`` reads, with
+``root`` being the model's ``ds_root``. It also deletes what the loaders cached
+in ``<root>/processed/`` from an earlier version of the same file.
+
+Geometries are written in angstrom, multipoles in atomic units and energies in
+kcal/mol. The files hold only NumPy arrays and scalars, so they can be written
+in one environment and read in another. Nothing here imports PyTorch, and only
+`fsapt_fragments` needs psi4.
+"""
+
+import gc
+import os.path as osp
+import shutil
+import sys
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import qcelemental as qcel
+
+HARTREE_TO_KCALMOL = 627.5094737775374
+BOHR_TO_ANGSTROM = qcel.constants.conversion_factor("bohr", "angstrom")
+QUADRUPOLE_COMPONENTS = np.triu_indices(3)  # xx, xy, xz, yy, yz, zz
+
+MONOMER_FILE = "monomers_qca.pkl"
+DIMER_FILES = ("dimers_qca_train.pkl", "dimers_qca_test.pkl")
+FSAPT_FILES = ("fsapt_qca_train.pkl", "fsapt_qca_test.pkl")
+
+
+def _complete_records(ds, specification_name, n_fragments, entry_names):
+    """Yield ``(entry_name, record)`` for complete records whose molecule has
+    `n_fragments` fragments and no ghost atoms; report how many were skipped.
+    """
+    if specification_name not in ds.specification_names:
+        raise ValueError(
+            f"{ds.name!r} has no specification {specification_name!r}; "
+            f"available: {list(ds.specification_names)}"
+        )
+    skipped = Counter()
+    for entry_name, _, record in ds.iterate_records(
+        entry_names=entry_names,
+        specification_names=[specification_name],
+        status="complete",
+    ):
+        molecule = record.molecule
+        if len(molecule.fragments) != n_fragments:
+            skipped[f"not {n_fragments} fragment(s)"] += 1
+        elif not np.all(molecule.real):
+            skipped["ghost atoms"] += 1
+        else:
+            yield entry_name, record
+    for reason, count in skipped.items():
+        print(f"Skipped {count} records: {reason}")
+
+
+def _monomers(molecule) -> dict:
+    """RA/RB (angstrom), ZA/ZB and TQA/TQB of a two-fragment molecule."""
+    geometry = np.asarray(molecule.geometry).reshape(-1, 3) * BOHR_TO_ANGSTROM
+    numbers = np.asarray(molecule.atomic_numbers, dtype=np.int64)
+    row = {}
+    for label, atoms, charge in zip(
+        "AB", molecule.fragments, molecule.fragment_charges
+    ):
+        row[f"R{label}"] = geometry[atoms]
+        row[f"Z{label}"] = numbers[atoms]
+        row[f"TQ{label}"] = int(round(charge))
+    return row
+
+
+def mbis_monomers(
+    ds, specification_name: str, entry_names: list[str] | None = None
+) -> pd.DataFrame:
+    """One row per monomer with its MBIS multipoles, for atomic models.
+
+    The specification must request ``scf_properties: ["mbis_charges"]``, which
+    also computes the dipoles and quadrupoles. Multi-fragment molecules are
+    skipped, because the atomic model describes isolated monomers.
+
+    ``cartesian_multipoles`` has shape ``(natom, 10)``, ordered q, x, y, z, xx,
+    xy, xz, yy, yz, zz. Quadrupoles keep psi4's trace, which the loader removes.
+    Volume ratios and valence widths are added when the record has them.
+    """
+    rows = []
+    for entry_name, record in _complete_records(
+        ds, specification_name, 1, entry_names
+    ):
+        properties, molecule = record.properties, record.molecule
+        if "mbis quadrupoles" not in properties:
+            raise ValueError(
+                f"{specification_name!r} has no MBIS multipoles; add "
+                "'mbis_charges' to its scf_properties keyword"
+            )
+        natom = len(molecule.symbols)
+        quadrupoles = np.reshape(properties["mbis quadrupoles"], (natom, 3, 3))
+        row = {
+            "entry_name": entry_name,
+            "spec_name": specification_name,
+            "Z": np.asarray(molecule.atomic_numbers, dtype=np.int64),
+            "R": np.reshape(molecule.geometry, (natom, 3)) * BOHR_TO_ANGSTROM,
+            "TQ": int(round(molecule.molecular_charge)),
+            "molecular_multiplicity": int(molecule.molecular_multiplicity),
+            "cartesian_multipoles": np.column_stack(
+                [
+                    np.reshape(properties["mbis charges"], (natom, 1)),
+                    np.reshape(properties["mbis dipoles"], (natom, 3)),
+                    quadrupoles[:, *QUADRUPOLE_COMPONENTS],
+                ]
+            ),
+        }
+        for name in ("volume ratios", "valence widths"):
+            if f"mbis {name}" in properties:
+                row[name] = np.reshape(properties[f"mbis {name}"], (natom, 1))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def sapt_dimers(
+    ds, specification_name: str, entry_names: list[str] | None = None
+) -> pd.DataFrame:
+    """One row per dimer with its SAPT components, for pairwise models.
+
+    Works for any psi4 SAPT method, including SAPT(DFT). The ``_aug`` suffix of
+    the label columns is the loaders' naming, not a statement about the basis.
+    """
+    labels = {
+        "Total_aug": "total",
+        "Elst_aug": "elst",
+        "Exch_aug": "exch",
+        "Ind_aug": "ind",
+        "Disp_aug": "disp",
+    }
+    rows = []
+    for entry_name, record in _complete_records(
+        ds, specification_name, 2, entry_names
+    ):
+        rows.append(
+            {
+                "entry_name": entry_name,
+                "spec_name": specification_name,
+                **_monomers(record.molecule),
+                **{
+                    column: record.properties[f"sapt {term} energy"]
+                    * HARTREE_TO_KCALMOL
+                    for column, term in labels.items()
+                },
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def fsapt_fragments(
+    ds,
+    specification_name: str,
+    fragments: dict | None = None,
+    include_total: bool = True,
+    entry_names: list[str] | None = None,
+) -> pd.DataFrame:
+    """One row per F-SAPT fragment pair, for finetuning pairwise models.
+
+    The specification must be an F-SAPT method such as ``fisapt0`` with
+    ``FISAPT_FSAPT_FILEPATH: "none"``, which stores the localized-orbital
+    energies in the record. The partition is applied here, so the same record
+    can be split into different fragments without recomputing it.
+
+    Parameters
+    ----------
+    fragments
+        Partition of each entry: ``{entry_name: {"fragments_a": {name: atoms},
+        "fragments_b": {name: atoms}}}``. Atoms count from 1 over the whole
+        dimer, and every atom must belong to a fragment. Defaults to these two
+        keys in each entry's ``attributes``.
+    include_total
+        Add an ``All``/``All`` row with the whole-dimer energies whenever there
+        is more than one fragment pair.
+    """
+    from psi4.driver.procrouting.sapt.fsapt import run_fsapt_analysis
+
+    if fragments is None:
+        fragments = {entry.name: entry.attributes for entry in ds.iterate_entries(entry_names)}
+    rows = []
+    for entry_name, record in _complete_records(
+        ds, specification_name, 2, entry_names
+    ):
+        molecule, properties = record.molecule, dict(record.properties)
+        if "fsapt_ab_size" not in properties:
+            raise ValueError(
+                f"{specification_name!r} stored no F-SAPT data; use an F-SAPT "
+                "method with FISAPT_FSAPT_FILEPATH='none'"
+            )
+        partition = fragments.get(entry_name) or {}
+        # psi4 modifies the dictionaries it is given, so pass copies.
+        sides = []
+        for key, atoms in zip(("fragments_a", "fragments_b"), molecule.fragments):
+            side = {name: list(ids) for name, ids in partition.get(key, {}).items()}
+            if "All" in side:
+                raise ValueError(
+                    f"{entry_name!r}: {key} has a fragment named 'All', which "
+                    "psi4 uses for the total rows; rename it"
+                )
+            assigned = sorted(i for ids in side.values() for i in ids)
+            if assigned != [int(i) + 1 for i in atoms]:
+                raise ValueError(
+                    f"{entry_name!r}: {key} must assign each atom of that monomer "
+                    f"to exactly one fragment (1-based dimer indices), got {side}"
+                )
+            sides.append(side)
+        properties["fsapt_ab_size"] = np.ravel(properties["fsapt_ab_size"])
+        table = pd.DataFrame(
+            run_fsapt_analysis(
+                *sides,
+                atomic_results=SimpleNamespace(
+                    molecule=molecule, extras={"extra_properties": properties}
+                ),
+                print_output=False,
+            )
+        )
+        is_pair = (table["Frag1"] != "All") & (table["Frag2"] != "All")
+        is_total = (table["Frag1"] == "All") & (table["Frag2"] == "All")
+        keep = is_pair | (is_total & (include_total and is_pair.sum() > 1))
+        for pair in table[keep].to_dict("records"):
+            rows.append(
+                {
+                    "entry_name": entry_name,
+                    "spec_name": specification_name,
+                    **_monomers(molecule),
+                    "Frag1": pair["Frag1"],
+                    "Frag2": pair["Frag2"],
+                    "Frag1_indices": pair["Frag1_indices"],
+                    "Frag2_indices": pair["Frag2_indices"],
+                    "F-Electrostatics": pair["Elst"],
+                    "F-Exchange": pair["Exch"],
+                    "F-Induction": pair["IndAB"] + pair["IndBA"],
+                    # Orbital dispersion (Disp) or a -D correction (EDisp); a
+                    # method has one of them and psi4 reports the other as 0.
+                    "F-Dispersion": pair["Disp"] + pair["EDisp"],
+                    "F-Total": pair["Total"],
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def split_by_entry(
+    df: pd.DataFrame, test_fraction: float = 0.1, seed: int = 42
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split into train and test, keeping all rows of an entry on one side.
+
+    Each side gets at least one entry. Entries that are conformers or
+    separations of one system still count as different entries; split those
+    yourself and pass the pair to the ``write_*`` functions.
+    """
+    entries = df["entry_name"].unique()
+    if len(entries) < 2:
+        raise ValueError(f"need at least 2 entries to split, got {len(entries)}")
+    n_test = min(max(1, round(len(entries) * test_fraction)), len(entries) - 1)
+    test = np.random.default_rng(seed).permutation(entries)[:n_test]
+    in_test = df["entry_name"].isin(test)
+    return (
+        df[~in_test].reset_index(drop=True),
+        df[in_test].reset_index(drop=True),
+    )
+
+
+def _check_not_open(caches: list[Path]) -> None:
+    """Raise if a dataset in this process still has one of `caches` open.
+
+    Deleting an open LMDB directory would leave new datasets reading the old
+    rows. The registry is looked up, not imported, to stay free of PyTorch: if
+    its module was never loaded, nothing is open.
+    """
+    lmdb_utils = sys.modules.get("apnet_pt.lmdb_utils")
+    if lmdb_utils is None:
+        return
+    gc.collect()  # datasets that are already unreachable close themselves
+    in_use = lmdb_utils.open_lmdb_paths() & {osp.abspath(p) for p in caches}
+    if in_use:
+        raise RuntimeError(
+            f"a dataset still has {sorted(in_use)} open; delete the models and "
+            "datasets that use it, or write to another root"
+        )
+
+
+def _write(frames, names, processed, root) -> list[Path]:
+    """Write `frames`, dropping the loaders' stale `processed` glob matches."""
+    # Do every check first, so a rejected write leaves the old files alone.
+    for frame, name in zip(frames, names):
+        if frame.empty:
+            raise ValueError(f"no rows to write to {name}")
+    folder = Path(root) / "processed"
+    caches = [path for pattern in processed for path in folder.glob(pattern)]
+    _check_not_open(caches)
+    raw = Path(root) / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    paths = [raw / name for name in names]
+    for frame, path in zip(frames, paths):
+        # pandas 3 pickles its string dtype in a form pandas 2 cannot read, and
+        # the training environment may have either, so store plain objects.
+        strings = frame.select_dtypes("string").columns
+        frame = frame.astype({column: object for column in strings})
+        frame.columns = frame.columns.astype(object)
+        frame.to_pickle(path)
+        print(f"Wrote {len(frame)} rows to {path}")
+    for stale in caches:
+        if stale.is_dir():
+            shutil.rmtree(stale)
+        else:
+            stale.unlink()
+    return paths
+
+
+def write_monomers(df: pd.DataFrame, root: str | Path) -> list[Path]:
+    """Write `mbis_monomers` output; ``AtomModel.train`` splits it itself."""
+    return _write([df], [MONOMER_FILE], ["data_spec_qca_*.pt"], root)
+
+
+def write_dimers(
+    train: pd.DataFrame, test: pd.DataFrame, root: str | Path
+) -> list[Path]:
+    """Write a train/test pair of `sapt_dimers` rows."""
+    return _write(
+        [train, test],
+        DIMER_FILES,
+        ["dimer_ap2_fused*_spec_qca_*", "lmdb_ap2_fused*_spec_qca"],
+        root,
+    )
+
+
+def write_fsapt_fragments(
+    train: pd.DataFrame, test: pd.DataFrame, root: str | Path
+) -> list[Path]:
+    """Write a train/test pair of `fsapt_fragments` rows."""
+    return _write(
+        [train, test], FSAPT_FILES, ["lmdb_ap3_fused_fsapt*_spec_qca"], root
+    )

@@ -169,7 +169,7 @@ def dimerdata_to_qcel(RA, RB, ZA, ZB, aQA, aQB):
     return dimer
 
 
-def monomerdata_to_qcel(R, Z, aQ):
+def monomerdata_to_qcel(R, Z, aQ, multiplicity=1):
     """ML-ready numpy arrays to qcel mol"""
 
     n = R.shape[0]
@@ -178,7 +178,7 @@ def monomerdata_to_qcel(R, Z, aQ):
 
     assert abs(tQ - aQ * n) < 1e-6
 
-    block = f"{tQ} {1}\n"
+    block = f"{tQ} {int(multiplicity)}\n"
     for i in range(n):
         block += f"{constants.z_to_elem[Z[i]]} {R[i, 0]} {R[i, 1]} {R[i, 2]}\n"
 
@@ -300,9 +300,22 @@ def load_dimer_dataset(
 
     # if qcel_molecules is a column, use this as the source of truth to generate RA, RB, ZA, ZB, TQA, TQB
     if 'qcel_molecule' in df.columns:
+        # Filter and truncate df itself, so the labels and fragment indices taken
+        # from it below keep matching the geometries.
+        n_rows = len(df)
+        df = df[
+            [
+                all(z in allowed_elements for z in mol.atomic_numbers)
+                for mol in df["qcel_molecule"]
+            ]
+        ]
+        if len(df) != n_rows:
+            print(f"  Removed {n_rows - len(df)} rows with invalid elements")
+        if max_size is not None:
+            df = df.head(max_size)
+        N = len(df)
+
         def extract_mol_data(mol):
-            if all([z in allowed_elements for z in mol.atomic_numbers]) is False:
-                return None, None, None, None, None, None
             monA, monB = mol.get_fragment(0), mol.get_fragment(1)
 
             RA = torch.tensor(monA.geometry, dtype=torch.float32) * constants.au2ang
@@ -313,11 +326,8 @@ def load_dimer_dataset(
             TQA = torch.tensor(monA.molecular_charge, dtype=torch.float32)
             TQB = torch.tensor(monB.molecular_charge, dtype=torch.float32)
             return RA.numpy(), RB.numpy(), ZA.numpy(), ZB.numpy(), TQA.item(), TQB.item()
-        v = df['qcel_molecule'].apply(extract_mol_data).tolist()
-        # Filter out any None entries due to invalid elements
-        v = [entry for entry in v if entry[0] is not None]
-        N = len(v)
-        RA, RB, ZA, ZB, TQA, TQB = zip(*v)
+        rows = [extract_mol_data(mol) for mol in df["qcel_molecule"]]
+        RA, RB, ZA, ZB, TQA, TQB = zip(*rows) if rows else ([], [], [], [], [], [])
     else:
         len_df_start = len(df)
         df = df[df["ZA"].apply(lambda x: all([z in allowed_elements for z in x]))].copy()
@@ -371,7 +381,7 @@ def load_dimer_dataset(
             # Convert frag2 from 1-indexed dimer to 0-indexed monB
             # Subtract nA to shift from dimer indexing to monB indexing,
             # then subtract 1 to convert from 1-indexed to 0-indexed
-            frag2_indices[i] = [int(idx - nA) for idx in frag2_indices[i]]
+            frag2_indices[i] = [int(idx - nA - 1) for idx in frag2_indices[i]]
             # print(f"{frag1_indices[i] = }")
             # print(f"{frag2_indices[i] = }")
 
@@ -536,7 +546,8 @@ def load_monomer_dataset(
     `R` is atomic positions in Angstrom (:class:`~numpy.ndarray` of `float` with shape (`n`,3)).
     `total_charge` are monomer charges (int).
 
-    The columns [`cartesian_multipoles`, `volume_ratios`, and `valence_widths`] are optional.
+    The columns [`cartesian_multipoles`, `volume_ratios`, `valence_widths`, and `molecular_multiplicity`] are optional.
+    `molecular_multiplicity` is the spin multiplicity (int), 1 when the column is absent.
     `cartesian_multipoles` describes atom-centered charges, dipoles, and quadrupoles (:class:`~numpy.ndarray` of `float` with shape (`n`, 10). The ordering convention is [q, u_x, u_y, u_z, Q_xx, Q_xy, Q_xz, Q_yy, Q_yz, Q_zz], all in a.u.)
     `volume_ratios` is the ratio of the volume of the atom-in-molecule to the free atom (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), unitless
     `valence_widths` is the width describing the valence electron density (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), TODO: check units. a.u. ? inverse width?
@@ -581,6 +592,11 @@ def load_monomer_dataset(
     TQ = df[TQ_label].tolist()
     aQ = [TQ[i] / np.sum(Z[i] > 0) for i in range(N)]
 
+    if "molecular_multiplicity" in df.columns:
+        multiplicity = df["molecular_multiplicity"].tolist()
+    else:
+        multiplicity = [1] * N
+
     # cartesian_multipoles_in = df['multipoles_A'].to_numpy()
     if cartesian_multipoles_label is not None:
         cartesian_multipoles_in = df[cartesian_multipoles_label].to_numpy()
@@ -594,23 +610,27 @@ def load_monomer_dataset(
     monomers = []
     cartesian_multipoles = []
     total_charge = []
+    kept = []
     for i in range(N):
         # try will catch any errors in the data and skip that row
         try:
-            monomers.append(monomerdata_to_qcel(R[i], Z[i], aQ[i]))
+            monomers.append(
+                monomerdata_to_qcel(R[i], Z[i], aQ[i], multiplicity[i])
+            )
             total_charge.append(TQ[i])
             if cartesian_multipoles_in is not None:
                 cartesian_multipoles.append(cartesian_multipoles_in[i])
+            kept.append(i)
         except Exception as e:
-            pass
+            print(f"  Skipping monomer {i}: {type(e).__name__}: {e}")
 
     if hirshfeld_props:
         return (
             monomers,
             cartesian_multipoles,
             total_charge,
-            volume_ratios,
-            valence_widths,
+            volume_ratios[kept],
+            valence_widths[kept],
         )
 
     return monomers, cartesian_multipoles, total_charge

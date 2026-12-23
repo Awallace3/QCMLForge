@@ -18,7 +18,12 @@ DFT energy/gradient     SPICE dipeptides conformers HF/MBIS v1          351
 SAPT(DFT)               pdb13k SAPT(PBE0)-D4(I) dHF-ind                 345
 Supermolecular IE       LoS-II-dimer-IE-s66x8 (``cp-sad``)              218
 QM/MM IE                SPARCLE-QC CDK2 settings (B3LYP/aug-cc-pVDZ)
+MBIS monomers           SPICE dipeptides conformers HF/MBIS v1          351
+F-SAPT fragments        none; SAPT0/jun-cc-pV(D+d)Z F-SAPT
 ======================  ==============================================  =====
+
+`qcmlforge.qca_training` turns the MBIS, SAPT and F-SAPT records into training
+files for the atomic and pairwise models.
 
 Every example takes ``basis`` so a test can run the same specification at
 STO-3G. SAPT and QM/MM default to ``upstream_psi4=True``, which stock
@@ -258,6 +263,150 @@ def saptdft_singlepoint_example(
     return pd.DataFrame(rows)
 
 
+def mbis_monomer_example(
+    client: PortalClient,
+    dataset_name: str = "Example: HF MBIS multipoles (monomers)",
+    basis: str = "aug-cc-pv(d+d)z",
+    tag: str = "*",
+) -> pd.DataFrame:
+    """HF MBIS charges, dipoles and quadrupoles for small isolated monomers.
+
+    HF/aug-cc-pV(D+d)Z is the level AP-Net2's atomic model is trained on.
+    ``mbis_charges`` computes every multipole up to octupoles. Feed the dataset
+    to `qcmlforge.qca_training.mbis_monomers` to train an ``AtomModel``.
+    """
+    # 1. Dataset and entries: benzene and each monomer of the example dimers.
+    ds = client.add_dataset(
+        "singlepoint",
+        dataset_name,
+        "Benzene and the monomers of the example dimers",
+        existing_ok=True,
+    )
+    entries = {"benzene": Molecule.from_data(GEOMETRIES["benzene"], dtype="psi4")}
+    for name in ("water_dimer", "ammonia_dimer", *FSAPT_FRAGMENTS):
+        dimer = Molecule.from_data(GEOMETRIES[name], dtype="psi4")
+        for i, label in enumerate("AB"):
+            entries[f"{name}-{label}"] = dimer.get_fragment(i)
+    ds.add_entries(
+        [
+            SinglepointDatasetNewEntry(name=name, molecule=molecule)
+            for name, molecule in entries.items()
+        ]
+    )
+
+    # 2. Specification.
+    spec_name = f"hf/{basis} MBIS"
+    ds.add_specification(
+        spec_name,
+        QCSpecification(
+            program="psi4",
+            driver="energy",
+            method="hf",
+            basis=basis,
+            keywords={
+                "guess": "sad",
+                "scf_type": "df",
+                "d_convergence": 8,
+                "scf_properties": ["mbis_charges", "MBIS_VOLUME_RATIOS"],
+                "mbis_maxiter": 1500,
+                "mbis_d_convergence": 9,
+            },
+        ),
+    )
+
+    # 3. Submit and check progress; re-run to collect, as in the examples above.
+    ds.submit(specification_names=[spec_name], tag=tag)
+    print(ds.status_table())
+
+    # 4. Collect finished records.
+    return pd.DataFrame(
+        [
+            {
+                "entry": entry_name,
+                "specification": spec_name,
+                "natoms": len(record.molecule.symbols),
+                "energy": record.properties["return_energy"],
+                "mbis_charges": np.ravel(record.properties["mbis charges"]),
+            }
+            for entry_name, spec_name, record in ds.iterate_records(
+                specification_names=[spec_name], status="complete"
+            )
+        ]
+    )
+
+
+def fsapt_example(
+    client: PortalClient,
+    dataset_name: str = "Example: F-SAPT0 (ethanol dimers)",
+    basis: str = "jun-cc-pv(d+d)z",
+    tag: str = "*",
+) -> pd.DataFrame:
+    """F-SAPT0 on hydrogen-bonded ethanol dimers, with the fragment definitions
+    stored in each entry's attributes.
+
+    ``FISAPT_FSAPT_FILEPATH: "none"`` keeps the localized-orbital energies in
+    the record instead of writing files, so fragments are chosen after the
+    calculation. `qcmlforge.qca_training.fsapt_fragments` applies them.
+    """
+    # 1. Dataset and entries. Fragment atoms count from 1 over the whole dimer.
+    ds = client.add_dataset(
+        "singlepoint",
+        dataset_name,
+        "Ethanol with water and with methylamine",
+        existing_ok=True,
+    )
+    ds.add_entries(
+        [
+            SinglepointDatasetNewEntry(
+                name=name,
+                molecule=Molecule.from_data(GEOMETRIES[name], dtype="psi4"),
+                attributes=fragments,
+            )
+            for name, fragments in FSAPT_FRAGMENTS.items()
+        ]
+    )
+
+    # 2. Specification.
+    spec_name = f"fisapt0/{basis}"
+    ds.add_specification(
+        spec_name,
+        QCSpecification(
+            program="psi4",
+            driver="energy",
+            method="fisapt0",
+            basis=basis,
+            keywords={
+                "guess": "sad",
+                "scf_type": "df",
+                "freeze_core": "true",
+                "FISAPT_FSAPT_FILEPATH": "none",
+            },
+        ),
+    )
+
+    # 3. Submit and check progress; re-run to collect, as in the examples above.
+    ds.submit(specification_names=[spec_name], tag=tag)
+    print(ds.status_table())
+
+    # 4. Collect the whole-dimer components of finished records.
+    return pd.DataFrame(
+        [
+            {
+                "entry": entry_name,
+                "specification": spec_name,
+                **{
+                    term: record.properties[f"sapt {term} energy"]
+                    * HARTREE_TO_KCALMOL
+                    for term in ("total", "elst", "exch", "ind", "disp")
+                },
+            }
+            for entry_name, spec_name, record in ds.iterate_records(
+                specification_names=[spec_name], status="complete"
+            )
+        ]
+    )
+
+
 def manybody_ie_example(
     client: PortalClient,
     dataset_name: str = "Example: wB97M-V CP interaction energies (S22)",
@@ -493,9 +642,23 @@ def cdk2_qmmm_example(
     )
 
 
+# F-SAPT partitions of the ethanol dimers, stored as entry attributes. Cuts go
+# through C-C and C-N single bonds.
+FSAPT_FRAGMENTS = {
+    "ethanol_water": {
+        "fragments_a": {"Methyl": [1, 4, 5, 6], "CH2OH": [2, 3, 7, 8, 9]},
+        "fragments_b": {"Water": [10, 11, 12]},
+    },
+    "ethanol_methylamine": {
+        "fragments_a": {"Methyl": [1, 4, 5, 6], "CH2OH": [2, 3, 7, 8, 9]},
+        "fragments_b": {"Methyl": [10, 12, 13, 14], "NH2": [11, 15, 16]},
+    },
+}
+
 # Geometries (angstrom): S22 dimers from psi4's S22 database; benzene is
 # fragment A of the benzene dimer. Each mm_water_* is a TIP3P-charged water
-# next to fragment B of that dimer (O 2.7 A from its nearest QM atom).
+# next to fragment B of that dimer (O 2.7 A from its nearest QM atom). The
+# ethanol dimers are optimized at HF/6-31G*.
 # no_com/no_reorient keep the frame fixed so the MM charges stay put.
 GEOMETRIES = {
     "water_dimer": """
@@ -574,6 +737,50 @@ H     2.5824943   -0.7163066    2.1437977
 H     3.3030422   -1.7232700    0.0000000
 H     2.5824943   -0.7163066   -2.1437977
 H     1.1338534    1.2920593   -2.1423150
+units angstrom
+no_com
+no_reorient
+""",
+    "ethanol_water": """
+0 1
+C  -1.238879  -0.402956   0.000000
+C   0.004315   0.465432   0.000000
+O   1.126905  -0.370167   0.000000
+H  -2.136659   0.208195   0.000000
+H  -1.253392  -1.039180   0.878278
+H  -1.253392  -1.039180  -0.878278
+H   0.003224   1.112572   0.876468
+H   0.003224   1.112572  -0.876468
+H   1.917307   0.157767   0.000000
+--
+0 1
+O   3.776803   0.995457   0.000000
+H   4.250272   0.674744   0.756386
+H   4.250272   0.674744  -0.756386
+units angstrom
+no_com
+no_reorient
+""",
+    "ethanol_methylamine": """
+0 1
+C  -1.260361  -0.332562  -0.014240
+C   0.064426   0.404285   0.045616
+O   1.088558  -0.498215  -0.245603
+H  -2.087231   0.336155   0.207356
+H  -1.270476  -1.145335   0.703924
+H  -1.411025  -0.753746  -1.002327
+H   0.197819   0.839846   1.036536
+H   0.057756   1.230189  -0.666428
+H   1.929631  -0.046756  -0.209575
+--
+0 1
+C   4.349280   0.404755   1.248194
+N   3.783332   0.796758  -0.036923
+H   5.400036   0.663595   1.367804
+H   4.245511  -0.666234   1.369599
+H   3.789663   0.881428   2.043703
+H   4.288259   0.368316  -0.789146
+H   3.854821   1.787522  -0.168488
 units angstrom
 no_com
 no_reorient

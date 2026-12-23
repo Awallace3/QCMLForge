@@ -77,12 +77,13 @@ demonstrates a complete workflow of using QCArchive to generate QM data and
 then training AP-Net models with QCMLForge.
 
 ## QCArchive dataset examples
-`qcmlforge.qca_datasets` has worked QCArchive examples on small S22 dimers:
+`qcmlforge.qca_datasets` has worked QCArchive examples on small dimers:
 
 - PBE0 energies, gradients, and MBIS charges
 - SAPT(DFT)
 - qcmanybody counterpoise interaction energies
 - QM/MM interaction energies, with a CDK2 protein-ligand variant
+- HF MBIS multipoles and F-SAPT0 fragments, for training
 
 Each example takes a dataset through creation, submission, a status check,
 and collection into a pandas DataFrame. The specifications are copied from
@@ -96,6 +97,11 @@ conda env create -f examples/qca/environment.yml && conda activate qcml-qca
 pip install --no-deps -e .
 python -m pytest tests/test_qca_examples_snowflake.py
 ```
+
+`qcmlforge.qca_training` turns finished records into training files for the
+`AtomModel` (MBIS multipoles), AP2 (SAPT components) and AP2 finetuning on
+F-SAPT fragments. See
+[Train on the records](examples/qca/README.md#train-on-the-records).
 
 ## Co-training datasets
 
