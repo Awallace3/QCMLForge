@@ -166,6 +166,10 @@ def sapt_dimers(
     return pd.DataFrame(rows)
 
 
+class PartitionError(ValueError):
+    """psi4 could not partition any of the requested F-SAPT records."""
+
+
 def functional_group_fragments(molecule) -> dict:
     """Partition a dimer into functional groups for :func:`fsapt_fragments`.
 
@@ -352,7 +356,7 @@ def fsapt_fragments(
             f"{entry_name!r}: {error}"
         )
         if not rows:
-            raise ValueError(message)
+            raise PartitionError(message)
         print(f"Skipped: {message}")
     return pd.DataFrame(rows)
 

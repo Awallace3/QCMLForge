@@ -4,8 +4,9 @@
     python scripts/build_splinter_fsapt.py label raw_records data_fsapt \\
         --test-ids 225K_saptpbe0-d4_totals_test.pkl --workers 8
 
-`fetch` only reads the server named by QCF_ADDRESS (with QCF_USERNAME and
-QCF_PASSWORD) and can be rerun to resume. `label` needs psi4. It cuts every
+`fetch` only reads the server named by QCF_URL (with QCF_USERNAME and
+QCF_PASSWORD). Rerun it to resume; delete a chunk to pick up records that
+finished after it was saved. `label` needs psi4. It cuts every
 dimer into functional groups and writes one row per fragment pair, plus the
 whole dimer, for `ds_root="data_fsapt"`, `ds_spec_type="qca"` and
 `ds_type="fsapt_energies"`. No new QM is needed, and other partitions can be
@@ -18,7 +19,6 @@ parameters and unscaled induction, so do not add it.
 """
 
 import argparse
-import os
 import pickle
 import random
 from concurrent.futures import ProcessPoolExecutor
@@ -41,15 +41,9 @@ CHUNK = 500
 
 
 def _dataset():
-    from qcportal import PortalClient
+    from qcmlforge.qca_datasets import get_client
 
-    client = PortalClient(
-        os.environ["QCF_ADDRESS"],
-        username=os.environ.get("QCF_USERNAME"),
-        password=os.environ.get("QCF_PASSWORD"),
-        verify=False,
-    )
-    return client.get_dataset_by_id(DATASET[1])
+    return get_client().get_dataset_by_id(DATASET[1])
 
 
 def fetch_chunks(chunks: list[tuple[int, list[str]]], out: Path) -> int:
@@ -133,7 +127,10 @@ def label_chunk(path: Path) -> pd.DataFrame:
             name: qt.functional_group_fragments(record.molecule)
             for name, record in records.items()
         }
-        frames.append(qt.fsapt_fragments(dataset, spec, fragments))
+        try:
+            frames.append(qt.fsapt_fragments(dataset, spec, fragments))
+        except qt.PartitionError as error:
+            print(f"Skipped {path.name}, {spec}: {error}")
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
