@@ -36,6 +36,10 @@ from .ap2_fused_ds import reads_raw_file, remaining_rows
 from .ap3_fused_ds import dimer_fused_data, qcel_inputs_are_split_db
 import json
 
+# Bump whenever caches built from the raw files by older code become wrong.
+# 2: fragment B indices count from 0 (unversioned caches are off by one atom).
+FSAPT_CACHE_VERSION = 2
+
 ###############################
 #######   PairDataset   #######
 ###############################
@@ -880,6 +884,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
         self._init_lmdb_path(root)
         self._init_lmdb()
+        self._check_cache_version()
 
         super(ap3_fused_fsapt_module_dataset_lmdb, self).__init__(
             root, transform, pre_transform
@@ -947,6 +952,30 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 self._length = 0
                 self._raw_cursor = 0
                 return
+
+    def _check_cache_version(self):
+        """Raise if the cache was built from raw files by an older loader.
+
+        `force_reprocess` does not help such a cache, because processing resumes
+        after the rows already stored. Caches of caller-provided molecules
+        (``spec_type=None``) never went through the raw-file loader.
+        """
+        if self.lmdb_env is None or self.spec_type is None:
+            return
+        with self.lmdb_env.begin() as txn:
+            metadata_bytes = txn.get(b"__metadata__")
+        if metadata_bytes is None:
+            return
+        version = self.json.loads(metadata_bytes.decode("utf-8")).get("cache_version")
+        if version != FSAPT_CACHE_VERSION:
+            self._close_lmdb()
+            raise RuntimeError(
+                f"The F-SAPT cache {self.lmdb_path} has version {version}, but "
+                f"this code needs {FSAPT_CACHE_VERSION}. Caches without a version "
+                "can have monomer B fragments shifted by one atom. Move or delete "
+                "that folder to rebuild it from the raw files; force_reprocess "
+                "does not replace it."
+            )
 
     def _close_lmdb(self):
         """Close LMDB environment"""
@@ -1147,6 +1176,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 "r_cut": self.r_cut,
                 "r_cut_im": self.r_cut_im,
                 "spec_type": self.spec_type,
+                "cache_version": FSAPT_CACHE_VERSION,
             }
             txn.put(b"__metadata__", self.json.dumps(metadata).encode("utf-8"))
 

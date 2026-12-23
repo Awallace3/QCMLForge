@@ -4,8 +4,14 @@ Records are stand-ins with the fields qcportal returns, so no server or psi4 is
 needed. tests/test_qca_examples_snowflake.py covers real records.
 """
 
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
+import lmdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -276,6 +282,75 @@ def test_rewriting_an_open_lmdb_is_rejected(dimers, tmp_path):
     del dataset
     qt.write_dimers(df[:2], df[2:3], tmp_path)
     assert len(_split_all_dataset(ap2_fused_module_dataset_lmdb, tmp_path)) == 3
+
+
+def _set_cache_version(path, version):
+    """Rewrite an F-SAPT cache's metadata as if other code had built it."""
+    with lmdb.open(str(path)) as env, env.begin(write=True) as txn:
+        metadata = json.loads(txn.get(b"__metadata__"))
+        metadata.pop("cache_version")
+        if version is not None:
+            metadata["cache_version"] = version
+        txn.put(b"__metadata__", json.dumps(metadata).encode())
+
+
+@pytest.mark.parametrize("version", [None, 1])
+@pytest.mark.parametrize("force_reprocess", [False, True])
+def test_outdated_fsapt_cache_is_rejected(version, force_reprocess, fsapt, tmp_path):
+    def dataset(**options):
+        return _split_all_dataset(
+            ap3_fused_fsapt_module_dataset_lmdb, tmp_path, **options
+        )
+
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    assert len(dataset()) == 12
+    assert len(dataset()) == 12  # a current cache reopens
+    cache = tmp_path / "processed" / "lmdb_ap3_fused_fsapt_spec_qca"
+    _set_cache_version(cache, version)
+    with pytest.raises(RuntimeError, match="shifted by one atom"):
+        dataset(force_reprocess=force_reprocess)
+    assert cache.exists()
+    shutil.rmtree(cache)
+    assert len(dataset()) == 12
+
+
+def test_model_rejects_an_outdated_fsapt_cache(fsapt, tmp_path):
+    _fsapt_model(fsapt, tmp_path)
+    cache = tmp_path / "processed" / "lmdb_ap3_fused_fsapt_train_spec_qca"
+    _set_cache_version(cache, None)
+    with pytest.raises(RuntimeError, match="shifted by one atom"):
+        APNet2_AM_Model(
+            atom_model=AtomModel().model,
+            ds_root=str(tmp_path),
+            ds_spec_type="qca",
+            ds_type="fsapt_energies",
+            ignore_database_null=False,
+            ds_skip_compile=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "multiplicity, affected, message",
+    [
+        ([1, 1, 1, 1], False, "ok"),
+        ([1, 2, 1, 1], True, "first at row 1"),
+        ([1, 1, 1, 2], False, "only at the end"),
+    ],
+)
+def test_hirshfeld_check_script(multiplicity, affected, message, monomers, tmp_path):
+    """NH2 radicals stand in for the rows the old singlet-only loader skipped."""
+    df = qt.mbis_monomers(monomers[1], SPEC)[:4].copy()
+    df["volume ratios"] = df["valence widths"] = [np.ones((3, 1))] * 4
+    radical = np.asarray(multiplicity) == 2
+    df["Z"] = [np.array([7, 1, 1]) if r else z for r, z in zip(radical, df["Z"])]
+    df["molecular_multiplicity"] = multiplicity
+    (path,) = qt.write_monomers(df, tmp_path)
+    script = Path(__file__).parents[1] / "scripts" / "check_hirshfeld_skips.py"
+    result = subprocess.run(
+        [sys.executable, script, path, "--workers", "1"], capture_output=True, text=True
+    )
+    assert result.returncode == int(affected), result.stderr
+    assert message in result.stdout
 
 
 def test_skipped_monomers_keep_hirshfeld_rows_aligned(monomers, tmp_path):
