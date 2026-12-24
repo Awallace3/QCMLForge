@@ -103,6 +103,11 @@ python -m pytest tests/test_qca_examples_snowflake.py
 F-SAPT fragments. See
 [Train on the records](examples/qca/README.md#train-on-the-records).
 
+## Co-training datasets
+
+For joint total-energy/force and SAPT training, see the
+[memory-mapped dataset and batching example](docs/cotrain-datasets.md).
+
 ## Inference
 ### Pretrained weights
 Pretrained weights are not shipped with the package. They are downloaded from
