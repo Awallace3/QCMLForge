@@ -60,14 +60,15 @@ reshuffle the input lists before resuming.
 `qcmlforge.qca_training` writes the SAPT side from finished records:
 
 ```python
-from qcmlforge import qca_datasets as qd, qca_training as qt
+from qcmlforge import qca_datasets as qd, qca_training as qt, splits
 
 ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
-train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"))
-qt.write_cotrain_dimers(train, test, "sapt")  # sapt/train and sapt/test
+parts = splits.split(qt.sapt_dimers(ds, "my spec"), "system")
+qt.write_cotrain_dimers(**parts, root="sapt")  # sapt/train, sapt/val, sapt/test
 ```
 
-`examples/qca/` runs this end to end. There is no writer for the TE side yet.
+`examples/qca/collect/main.py` writes such a split and
+`examples/qca/cotrain/main.py` loads a batch of it. There is no writer for the TE side yet.
 
 ## Split format
 

@@ -1027,7 +1027,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 "90K_fsaptpbe0-d4_fsapt_test.pkl",
             ]
         elif self.spec_type == "qca":
-            return ["fsapt_qca_train.pkl", "fsapt_qca_test.pkl"]
+            return atomic_datasets.qca_raw_files(self.raw_dir, "fsapt", self.split)
 
     @property
     def processed_file_names(self):

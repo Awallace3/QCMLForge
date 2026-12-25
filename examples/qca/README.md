@@ -23,7 +23,7 @@ Every example takes `basis`. The default is the production basis, and
 
 `saptdft`, `qmmm` and `cdk2` take `upstream_psi4`, which defaults to `True`.
 The specs then run on stock conda-forge psi4. `upstream_psi4=False`
-(`--no-upstream-psi4` in `run_examples.py`) gives the production specs:
+gives the production specs:
 
 - `saptdft` becomes SAPT(PBE0)-D4(I) with CPKS induction, einsums and cuEST.
 - `qmmm` and `cdk2` build J/K on the GPU through cuEST.
@@ -54,19 +54,28 @@ missing, so GitHub CI never runs it:
 python -m pytest tests/test_qca_examples_snowflake.py -v
 ```
 
-The same run from the command line prints the DataFrames:
+The example scripts are short `main.py` files without command-line options. Edit
+the settings at the top of `main()`, then run the file:
+
+| Script | Environment | What it does |
+|---|---|---|
+| `compute/main.py` | `qcml-qca` | computes the examples above, except `cdk2`, and prints the DataFrames |
+| `collect/main.py` | `qcml-qca` | computes three datasets, splits them, writes the training files |
+| `train/main.py` | `qcml` | trains on those files |
+| `cotrain/main.py` | `qcml` | loads a co-training batch of the collected dimers |
+| `split/main.py` | either | splits a small table in several ways and adds data to a split |
 
 ```bash
-python examples/qca/run_examples.py --snowflake --basis sto-3g \
-    --workers 20 dft saptdft mbis fsapt manybody qmmm
+python examples/qca/compute/main.py    # about 90 s with 16 workers
 ```
 
 Against an existing server:
 
 1. Export `QCF_URL`, `QCF_USERNAME`, and `QCF_PASSWORD`. Keep them out of code
    and git.
-2. Run `python examples/qca/run_examples.py dft manybody --tag my_tag` to
-   submit. Run it again later to collect.
+2. Call an example with `client = qd.get_client()` and
+   `qd.dft_singlepoint_example(client, tag="my_tag")` to submit. Call it again
+   later to collect.
 3. Serve `my_tag` with a compute manager: fill in a copy of `manager.yml`,
    then run `qcfractal-compute-manager --config my_manager.yml`.
 
@@ -84,26 +93,28 @@ load with `ds_spec_type="qca"`:
 
 The whole path takes about a minute at STO-3G. Collecting F-SAPT needs psi4
 and training needs PyTorch, so the two scripts run in different environments
-and share only the files under `--root`:
+and share only the files under `root`, which is `data_qca` in both:
 
 ```bash
 conda activate qcml-qca
-python examples/qca/training_data.py --root data_qca --snowflake --basis sto-3g
+python examples/qca/collect/main.py
 conda activate qcml
-python examples/qca/train_from_qca.py --root data_qca
+python examples/qca/train/main.py
 ```
 
-`train_from_qca.py` prints one sample and one batch of each PyTorch dataset
-before training on it.
+`train/main.py` prints one sample and one batch of the AP2 dataset before
+training on it.
 
 For your own dataset:
 
 ```python
-from qcmlforge import qca_datasets as qd, qca_training as qt
+from qcmlforge import qca_datasets as qd, qca_training as qt, splits
 
 ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
-train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"), test_fraction=0.1)
-qt.write_dimers(train, test, "data_qca")
+parts = splits.split(
+    qt.sapt_dimers(ds, "my spec"), "system", {"train": 0.8, "val": 0.1, "test": 0.1}
+)
+qt.write_dimers(**parts, root="data_qca")
 ```
 
 The models build their PyTorch dataset from these files when given
@@ -136,8 +147,10 @@ for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_upd
   frames. Check that no entry appears twice.
 - **Level of theory is up to you.** The label columns are always called
   `Elst_aug` and so on, whatever the basis.
-- **Splits are by entry name.** Conformers or scan points of one system have
-  different names and can land on both sides. Split those yourself.
+- **Choose what the split keeps together.** `split_by_entry` lets conformers and
+  scan points of one system land on both sides. `docs/growing-datasets.md` has
+  stricter splits, shows how to use your own, and how to add data after training.
+  `split/main.py` shows them on a small table, without a server.
 - **Atomic models take monomers only.** `mbis_monomers` skips molecules with
   more than one fragment. The loaders skip molecules with elements they do not
   support.
@@ -181,6 +194,10 @@ for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_upd
   ghosted roles by masking `real`, which keeps atom order and frame. Keep
   cuEST QM regions small: CDK2's 206-atom region needed a 466 GB GPU
   workspace, and its one-residue region runs in seconds.
+- **STO-3G SAPT(DFT) dispersion is not reproducible.** Identical runs on psi4
+  1.11 gave -0.10, -0.003 and +0.02 kcal/mol for the ammonia dimer. In
+  aug-cc-pV(D+d)Z three runs agreed to 1e-6. Use STO-3G only to check that
+  things run.
 - **Cost surprises.** wB97M-V's VV10 term makes even an STO-3G benzene dimer
   take minutes per core, so the manybody example uses ammonia. psi4's DF and
   SAPT scratch goes to the manager's `scratch_directory`, so put it on a big
