@@ -168,6 +168,10 @@ qt.write_dimers(**parts, root="data_qca")
   ghosted roles by masking `real`, which keeps atom order and frame. Keep
   cuEST QM regions small: CDK2's 206-atom region needed a 466 GB GPU
   workspace, and its one-residue region runs in seconds.
+- **STO-3G SAPT(DFT) dispersion is not reproducible.** Identical runs on psi4
+  1.11 gave -0.10, -0.003 and +0.02 kcal/mol for the ammonia dimer. In
+  aug-cc-pV(D+d)Z three runs agreed to 1e-6. Use STO-3G only to check that
+  things run.
 - **Cost surprises.** wB97M-V's VV10 term makes even an STO-3G benzene dimer
   take minutes per core, so the manybody example uses ammonia. psi4's DF and
   SAPT scratch goes to the manager's `scratch_directory`, so put it on a big

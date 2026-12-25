@@ -73,6 +73,12 @@ def _complete_records(ds, specification_name, n_fragments, entry_names):
         print(f"Skipped {count} records: {reason}")
 
 
+def _table(rows: list[dict]) -> pd.DataFrame:
+    """Rows sorted by entry name. The server returns records in any order, and a
+    split of the same rows in another order would differ."""
+    return pd.DataFrame(sorted(rows, key=lambda row: row["entry_name"]))
+
+
 def _monomers(molecule) -> dict:
     """RA/RB (angstrom), ZA/ZB and TQA/TQB of a two-fragment molecule."""
     geometry = np.asarray(molecule.geometry).reshape(-1, 3) * BOHR_TO_ANGSTROM
@@ -131,7 +137,7 @@ def mbis_monomers(
             if f"mbis {name}" in properties:
                 row[name] = np.reshape(properties[f"mbis {name}"], (natom, 1))
         rows.append(row)
-    return pd.DataFrame(rows)
+    return _table(rows)
 
 
 def sapt_dimers(
@@ -165,7 +171,7 @@ def sapt_dimers(
                 },
             }
         )
-    return pd.DataFrame(rows)
+    return _table(rows)
 
 
 def fsapt_fragments(
@@ -256,7 +262,7 @@ def fsapt_fragments(
                     "F-Total": pair["Total"],
                 }
             )
-    return pd.DataFrame(rows)
+    return _table(rows)
 
 
 def split_by_entry(

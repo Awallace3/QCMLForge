@@ -15,7 +15,8 @@ approximate, because groups stay whole. `split` prints the actual ones and warns
 one is more than 5 percentage points off.
 
 `seed` (42 by default) changes which groups go where. The same seed and the same rows
-in the same order give the same split.
+in the same order give the same split. `sapt_dimers` and the other collectors sort their
+rows by entry name, so collecting the same records again gives the same order.
 
 `python examples/qca/split/main.py` runs the main steps of this page on a small
 table, without a server. Edit the settings at the top of its `main()` to try others.

@@ -155,6 +155,16 @@ def test_mbis_monomers_needs_multipoles(dimers):
         qt.mbis_monomers(ds, "missing")
 
 
+def test_rows_do_not_depend_on_record_order():
+    """The server's order varies, and the split depends on the row order."""
+    records = [(f"w{i}", _molecule(f"0 1\n{WATER}"), _mbis(3, i)) for i in range(4)]
+    first, second = (
+        qt.mbis_monomers(_dataset(r), SPEC) for r in (records, records[::-1])
+    )
+    assert list(second["entry_name"]) == ["w0", "w1", "w2", "w3"]
+    pd.testing.assert_frame_equal(first, second)
+
+
 def test_sapt_dimers_units_and_charges(dimers):
     df = qt.sapt_dimers(dimers, SPEC)
     assert len(qt.sapt_dimers(dimers, SPEC, entry_names=["dimer3"])) == 1
