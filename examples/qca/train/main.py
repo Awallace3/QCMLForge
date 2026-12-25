@@ -28,6 +28,7 @@ def main():
     atom.train(
         n_epochs=epochs, batch_size=4, model_path=f"{root}/am.pt", skip_compile=True
     )
+    atom.set_pretrained_model(model_path=f"{root}/am.pt")  # best epoch, not the last
 
     # An ordinary PyTorch dataset: one graph per dimer. The model would build the
     # same ones from ds_root and ds_spec_type, as in steps 1 and 3.
