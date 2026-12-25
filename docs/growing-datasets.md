@@ -27,6 +27,8 @@ Monomers are recognized by formula and charge, so isomers count as one.
 Your own splitter is a function that names the split of each row:
 
 ```python
+import numpy as np
+
 def largest_to_test(df, fractions, existing, seed):
     size = df["ZA"].map(len) + df["ZB"].map(len)
     rank = size.rank(method="first", pct=True)

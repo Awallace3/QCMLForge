@@ -661,6 +661,10 @@ def test_atom_model_keeps_a_written_monomer_split(monomers, tmp_path):
         positions = [item.R.numpy() for item in (*train, *test)]
         np.testing.assert_allclose(positions, np.stack(waters["R"]), atol=1e-5)
         assert (len(train), len(test)) == (7, 3)
+    # Testing mode reads one file for every split, so it must stay one dataset.
+    waters.to_pickle(tmp_path / "raw" / "testing.pkl")
+    model = AtomModel(ds_testing=True, ds_max_size=10, **options)
+    assert not isinstance(model.dataset, list)
     # Writing everything to one file would make AtomModel draw a new split.
     with pytest.raises(ValueError, match="pass test="):
         qt.write_monomers(waters, tmp_path)

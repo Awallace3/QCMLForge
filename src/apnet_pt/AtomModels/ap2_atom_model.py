@@ -562,8 +562,11 @@ class AtomModel:
         mp.set_sharing_strategy("file_system")
         split_dbs = [7]
         # qca_training.write_monomers writes either one file or one per split.
-        if ds_root and os.path.exists(
-            os.path.join(ds_root, "raw", "monomers_qca_train.pkl")
+        # Testing mode reads testing.pkl whatever the split, so it has only one.
+        if (
+            ds_root
+            and not ds_testing
+            and os.path.exists(os.path.join(ds_root, "raw", "monomers_qca_train.pkl"))
         ):
             split_dbs.append("qca")
         if (

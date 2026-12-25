@@ -51,6 +51,13 @@ import qcelemental as qcel
 
 ROUND = "round"
 SPLITS = ("train", "val", "test")
+# What an entry name stands for; labels are fixed by these and the specification.
+IDENTITY_COLUMNS = (
+    "spec_name",
+    *("Z", "R", "TQ", "molecular_multiplicity"),
+    *("ZA", "ZB", "RA", "RB", "TQA", "TQB"),
+    *("Frag1_indices", "Frag2_indices"),
+)
 DEFAULT_FRACTIONS = {"train": 0.8, "val": 0.1, "test": 0.1}
 
 Splits = dict[str, pd.DataFrame]
@@ -169,30 +176,55 @@ def by_group(group: Group) -> Splitter:
         candidates = list(rows_of)
         order = np.random.default_rng(seed).permutation(len(candidates))
         labels = np.full(len(df), "train", dtype=object)
+        n_free = {key: len(rows) for key, rows in rows_of.items()}
 
         def free_rows(key: str) -> tuple[list[int], int]:
             rows = [row for row in rows_of[key] if labels[row] == "train"]
             return rows, len(np.unique(entries[rows]))
 
-        for name in held_out:
+        def emptied_by(rows: list[int]) -> list[str]:
+            """Groups that have no free rows left once `rows` are taken."""
+            taken = Counter(key for row in rows for key in keys[row] if key in n_free)
+            return [key for key, count in taken.items() if n_free[key] == count]
+
+        def take(rows: list[int], name: str) -> None:
+            labels[rows] = name
+            for row in rows:
+                for key in keys[row]:
+                    if key in n_free:
+                        n_free[key] -= 1
+                        if not n_free[key]:
+                            del n_free[key]
+
+        for position, name in enumerate(held_out):
+            # A first split must leave a group for train and each later split.
+            reserved = 0 if existing else len(held_out) - position
             held = known.get(name, set()).difference(
                 *(known.get(other, set()) for other in used[name])
             )
-            for row, row_keys in enumerate(keys):
-                if labels[row] == "train" and not held.isdisjoint(row_keys):
-                    labels[row] = name
+            take(
+                [
+                    row
+                    for row, row_keys in enumerate(keys)
+                    if labels[row] == "train" and not held.isdisjoint(row_keys)
+                ],
+                name,
+            )
             left = sizes[name] - len(np.unique(entries[labels == name]))
             for i in order:
                 if left <= 0:
                     break
                 rows, size = free_rows(candidates[i])
-                if 0 < size <= left:
-                    labels[rows] = name
+                if (
+                    0 < size <= left
+                    and len(n_free) - len(emptied_by(rows)) >= reserved
+                ):
+                    take(rows, name)
                     left -= size
             if not existing and name not in labels:  # every group was too large
                 options = [free_rows(key) for key in candidates]
                 rows, _ = min((o for o in options if o[1]), key=lambda o: o[1])
-                labels[rows] = name
+                take(rows, name)
         return labels
 
     return splitter
@@ -321,8 +353,9 @@ def extend(
     comparing models across rounds.
 
     Entries that are already present are skipped, so it is safe to pass a whole
-    dataset again. An entry whose geometry or specification changed raises,
-    because its name no longer identifies one training example. Use the same
+    dataset again. An entry whose geometry, charges, specification or F-SAPT
+    fragments changed raises, because its name no longer identifies the same
+    training example. Use the same
     `splitter` every time: a looser one lets related systems cross over.
     """
     fractions = {"train": 1.0} if fractions is None else fractions
@@ -397,14 +430,24 @@ def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
     named = [part for part in old.values() if "entry_name" in part]
     if "entry_name" not in new or not named:
         return new.reset_index(drop=True)
-    before = pd.concat(named).drop_duplicates("entry_name").set_index("entry_name")
-    present = new["entry_name"].isin(before.index)
-    again = new[present].drop_duplicates("entry_name")
-    before = before.loc[again["entry_name"]]
-    for column in ("spec_name", "Z", "R", "ZA", "ZB", "RA", "RB"):
+    before = pd.concat(named)
+    present = new["entry_name"].isin(before["entry_name"])
+    # Entries can have several rows. A stable sort lines them up in both tables.
+    again = new[present].sort_values("entry_name", kind="stable")
+    before = before[before["entry_name"].isin(again["entry_name"])]
+    before = before.sort_values("entry_name", kind="stable")
+    counts = again["entry_name"].value_counts(), before["entry_name"].value_counts()
+    changed = counts[0].sub(counts[1]).loc[lambda difference: difference != 0]
+    if len(changed):
+        raise ValueError(
+            f"entry {changed.index[0]!r} is already in the split with another number "
+            "of rows; rename the new entry, or rebuild the split"
+        )
+    for column in IDENTITY_COLUMNS:
         if column not in again or column not in before:
             continue
-        for name, now, then in zip(before.index, again[column], before[column]):
+        rows = zip(again["entry_name"], again[column], before[column])
+        for name, now, then in rows:
             if not _same(now, then):
                 raise ValueError(
                     f"entry {name!r} is already in the split with another {column}; "

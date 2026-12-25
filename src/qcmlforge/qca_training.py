@@ -266,7 +266,7 @@ def split_by_entry(
 
     Each side gets at least one entry. Entries that are conformers or
     separations of one system still count as different entries; use
-    `qcmlforge.splits.split` with ``group_by="system"`` to keep them together.
+    ``qcmlforge.splits.split(df, "system")`` to keep them together.
     """
     parts = splits.split(
         df, "entry", {"train": 1 - test_fraction, "test": test_fraction}, seed

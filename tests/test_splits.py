@@ -298,6 +298,35 @@ def test_split_like_follows_the_dimers():
         splits.split_like(parts["train"], parts, "entry")
 
 
+def test_small_groups_are_shared_between_val_and_test():
+    """Test must not take every group that is small enough for val."""
+    for sizes in ([100, 1, 1], [1, 100, 1], [50, 50, 1, 1], [5, 1, 1, 1]):
+        names = [f"g{i}" for i, n in enumerate(sizes) for _ in range(n)]
+        df = pd.DataFrame({"system_id": names})
+        for seed in range(5):
+            parts = splits.split(df, "system_id", seed=seed)
+            assert len(parts["train"]) >= 0.7 * len(df) or len(sizes) == 4
+            assert all(len(part) for part in parts.values())
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [("TQA", 1), ("Frag2_indices", [4]), ("molecular_multiplicity", 2)],
+)
+def test_changed_later_rows_of_an_entry_are_rejected(column, value):
+    fragments = pd.concat([_dimers(PAIRS[:6])] * 2, ignore_index=True).assign(
+        molecular_multiplicity=1, Frag2_indices=[[3]] * 12
+    )
+    parts = splits.split(fragments, "entry")
+    assert _sizes(splits.extend(parts, fragments, "entry")) == _sizes(parts)
+    changed = fragments.copy()
+    changed.at[11, column] = value
+    with pytest.raises(ValueError, match=f"another {column}"):
+        splits.extend(parts, changed, "entry")
+    with pytest.raises(ValueError, match="another number of rows"):
+        splits.extend(parts, fragments[:-1], "entry")
+
+
 def test_drop_groups_removes_a_benchmark():
     kept = splits.drop_groups(_dimers(PAIRS, range(2)), _dimers(PAIRS[:5]), "system")
     assert len(kept) == 2 * (len(PAIRS) - 5)
