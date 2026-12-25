@@ -95,11 +95,13 @@ python examples/qca/train_from_qca.py --root data_qca
 For your own dataset:
 
 ```python
-from qcmlforge import qca_datasets as qd, qca_training as qt
+from qcmlforge import qca_datasets as qd, qca_training as qt, splits
 
 ds = qd.get_client().get_dataset("singlepoint", "my SAPT dataset")
-train, test = qt.split_by_entry(qt.sapt_dimers(ds, "my spec"), test_fraction=0.1)
-qt.write_dimers(train, test, "data_qca")
+parts = splits.split(
+    qt.sapt_dimers(ds, "my spec"), "system", {"train": 0.8, "val": 0.1, "test": 0.1}
+)
+qt.write_dimers(**parts, root="data_qca")
 ```
 
 `train_models.py` reads the same files with `--spec_type_am qca` or
@@ -111,8 +113,9 @@ qt.write_dimers(train, test, "data_qca")
   frames. Check that no entry appears twice.
 - **Level of theory is up to you.** The label columns are always called
   `Elst_aug` and so on, whatever the basis.
-- **Splits are by entry name.** Conformers or scan points of one system have
-  different names and can land on both sides. Split those yourself.
+- **Choose what the split keeps together.** `split_by_entry` lets conformers and
+  scan points of one system land on both sides. `docs/growing-datasets.md` has
+  stricter splits, shows how to use your own, and how to add data after training.
 - **Atomic models take monomers only.** `mbis_monomers` skips molecules with
   more than one fragment. The loaders skip molecules with elements they do not
   support.

@@ -16,6 +16,10 @@ collect only part of a large dataset. Writing puts it in
 ``root`` being the model's ``ds_root``. It also deletes what the loaders cached
 in ``<root>/processed/`` from an earlier version of the same file.
 
+`qcmlforge.splits` divides the rows into train, val and test, and adds new rows
+to a split that `read_split` loads back. The models train on train and keep the
+epoch that is best on val. Without a val file they use test for that.
+
 Geometries are written in angstrom, multipoles in atomic units and energies in
 kcal/mol. The files hold only NumPy arrays and scalars, so they can be written
 in one environment and read in another. Nothing here imports PyTorch, and only
@@ -34,13 +38,13 @@ import numpy as np
 import pandas as pd
 import qcelemental as qcel
 
+from . import splits
+
 HARTREE_TO_KCALMOL = 627.5094737775374
 BOHR_TO_ANGSTROM = qcel.constants.conversion_factor("bohr", "angstrom")
 QUADRUPOLE_COMPONENTS = np.triu_indices(3)  # xx, xy, xz, yy, yz, zz
 
 MONOMER_FILE = "monomers_qca.pkl"
-DIMER_FILES = ("dimers_qca_train.pkl", "dimers_qca_test.pkl")
-FSAPT_FILES = ("fsapt_qca_train.pkl", "fsapt_qca_test.pkl")
 
 
 def _complete_records(ds, specification_name, n_fragments, entry_names):
@@ -261,19 +265,13 @@ def split_by_entry(
     """Split into train and test, keeping all rows of an entry on one side.
 
     Each side gets at least one entry. Entries that are conformers or
-    separations of one system still count as different entries; split those
-    yourself and pass the pair to the ``write_*`` functions.
+    separations of one system still count as different entries; use
+    `qcmlforge.splits.split` with ``group_by="system"`` to keep them together.
     """
-    entries = df["entry_name"].unique()
-    if len(entries) < 2:
-        raise ValueError(f"need at least 2 entries to split, got {len(entries)}")
-    n_test = min(max(1, round(len(entries) * test_fraction)), len(entries) - 1)
-    test = np.random.default_rng(seed).permutation(entries)[:n_test]
-    in_test = df["entry_name"].isin(test)
-    return (
-        df[~in_test].reset_index(drop=True),
-        df[in_test].reset_index(drop=True),
+    parts = splits.split(
+        df, "entry", {"train": 1 - test_fraction, "test": test_fraction}, seed
     )
+    return parts["train"], parts["test"]
 
 
 def _check_not_open(caches: list[Path]) -> None:
@@ -307,13 +305,18 @@ def _write(frames, names, processed, root) -> list[Path]:
     raw = Path(root) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     paths = [raw / name for name in names]
-    for frame, path in zip(frames, paths):
+    # The files are the only record of the split, so an interrupted write must
+    # not damage them: replace them only once all of them are complete.
+    partial = [path.with_suffix(".tmp") for path in paths]
+    for frame, path in zip(frames, partial):
         # pandas 3 pickles its string dtype in a form pandas 2 cannot read, and
         # the training environment may have either, so store plain objects.
         strings = frame.select_dtypes("string").columns
         frame = frame.astype({column: object for column in strings})
         frame.columns = frame.columns.astype(object)
         frame.to_pickle(path)
+    for frame, path, complete in zip(frames, paths, partial):
+        complete.replace(path)
         print(f"Wrote {len(frame)} rows to {path}")
     for stale in caches:
         if stale.is_dir():
@@ -323,27 +326,85 @@ def _write(frames, names, processed, root) -> list[Path]:
     return paths
 
 
-def write_monomers(df: pd.DataFrame, root: str | Path) -> list[Path]:
-    """Write `mbis_monomers` output; ``AtomModel.train`` splits it itself."""
-    return _write([df], [MONOMER_FILE], ["data_spec_qca_*.pt"], root)
+def _write_splits(kind, parts, processed, root) -> list[Path]:
+    """Write ``<kind>_qca_<split>.pkl`` for each split that is not None."""
+    parts = {name: part for name, part in parts.items() if part is not None}
+    dropped = [
+        name
+        for name in splits.SPLITS
+        if name not in parts and _split_path(root, kind, name).exists()
+    ]
+    if dropped:
+        raise ValueError(
+            f"{root} already has {kind} for {dropped}, which this write leaves out; "
+            "pass them too, or write to another root"
+        )
+    names = [_split_path(root, kind, name).name for name in parts]
+    return _write(list(parts.values()), names, processed, root)
+
+
+def _split_path(root: str | Path, kind: str, split: str) -> Path:
+    return Path(root) / "raw" / f"{kind}_qca_{split}.pkl"
+
+
+def read_split(root: str | Path, kind: str = "dimers") -> splits.Splits:
+    """Read back the splits that a ``write_*`` function put under `root`.
+
+    `kind` is ``"dimers"``, ``"fsapt"`` or ``"monomers"``.
+    """
+    paths = {name: _split_path(root, kind, name) for name in splits.SPLITS}
+    parts = {name: pd.read_pickle(p) for name, p in paths.items() if p.exists()}
+    if not parts:
+        raise FileNotFoundError(f"no {kind} splits in {Path(root) / 'raw'}")
+    return parts
+
+
+def write_monomers(
+    train: pd.DataFrame,
+    root: str | Path,
+    test: pd.DataFrame | None = None,
+    val: pd.DataFrame | None = None,
+) -> list[Path]:
+    """Write `mbis_monomers` rows: all of them, or one table per split.
+
+    With only one table, ``AtomModel.train`` splits the rows itself, and splits
+    them anew whenever rows are added. Pass `test` when the data will grow.
+    """
+    if test is None and val is None:
+        if _split_path(root, "monomers", "train").exists():
+            raise ValueError(f"{root} holds split monomers; pass test= too")
+        return _write([train], [MONOMER_FILE], ["data_spec_qca_*.pt"], root)
+    if test is None:
+        raise ValueError("val needs test too")
+    parts = {"train": train, "val": val, "test": test}
+    return _write_splits("monomers", parts, ["data_*_spec_qca_*.pt"], root)
 
 
 def write_dimers(
-    train: pd.DataFrame, test: pd.DataFrame, root: str | Path
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    root: str | Path,
+    val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write a train/test pair of `sapt_dimers` rows."""
-    return _write(
-        [train, test],
-        DIMER_FILES,
+    """Write `sapt_dimers` rows, one table per split."""
+    return _write_splits(
+        "dimers",
+        {"train": train, "val": val, "test": test},
         ["dimer_ap2_fused*_spec_qca_*", "lmdb_ap2_fused*_spec_qca"],
         root,
     )
 
 
 def write_fsapt_fragments(
-    train: pd.DataFrame, test: pd.DataFrame, root: str | Path
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    root: str | Path,
+    val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write a train/test pair of `fsapt_fragments` rows."""
-    return _write(
-        [train, test], FSAPT_FILES, ["lmdb_ap3_fused_fsapt*_spec_qca"], root
+    """Write `fsapt_fragments` rows, one table per split."""
+    return _write_splits(
+        "fsapt",
+        {"train": train, "val": val, "test": test},
+        ["lmdb_ap3_fused_fsapt*_spec_qca"],
+        root,
     )

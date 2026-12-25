@@ -33,6 +33,7 @@ from ..atomic_datasets import (
     atomic_collate_update,
     atomic_collate_update_no_target,
     atomic_collate_update_prebatched,
+    selection_split,
 )
 from ..AtomModels.ap2_atom_model import (  # isolate_atomic_property_predictions,; DistanceLayer,
     AtomMPNN,
@@ -3135,7 +3136,7 @@ class AM_DimerParam_Model:
                         skip_compile=ds_skip_compile,
                         random_seed=ds_random_seed,
                         in_memory=ds_in_memory,
-                        split="test",
+                        split=selection_split(ds_root, ds_spec_type),
                         datapoint_storage_n_objects=ds_datapoint_storage_n_objects,
                         print_level=print_lvl,
                         qcel_molecules=ds_qcel_molecules[1],

@@ -29,6 +29,7 @@ from ..atomic_datasets import (
     atomic_collate_update,
     qcel_mon_to_pyg_data,
     atomic_collate_update_no_target,
+    selection_split,
 )
 
 import torch.distributed as dist
@@ -560,6 +561,11 @@ class AtomModel:
         self.ds_spec_type = ds_spec_type
         mp.set_sharing_strategy("file_system")
         split_dbs = [7]
+        # qca_training.write_monomers writes either one file or one per split.
+        if ds_root and os.path.exists(
+            os.path.join(ds_root, "raw", "monomers_qca_train.pkl")
+        ):
+            split_dbs.append("qca")
         if (
             not ignore_database_null
             and self.dataset is None
@@ -601,7 +607,7 @@ class AtomModel:
                         root=ds_root,
                         testing=ds_testing,
                         spec_type=ds_spec_type,
-                        split="test",
+                        split=selection_split(ds_root, ds_spec_type, "multipoles"),
                         max_size=ds_max_size,
                         force_reprocess=fp,
                         in_memory=ds_in_memory,

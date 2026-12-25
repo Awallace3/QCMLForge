@@ -34,7 +34,7 @@ def spec_type_uses_split_files(spec_type):
 
 
 def reads_raw_file(raw_path, split, spec_type):
-    """Whether a split dataset reads `raw_path`; "all" reads both QCA files."""
+    """Whether a split dataset reads `raw_path`; "all" reads every QCA file."""
     if spec_type == "qca" and split == "all":
         return True
     return split in Path(raw_path).stem
@@ -1188,7 +1188,7 @@ class ap2_fused_module_dataset(Dataset):
                 "225K_saptpbe0-d4_totals_test.pkl",
             ]
         elif self.spec_type == "qca":
-            return ["dimers_qca_train.pkl", "dimers_qca_test.pkl"]
+            return atomic_datasets.qca_raw_files(self.raw_dir, "dimers", self.split)
         elif self.spec_type is None:
             os.system(f"touch {self.raw_dir}/tmp.txt")
             return ["tmp.txt"]
@@ -1210,16 +1210,9 @@ class ap2_fused_module_dataset(Dataset):
         if self.force_reprocess:
             return ["file"]
         else:
-            if self.split_db and self.split == "train":
-                file_cmd = f"{self.root}/processed/dimer_ap2_fused_train_spec_{
-                    self.spec_type
-                }_*{self.file_extension}"
-            elif self.split_db and self.split == "test":
-                file_cmd = f"{self.root}/processed/dimer_ap2_fused_test_spec_{
-                    self.spec_type
-                }_*{self.file_extension}"
-            else:
-                file_cmd = f"{self.root}/processed/dimer_ap2_fused_spec_{self.spec_type}_*{self.file_extension}"
+            file_cmd = f"{self.root}/processed/dimer_ap2_fused{self.split_name}_spec_{
+                self.spec_type
+            }_*{self.file_extension}"
             spec_files = glob(file_cmd)
             spec_files = [i.split("/")[-1] for i in spec_files]
             if len(spec_files) > 0:
