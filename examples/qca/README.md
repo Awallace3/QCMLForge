@@ -116,6 +116,7 @@ qt.write_dimers(**parts, root="data_qca")
 - **Choose what the split keeps together.** `split_by_entry` lets conformers and
   scan points of one system land on both sides. `docs/growing-datasets.md` has
   stricter splits, shows how to use your own, and how to add data after training.
+  `split_example.py` runs each of them on a small table, without a server.
 - **Atomic models take monomers only.** `mbis_monomers` skips molecules with
   more than one fragment. The loaders skip molecules with elements they do not
   support.

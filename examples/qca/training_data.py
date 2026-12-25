@@ -17,6 +17,7 @@ import argparse
 
 from qcmlforge import qca_datasets as qd
 from qcmlforge import qca_training as qt
+from qcmlforge import splits
 
 EXAMPLES = (qd.mbis_monomer_example, qd.saptdft_singlepoint_example, qd.fsapt_example)
 
@@ -30,7 +31,9 @@ def write_training_files(client, root: str, basis: str | None) -> None:
         dataset("Example: HF MBIS multipoles (monomers)"),
         f"hf/{basis or 'aug-cc-pv(d+d)z'} MBIS",
     )
-    qt.write_monomers(monomers, root)
+    # 80/10/10; val picks the checkpoint. The two datasets below have too few
+    # entries for three splits, so they get train and test only.
+    qt.write_monomers(**splits.split(monomers, "system"), root=root)
 
     # Pairwise model: one row per dimer with its SAPT components.
     dimers = qt.sapt_dimers(

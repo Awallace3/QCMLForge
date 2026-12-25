@@ -11,7 +11,14 @@ qt.write_dimers(**parts, root="data_qca")
 Training keeps the epoch with the lowest loss on **val**, so test stays unseen.
 For train/test only, pass `{"train": 0.9, "test": 0.1}`; test then picks the epoch
 too, and its error is optimistic. The fractions must add up to 1. They are
-approximate, because groups stay whole, and `split` prints the actual ones.
+approximate, because groups stay whole. `split` prints the actual ones and warns when
+one is more than 5 percentage points off.
+
+`seed` (42 by default) changes which groups go where. The same seed and the same rows
+in the same order give the same split.
+
+`python examples/qca/split_example.py --root data_split_example` runs everything on
+this page except training, without a server.
 
 ## Choose or write a splitter
 

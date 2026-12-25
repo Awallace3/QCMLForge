@@ -1,6 +1,9 @@
 """Splits keep groups together and grow without moving existing rows."""
 
 import itertools
+import runpy
+import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -296,6 +299,37 @@ def test_split_like_follows_the_dimers():
     }
     with pytest.raises(ValueError, match="no rows belong to \\['val', 'test'\\]"):
         splits.split_like(parts["train"], parts, "entry")
+
+
+@pytest.mark.parametrize("sizes, far", [([10] * 10, False), ([30, 30, 40], True)])
+def test_warns_when_far_from_the_fractions(sizes, far):
+    df = pd.DataFrame({"g": [i for i, n in enumerate(sizes) for _ in range(n)]})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        parts = splits.split(df, "g")
+        splits.extend(parts, df[:0], "g")
+    assert len(caught) == far
+    if far:
+        assert "train 40% instead of 80%" in str(caught[0].message)
+
+
+def test_extend_warns_only_about_requested_fractions():
+    parts = splits.split(_dimers(PAIRS), "system")
+    conformers = _dimers(PAIRS, [1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        splits.extend(parts, conformers, "system")
+        splits.extend(parts, conformers, "system", splits.DEFAULT_FRACTIONS, of="total")
+    with pytest.warns(UserWarning, match="test 11% instead of 50%"):
+        splits.extend(parts, conformers, "system", {"train": 0.5, "test": 0.5})
+
+
+def test_example_script_runs(tmp_path, capsys):
+    path = Path(__file__).parents[1] / "examples" / "qca" / "split_example.py"
+    runpy.run_path(str(path))["main"](str(tmp_path))
+    out = capsys.readouterr().out
+    assert "system: Split" in out and "Round 1" in out
+    assert len(list((tmp_path / "raw").glob("dimers_qca_*.pkl"))) == 3
 
 
 def test_small_groups_are_shared_between_val_and_test():

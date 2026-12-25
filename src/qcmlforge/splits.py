@@ -42,6 +42,7 @@ others with ``ZA``, ``ZB``, ``TQA`` and ``TQB`` (dimers) or ``Z`` and ``TQ``
 PyTorch.
 """
 
+import warnings
 from collections import Counter
 from collections.abc import Callable, Sequence
 
@@ -59,6 +60,8 @@ IDENTITY_COLUMNS = (
     *("Frag1_indices", "Frag2_indices"),
 )
 DEFAULT_FRACTIONS = {"train": 0.8, "val": 0.1, "test": 0.1}
+
+SHARE_TOLERANCE = 0.05  # largest silent difference from a requested fraction
 
 Splits = dict[str, pd.DataFrame]
 Splitter = Callable[[pd.DataFrame, dict[str, float], Splits, int], Sequence[str]]
@@ -286,6 +289,23 @@ def _describe(parts: Splits) -> str:
     )
 
 
+def _warn_if_far(parts: Splits, fractions: dict[str, float]) -> None:
+    """Warn about splits whose share of the entries misses `fractions`."""
+    counts = {name: _count_entries(part) for name, part in parts.items()}
+    total = sum(counts.values())
+    far = [
+        f"{name} {count / total:.0%} instead of {fractions.get(name, 0.0):.0%}"
+        for name, count in counts.items()
+        if abs(count / total - fractions.get(name, 0.0)) > SHARE_TOLERANCE
+    ]
+    if far:
+        warnings.warn(
+            f"the split is far from the requested fractions: {', '.join(far)}. There "
+            "are too few entries, or too few groups of a suitable size",
+            stacklevel=3,
+        )
+
+
 def split(
     df: pd.DataFrame,
     splitter: str | Splitter,
@@ -302,7 +322,8 @@ def split(
     fractions
         Share of each split, adding up to 1. Train/val/test at 80/10/10 by
         default; leave out ``"val"`` for train/test. The shares are approximate,
-        because groups stay whole; the actual ones are printed.
+        because groups stay whole; the actual ones are printed, with a warning
+        if one is more than 5 percentage points off.
 
     Returns
     -------
@@ -325,6 +346,7 @@ def split(
     if empty:
         raise ValueError(f"the split left {empty} empty; use other fractions or groups")
     print(f"Split: {_describe(parts)}")
+    _warn_if_far(parts, fractions)
     return parts
 
 
@@ -358,6 +380,7 @@ def extend(
     training example. Use the same
     `splitter` every time: a looser one lets related systems cross over.
     """
+    requested = fractions
     fractions = {"train": 1.0} if fractions is None else fractions
     _check_fractions(fractions)
     if of not in ("new", "total"):
@@ -380,14 +403,15 @@ def extend(
         held_out = [part for name, part in old.items() if name != "train"]
         both = set().union(*(shared_groups(old["train"], p, splitter) for p in held_out))
         if both:
-            print(
-                f"Warning: {len(both)} {splitter} groups were already in train and "
-                "in a held-out split; their new rows go to train"
+            warnings.warn(
+                f"{len(both)} {splitter} groups were already in train and in a "
+                "held-out split; their new rows go to train",
+                stacklevel=2,
             )
     number = 1 + max(int(part[ROUND].max()) for part in old.values() if len(part))
     added = _assign(new, splitter, shares, old, seed)
     print(f"Round {number}: {_describe(added)}")
-    return {
+    extended = {
         name: pd.concat(
             [part for part in (old.get(name), added[name].assign(**{ROUND: number}))
              if part is not None and len(part)] or [new.iloc[:0]],
@@ -395,6 +419,9 @@ def extend(
         )
         for name in names
     }
+    if requested is not None:
+        _warn_if_far(extended if of == "total" else added, fractions)
+    return extended
 
 
 def _shares_to_reach(
