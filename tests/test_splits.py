@@ -304,7 +304,10 @@ def test_split_like_follows_the_dimers():
         splits.split_like(parts["train"], parts, "entry")
 
 
-@pytest.mark.parametrize("sizes, far", [([10] * 10, False), ([30, 30, 40], True)])
+@pytest.mark.parametrize(
+    "sizes, far",
+    [([10] * 10, False), ([15, 3, 2], False), ([30, 30, 40], True)],  # 2nd: 5 points
+)
 def test_warns_when_far_from_the_fractions(sizes, far):
     df = pd.DataFrame({"g": [i for i, n in enumerate(sizes) for _ in range(n)]})
     with warnings.catch_warnings(record=True) as caught:
@@ -351,6 +354,16 @@ def test_small_groups_are_shared_between_val_and_test():
             parts = splits.split(df, "system_id", seed=seed)
             assert len(parts["train"]) >= 0.7 * len(df) or len(sizes) == 4
             assert all(len(part) for part in parts.values())
+
+
+def test_fragment_rows_of_an_entry_can_be_reordered():
+    pairs = [("CH3", "OH"), ("CH3", "H"), ("NH2", "OH")]
+    fragments = _dimers(PAIRS[:6]).merge(
+        pd.DataFrame(pairs, columns=["Frag1", "Frag2"]), how="cross"
+    )
+    fragments["Frag2_indices"] = [[len(name)] for name in fragments["Frag2"]]
+    parts = splits.split(fragments, "entry")
+    assert _sizes(splits.extend(parts, fragments[::-1], "entry")) == _sizes(parts)
 
 
 @pytest.mark.parametrize(

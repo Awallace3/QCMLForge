@@ -296,7 +296,7 @@ def _warn_if_far(parts: Splits, fractions: dict[str, float]) -> None:
     far = [
         f"{name} {count / total:.0%} instead of {fractions.get(name, 0.0):.0%}"
         for name, count in counts.items()
-        if abs(count / total - fractions.get(name, 0.0)) > SHARE_TOLERANCE
+        if round(abs(count / total - fractions.get(name, 0.0)), 9) > SHARE_TOLERANCE
     ]
     if far:
         warnings.warn(
@@ -459,10 +459,13 @@ def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
         return new.reset_index(drop=True)
     before = pd.concat(named)
     present = new["entry_name"].isin(before["entry_name"])
-    # Entries can have several rows. A stable sort lines them up in both tables.
-    again = new[present].sort_values("entry_name", kind="stable")
+    # An F-SAPT entry has one row per fragment pair, in any order. Line them up.
+    by = ["entry_name"]
+    if all(c in table for c in ("Frag1", "Frag2") for table in (new, before)):
+        by += ["Frag1", "Frag2"]
+    again = new[present].sort_values(by, kind="stable")
     before = before[before["entry_name"].isin(again["entry_name"])]
-    before = before.sort_values("entry_name", kind="stable")
+    before = before.sort_values(by, kind="stable")
     counts = again["entry_name"].value_counts(), before["entry_name"].value_counts()
     changed = counts[0].sub(counts[1]).loc[lambda difference: difference != 0]
     if len(changed):

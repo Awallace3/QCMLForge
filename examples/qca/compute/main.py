@@ -12,7 +12,7 @@ from qcmlforge import qca_datasets as qd
 
 
 def main():
-    basis = "sto-3g"  # quick check; None uses each example's production basis
+    basis = "sto-3g"  # quick check; drop basis=basis below for production bases
     workers = 16  # one core each
     examples = [
         qd.dft_singlepoint_example,

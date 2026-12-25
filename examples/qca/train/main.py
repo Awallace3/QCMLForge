@@ -22,6 +22,7 @@ def main():
     atom.train(
         n_epochs=epochs, batch_size=4, model_path=f"{root}/am.pt", skip_compile=True
     )
+    atom.set_pretrained_model(model_path=f"{root}/am.pt")  # best epoch, not the last
 
     # pretrain_test_loss=False saves the best trained epoch even when it does not
     # beat the starting weights, so the next step always has a checkpoint.
