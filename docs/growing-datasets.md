@@ -17,8 +17,8 @@ one is more than 5 percentage points off.
 `seed` (42 by default) changes which groups go where. The same seed and the same rows
 in the same order give the same split.
 
-`python examples/qca/split_example.py --root data_split_example` runs everything on
-this page except training, without a server.
+`python examples/qca/split/main.py` runs the main steps of this page on a small
+table, without a server. Edit the settings at the top of its `main()` to try others.
 
 ## Choose or write a splitter
 

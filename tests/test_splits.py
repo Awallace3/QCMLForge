@@ -1,7 +1,9 @@
 """Splits keep groups together and grow without moving existing rows."""
 
 import itertools
-import runpy
+import os
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from qcmlforge import qca_training as qt
 from qcmlforge import splits
 from qcmlforge.qca_training import split_by_entry
 
@@ -324,12 +327,19 @@ def test_extend_warns_only_about_requested_fractions():
         splits.extend(parts, conformers, "system", {"train": 0.5, "test": 0.5})
 
 
-def test_example_script_runs(tmp_path, capsys):
-    path = Path(__file__).parents[1] / "examples" / "qca" / "split_example.py"
-    runpy.run_path(str(path))["main"](str(tmp_path))
-    out = capsys.readouterr().out
-    assert "system: Split" in out and "Round 1" in out
-    assert len(list((tmp_path / "raw").glob("dimers_qca_*.pkl"))) == 3
+def test_example_script_runs(tmp_path):
+    repo = Path(__file__).parents[1]
+    subprocess.run(
+        [sys.executable, repo / "examples" / "qca" / "split" / "main.py"],
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": str(repo / "src")},
+        check=True,
+    )
+    parts = qt.read_split(tmp_path / "data_split")
+    assert {name: len(part) for name, part in parts.items()} == {
+        "train": 124,
+        "test": 20,
+    }
 
 
 def test_small_groups_are_shared_between_val_and_test():
