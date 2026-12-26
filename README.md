@@ -76,32 +76,21 @@ A QCArchive+QCMLForge+Cybershuttle workshop demo is available
 demonstrates a complete workflow of using QCArchive to generate QM data and
 then training AP-Net models with QCMLForge.
 
-## QCArchive dataset examples
-`qcmlforge.qca_datasets` has worked QCArchive examples on small dimers:
-
-- PBE0 energies, gradients, and MBIS charges
-- SAPT(DFT)
-- qcmanybody counterpoise interaction energies
-- QM/MM interaction energies, with a CDK2 protein-ligand variant
-- HF MBIS multipoles and F-SAPT0 fragments, for training
-
-Each example takes a dataset through creation, submission, a status check,
-and collection into a pandas DataFrame. The specifications are copied from
-the group's production datasets. See
-[`examples/qca/`](examples/qca/README.md) for the conda env, one
-script per task, and the subtleties. An end-to-end STO-3G test on a throwaway local server
-runs in about 50 s:
+## From QM data to predictions
+[`examples/`](examples/README.md) has one short script per task. Each computes QM
+data with QCFractal, trains a model on it, and runs in about a minute on your own
+machine:
 
 ```bash
 conda env create -f examples/qca/environment.yml && conda activate qcml-qca
 pip install -e .
-python -m pytest tests/test_qca_examples_snowflake.py
+python examples/qca/sapt/main.py   # SAPT data -> trained AP-Net2
 ```
 
-`qcmlforge.qca_training` turns finished records into training files for the
-`AtomModel` (MBIS multipoles), AP2 (SAPT components) and AP2 finetuning on
-F-SAPT fragments. See
-[Train on the records](examples/qca/README.md#train-on-the-records).
+It also shows how to
+[predict with the trained model](examples/README.md#predict-with-a-trained-model),
+[use QCEngine instead of a server](examples/README.md#use-qcengine-instead-of-a-server),
+and [add data after training](examples/qca/add_data/main.py).
 
 ## Co-training datasets
 

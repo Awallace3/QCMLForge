@@ -1,23 +1,7 @@
 # QCArchive examples
 
-Each folder is one task. Its `main.py` does the whole task in order, without
-command-line options: edit the settings at the top of `main()` and run it.
-
-| Task | Script |
-|---|---|
-| Train an atomic multipole model on MBIS multipoles | `atom_model/main.py` |
-| Train AP-Net2 on SAPT components | `sapt/main.py` |
-| Finetune AP-Net2 on F-SAPT functional-group energies | `fsapt/main.py` |
-| Prepare SAPT dimers for training with total energies | `cotrain/main.py` |
-| Add data after training and continue | `add_data/main.py` |
-| Choose how a dataset is split | `split/main.py` |
-| Compute DFT energies, MBIS charges and gradients | `dft/main.py` |
-| Compute counterpoise-corrected interaction energies | `interaction_energy/main.py` |
-| Compute QM/MM interaction energies | `qmmm/main.py` |
-
-Each takes about a minute, on a temporary local QCArchive server that is deleted
-at the end (`split` needs no server). The molecules are few and the basis is
-small, so they show the steps and say nothing about accuracy.
+[`examples/README.md`](../README.md) lists the scripts and what each one does. This
+page has the details behind them.
 
 ## Setup
 
@@ -156,6 +140,26 @@ for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_upd
   every atom. Cut through single bonds. Pass `fragments=` to repartition
   finished records without recomputing them.
 - **F-SAPT training** runs on one process only.
+
+### Without QCArchive: a folder of QCSchema files
+
+The collectors also accept a folder of single-point QCSchema results (`*.json`),
+such as `qcengine.compute(...).json()` writes:
+
+```python
+from qcmlforge import qca_training as qt, qcschema
+
+ds = qcschema.load_folder("results")
+print(ds.specification_names)  # method/basis, such as ["sapt0/jun-cc-pvdz"]
+dimers = qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz")
+```
+
+- Entries are named after their files, and failed or cut-off results are skipped.
+- Dimers must have been computed as two fragments (`--` in the psi4 input).
+- F-SAPT files do not say which atoms form a group, so pass `fragments=` to
+  `fsapt_fragments`.
+- `qcschema.save_dataset(ds, "data_dir", "my spec")` writes such a folder from a
+  QCArchive dataset. It keeps the F-SAPT groups.
 
 ## Subtleties
 

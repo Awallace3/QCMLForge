@@ -1,0 +1,97 @@
+"""A folder of QCSchema results can replace a QCArchive dataset."""
+
+import json
+
+import numpy as np
+import pytest
+import qcelemental as qcel
+
+from qcmlforge import qca_training as qt
+from qcmlforge import qcschema
+
+WATER = "O 0.0 0.0 0.0\nH 0.76 0.0 0.5\nH -0.76 0.0 0.5"
+DIMER = f"0 1\n{WATER}\n--\n1 1\nNa 0.0 0.0 -2.5"
+TERMS = {"total": -4e-3, "elst": -5e-3, "exch": 3e-3, "ind": -1e-3, "disp": -1e-3}
+
+
+def _result(text=DIMER, source="qcvars", keywords=None, version=1, **extras):
+    """A psi4 SAPT0 result as QCEngine (qcvars) or QCArchive would store it."""
+    molecule = qcel.models.Molecule.from_data(text + "\nunits angstrom", dtype="psi4")
+    names = {f"sapt {term} energy": value for term, value in TERMS.items()}
+    if source == "qcvars":
+        names = {name.upper(): value for name, value in names.items()}
+    specification = {
+        "model": {"method": "SAPT0", "basis": "jun-cc-pVDZ"},
+        "keywords": keywords or {},
+    }
+    result = {
+        "success": True,
+        "molecule": json.loads(molecule.json()),
+        "return_result": TERMS["total"],
+        "extras": {source: names, **extras},
+    }
+    if version == 2:
+        return result | {"input_data": {"specification": specification}}
+    return result | specification
+
+
+def _write(folder, **results):
+    for name, result in results.items():
+        (folder / f"{name}.json").write_text(json.dumps(result))
+
+
+@pytest.mark.parametrize("source", ["qcvars", "extra_properties"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_folder_replaces_a_dataset(source, version, tmp_path):
+    _write(
+        tmp_path,
+        b=_result(source=source, version=version),
+        a=_result(source=source, version=version),
+    )
+    ds = qcschema.load_folder(tmp_path)
+    assert ds.specification_names == ["sapt0/jun-cc-pvdz"]
+    df = qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz")
+    assert list(df["entry_name"]) == ["a", "b"]
+    row = df.iloc[0]
+    assert row["Elst_aug"] == pytest.approx(-5e-3 * qt.HARTREE_TO_KCALMOL)
+    assert (list(row["ZA"]), list(row["ZB"])) == ([8, 1, 1], [11])
+    assert (row["TQA"], row["TQB"]) == (0, 1)
+    np.testing.assert_allclose(
+        np.linalg.norm(row["RA"][0] - row["RB"][0]), 2.5, atol=1e-6
+    )
+    assert len(qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz", ["b"])) == 1
+
+
+def test_unfinished_and_other_files_are_skipped(tmp_path, capsys):
+    failed = {"success": False, "error": {}, "input_data": {}}
+    _write(tmp_path, good=_result(), failed=failed, other=[1, 2])
+    (tmp_path / "cut.json").write_text('{"success": true, "mol')
+    ds = qcschema.load_folder(tmp_path)
+    assert ds.entry_names == ["good"]
+    assert "Skipped 3 files" in capsys.readouterr().out
+
+
+def test_folder_without_results_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="no finished QCSchema results"):
+        qcschema.load_folder(tmp_path)
+
+
+def test_monomers_are_not_taken_as_dimers(tmp_path, capsys):
+    _write(tmp_path, dimer=_result(), monomer=_result(f"0 1\n{WATER}"))
+    df = qt.sapt_dimers(qcschema.load_folder(tmp_path), "sapt0/jun-cc-pvdz")
+    assert list(df["entry_name"]) == ["dimer"]
+    assert "Skipped 1 records: not 2 fragment(s)" in capsys.readouterr().out
+
+
+def test_mixed_keywords_give_a_warning(tmp_path):
+    _write(tmp_path, a=_result(), b=_result(keywords={"freeze_core": True}))
+    with pytest.warns(UserWarning, match="2 different sets of keywords"):
+        qcschema.load_folder(tmp_path)
+
+
+def test_saved_entry_name_and_attributes_are_restored(tmp_path):
+    entry = {"name": "a/b c", "attributes": {"fragments_a": {"OH": [1, 2]}}}
+    _write(tmp_path, a_b_c=_result(source="extra_properties", qca_entry=entry))
+    (found,) = qcschema.load_folder(tmp_path).iterate_entries()
+    assert found.name == "a/b c"
+    assert found.attributes == entry["attributes"]
