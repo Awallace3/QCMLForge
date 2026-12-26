@@ -49,6 +49,9 @@ def main():
         ignore_database_null=False,
         ds_skip_compile=True,
     )
+    train_set, test_set = model.dataset  # PyTorch datasets, one graph per dimer
+    print("One dimer:", train_set[0])
+    print("Its labels (elst, exch, ind, disp in kcal/mol):", train_set[0].y)
     model.train(
         n_epochs=epochs,
         lr=5e-4,

@@ -81,6 +81,8 @@ load with `ds_spec_type="qca"`:
 | MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
 | SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
+| Total energies and forces, for co-training | `total_energies` | `write_cotrain_energies` | your own loop over `CompactTEStore`, as in `cotrain/main.py` ([docs](../../docs/cotrain-datasets.md)) |
+| SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | the same loop, over `MinimalDimerStore` |
 
 Collecting F-SAPT needs psi4. The files hold only NumPy arrays, so you can also
 collect in one environment and train in another.
@@ -95,6 +97,27 @@ parts = splits.split(
     qt.sapt_dimers(ds, "my spec"), "system", {"train": 0.8, "val": 0.1, "test": 0.1}
 )
 qt.write_dimers(**parts, root="data_qca")
+```
+
+The models build their PyTorch dataset from these files when given
+`ds_root="data_qca", ds_spec_type="qca"`. To use the dataset yourself:
+
+```python
+from torch.utils.data import DataLoader
+
+from apnet_pt.AtomModels.ap2_atom_model import AtomModel
+from apnet_pt.pt_datasets.ap2_fused_ds import (
+    ap2_fused_collate_update,
+    ap2_fused_module_dataset,
+)
+
+dataset = ap2_fused_module_dataset(
+    root="data_qca", spec_type="qca", split="train",
+    atom_model=AtomModel().model, skip_compile=True,
+)
+dataset[0].y  # [elst, exch, ind, disp] in kcal/mol
+for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_update):
+    batch.y  # (n_dimers, 4)
 ```
 
 `train_models.py` reads the same files with `--spec_type_am qca` or

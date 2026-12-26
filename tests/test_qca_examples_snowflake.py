@@ -183,6 +183,26 @@ def test_sapt_training_rows_match_the_example(frames):
         np.testing.assert_allclose(df[column], expected[term])
 
 
+def test_total_energies_and_forces(frames, tmp_path):
+    ds = _dataset(frames, "Example: PBE0 energy and gradient (S22)")
+    df = qt.total_energies(ds, "pbe0/sto-3g grad")
+    computed = frames["dft"].dropna(subset="gradient").set_index("entry")
+    for row in df.itertuples():
+        gradient = computed.loc[row.entry_name, "gradient"]
+        np.testing.assert_allclose(row.forces, -51.4220675 * gradient, rtol=1e-6)
+        assert row.energy == pytest.approx(27.2113862 * computed.loc[row.entry_name, "energy"])
+        # No net force or torque, so forces and geometry are in one frame. The
+        # tolerance covers the DFT grid.
+        np.testing.assert_allclose(row.forces.sum(axis=0), 0, atol=5e-3)
+        np.testing.assert_allclose(np.cross(row.R, row.forces).sum(axis=0), 0, atol=5e-3)
+    assert abs(np.concatenate(list(df["forces"]))).max() > 0.5
+    saved = qcschema.load_folder(qcschema.save_dataset(ds, tmp_path, "pbe0/sto-3g grad"))
+    found = qt.total_energies(saved, *saved.specification_names)
+    pd.testing.assert_frame_equal(
+        found.drop(columns="spec_name"), df.drop(columns="spec_name"), check_exact=True
+    )
+
+
 def test_fsapt_training_rows_sum_to_the_dimer(frames):
     ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
     df = qt.fsapt_fragments(ds, "fisapt0/sto-3g")

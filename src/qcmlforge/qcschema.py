@@ -108,6 +108,18 @@ def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
     # Version 2 of the schema moved the model and keywords.
     inputs = (result.get("input_data") or {}).get("specification") or result
     model, keywords = inputs["model"], inputs.get("keywords") or {}
+    # Programs other than psi4 fill only the standard fields.
+    standard = result.get("properties") or {}
+    gradient = standard.get("return_gradient")
+    if gradient is None and inputs.get("driver") == "gradient":
+        gradient = result["return_result"]
+    for key, value in {
+        "current energy": standard.get("return_energy"),
+        "current gradient": gradient,
+        "current dipole": standard.get("scf_dipole_moment"),
+    }.items():
+        if value is not None:
+            properties.setdefault(key, value)
     molecule = {
         key: value
         for key, value in result["molecule"].items()
