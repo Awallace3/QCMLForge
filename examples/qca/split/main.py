@@ -1,4 +1,4 @@
-"""Split a dataset in different ways, then add data to a split.
+"""Task: split a dataset in different ways, then add data to a split.
 
 Edit the settings at the top of main(), then run. This needs no server and no
 PyTorch:
@@ -30,7 +30,7 @@ def largest_to_test(df, fractions, existing, seed):
 
 
 def main():
-    root = "data_split"  # the files go to data_split/raw
+    root = "data_qca/split"  # the files go to data_qca/split/raw
     seed = 42
     train_val_test = {"train": 0.8, "val": 0.1, "test": 0.1}  # must add up to 1
     train_test = {"train": 0.8, "test": 0.2}

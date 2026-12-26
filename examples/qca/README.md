@@ -1,8 +1,41 @@
-# QCArchive dataset examples
+# QCArchive examples
 
-`qcmlforge.qca_datasets` has seven worked QCArchive examples. Each function
-runs the full dataset lifecycle against a QCFractal server: it creates the
-dataset, adds the entries and a specification, submits, prints
+Each folder is one task. Its `main.py` does the whole task in order, without
+command-line options: edit the settings at the top of `main()` and run it.
+
+| Task | Script |
+|---|---|
+| Train an atomic multipole model on MBIS multipoles | `atom_model/main.py` |
+| Train AP-Net2 on SAPT components | `sapt/main.py` |
+| Finetune AP-Net2 on F-SAPT functional-group energies | `fsapt/main.py` |
+| Add data after training and continue | `add_data/main.py` |
+| Choose how a dataset is split | `split/main.py` |
+| Compute DFT energies, MBIS charges and gradients | `dft/main.py` |
+| Compute counterpoise-corrected interaction energies | `interaction_energy/main.py` |
+| Compute QM/MM interaction energies | `qmmm/main.py` |
+
+Each takes about a minute, on a temporary local QCArchive server that is deleted
+at the end (`split` needs no server). The molecules are few and the basis is
+small, so they show the steps and say nothing about accuracy.
+
+## Setup
+
+```bash
+conda env create -f examples/qca/environment.yml   # or, to update an older one:
+# conda env update -f examples/qca/environment.yml
+conda activate qcml-qca
+pip install -e .                                   # from the repository root
+python examples/qca/sapt/main.py
+```
+
+`sapt`, `fsapt` and `add_data` use published weights. They are read from a repository
+checkout; elsewhere, set `QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1` to download them.
+
+## Datasets
+
+`qcmlforge.qca_datasets` has seven worked QCArchive examples, which the scripts
+call. Each function runs the full dataset lifecycle against a QCFractal server: it
+creates the dataset, adds the entries and a specification, submits, prints
 `ds.status_table()`, and collects finished records into a pandas DataFrame.
 
 The systems are small dimers, mostly from S22. What matters is the specifications, whose
@@ -33,42 +66,17 @@ Those specs need psi4 built with cuEST from the
 of Awallace3/psi4, served by a GPU compute manager. Stock psi4 rejects the
 keywords. cuEST does not run on V100s.
 
-## Setup
+## Test
 
-```bash
-conda env create -f examples/qca/environment.yml   # qcfractal, qcfractalcompute,
-conda activate qcml-qca                            # postgresql, psi4, qcmanybody
-pip install --no-deps -e .                         # from the repository root
-```
-
-`--no-deps` keeps PyTorch out. The dataset examples need only qcportal, qcelemental,
-and pandas.
-
-## Run
-
-End-to-end test on a throwaway local server. It finishes in about 50 s on a
-48-core workstation. It is skipped automatically when the packages above are
+This runs every dataset example on a temporary server. It finishes in about 50 s
+on a 48-core workstation. It is skipped automatically when the server packages are
 missing, so GitHub CI never runs it:
 
 ```bash
 python -m pytest tests/test_qca_examples_snowflake.py -v
 ```
 
-The example scripts are short `main.py` files without command-line options. Edit
-the settings at the top of `main()`, then run the file:
-
-| Script | Environment | What it does |
-|---|---|---|
-| `compute/main.py` | `qcml-qca` | computes the examples above, except `cdk2`, and prints the DataFrames |
-| `collect/main.py` | `qcml-qca` | computes three datasets, splits them, writes the training files |
-| `train/main.py` | `qcml` | trains on those files |
-| `split/main.py` | either | splits a small table in several ways and adds data to a split |
-
-```bash
-python examples/qca/compute/main.py    # about 90 s with 16 workers
-```
-
-Against an existing server:
+## Use an existing server
 
 1. Export `QCF_URL`, `QCF_USERNAME`, and `QCF_PASSWORD`. Keep them out of code
    and git.
@@ -89,16 +97,8 @@ load with `ds_spec_type="qca"`:
 | SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
 
-The whole path takes about a minute at STO-3G. Collecting F-SAPT needs psi4
-and training needs PyTorch, so the two scripts run in different environments
-and share only the files under `root`, which is `data_qca` in both:
-
-```bash
-conda activate qcml-qca
-python examples/qca/collect/main.py
-conda activate qcml
-python examples/qca/train/main.py
-```
+Collecting F-SAPT needs psi4. The files hold only NumPy arrays, so you can also
+collect in one environment and train in another.
 
 For your own dataset:
 
@@ -124,7 +124,8 @@ qt.write_dimers(**parts, root="data_qca")
 - **Choose what the split keeps together.** `split_by_entry` lets conformers and
   scan points of one system land on both sides. `docs/growing-datasets.md` has
   stricter splits, shows how to use your own, and how to add data after training.
-  `split/main.py` shows them on a small table, without a server.
+  `split/main.py` shows them on a small table, and `add_data/main.py` adds data
+  after training.
 - **Atomic models take monomers only.** `mbis_monomers` skips molecules with
   more than one fragment. The loaders skip molecules with elements they do not
   support.

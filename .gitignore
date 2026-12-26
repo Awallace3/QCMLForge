@@ -231,7 +231,6 @@ logs
 /*.md
 data_spice
 data_qca
-data_split
 tinker
 amoeba
 .sisyphus
