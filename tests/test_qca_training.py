@@ -5,6 +5,7 @@ needed. tests/test_qca_examples_snowflake.py covers real records.
 """
 
 import json
+import pickle
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,8 @@ from apnet_pt.AtomPairwiseModels.apnet2_fused import (
     APNet2_AM_Model,
     sum_fragment_pairs,
 )
+from apnet_pt.AtomPairwiseModels.apnet3_d3_fused import APNet3D3_AtomType_Model
+from apnet_pt.AtomPairwiseModels.apnet3_fused import APNet3_AtomType_Model
 from apnet_pt.pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     ap2_fused_module_dataset_lmdb,
@@ -33,6 +36,7 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_module_dataset_lmdb,
 )
 from qcmlforge import qca_training as qt
+from qcmlforge import splits
 
 HARTREE = qt.HARTREE_TO_KCALMOL
 SPEC = "spec"
@@ -149,6 +153,16 @@ def test_mbis_monomers_needs_multipoles(dimers):
         qt.mbis_monomers(ds, SPEC)
     with pytest.raises(ValueError, match="available"):
         qt.mbis_monomers(ds, "missing")
+
+
+def test_rows_do_not_depend_on_record_order():
+    """The server's order varies, and the split depends on the row order."""
+    records = [(f"w{i}", _molecule(f"0 1\n{WATER}"), _mbis(3, i)) for i in range(4)]
+    first, second = (
+        qt.mbis_monomers(_dataset(r), SPEC) for r in (records, records[::-1])
+    )
+    assert list(second["entry_name"]) == ["w0", "w1", "w2", "w3"]
+    pd.testing.assert_frame_equal(first, second)
 
 
 def test_sapt_dimers_units_and_charges(dimers):
@@ -511,3 +525,165 @@ def test_ap2_finetunes_on_fsapt_fragments(fsapt, tmp_path):
 def test_unsupported_fsapt_training_options_raise(fsapt, tmp_path, option):
     with pytest.raises(NotImplementedError, match="F-SAPT"):
         _fsapt_model(fsapt, tmp_path).train(n_epochs=1, **option)
+
+
+def test_adding_a_round_of_data_after_training(monomers, dimers, tmp_path):
+    """Collect, split, train, collect more, extend, and continue training."""
+    common = dict(ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False)
+    fit = dict(n_epochs=1, skip_compile=True, dataloader_num_workers=0)
+
+    def train_round(number, atom_start=None, pair_start=None):
+        atom = AtomModel(pre_trained_model_path=atom_start, **common)
+        atom.train(model_path=str(tmp_path / f"am{number}.pt"), batch_size=2, **fit)
+        pair = APNet2_AM_Model(
+            atom_model=atom.model,
+            pre_trained_model_path=pair_start,
+            ds_skip_compile=True,
+            **common,
+        )
+        start = pair_start and {
+            k: v.clone() for k, v in pair.model.state_dict().items()
+        }
+        pair.train(
+            model_path=str(tmp_path / f"ap{number}.pt"), pretrain_test_loss=False, **fit
+        )
+        return pair, [len(d) for d in atom.dataset], [len(d) for d in pair.dataset], start
+
+    thirds = {"train": 0.5, "val": 0.25, "test": 0.25}
+    waters = qt.mbis_monomers(monomers[1], SPEC)
+    qt.write_monomers(**splits.split(waters[:4], "entry", thirds), root=tmp_path)
+    first = qt.sapt_dimers(dimers, SPEC, [f"dimer{i}" for i in range(4)])
+    qt.write_dimers(**splits.split(first, "entry", thirds), root=tmp_path)
+    assert train_round(0)[1:3] == ([2, 1], [2, 1])
+
+    old = qt.read_split(tmp_path)
+    # Four entries are collected again, as when a whole dataset is read anew.
+    new = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(**splits.extend(old, new, "entry"), root=tmp_path)
+    atoms = qt.read_split(tmp_path, "monomers")
+    atoms = splits.extend(atoms, waters, "entry", thirds, of="total")
+    qt.write_monomers(**atoms, root=tmp_path)
+    pair, atom_sizes, pair_sizes, start = train_round(
+        1, str(tmp_path / "am0.pt"), str(tmp_path / "ap0.pt")
+    )
+    assert (atom_sizes, pair_sizes) == ([4, 3], [4, 1])
+    saved = torch.load(tmp_path / "ap0.pt", weights_only=True)["model_state_dict"]
+    assert start.keys() == saved.keys()
+    assert all(torch.equal(start[k].cpu(), saved[k]) for k in saved)
+
+    parts = qt.read_split(tmp_path)
+    for name in ("val", "test"):
+        assert list(parts[name]["entry_name"]) == list(old[name]["entry_name"])
+    train = parts["train"]
+    assert set(train.loc[train["round"] == 1, "entry_name"]) == {"dimer4", "dimer5"}
+
+    molecules, labels = util.load_dimer_dataset(
+        tmp_path / "raw" / "dimers_qca_test.pkl",
+        columns=["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"],
+    )
+    assert np.shape(pair.predict_qcel_mols(molecules, batch_size=1)) == labels.shape
+
+
+@pytest.mark.parametrize("kind", ["dimers", "fsapt", "monomers"])
+def test_val_picks_the_checkpoint_when_written(kind, monomers, dimers, fsapt, tmp_path):
+    """The models take val as their second dataset, and test without a val."""
+    rows, write, options = {
+        "dimers": (qt.sapt_dimers(dimers, SPEC)[:4], qt.write_dimers, {}),
+        "fsapt": (fsapt, qt.write_fsapt_fragments, {"ds_type": "fsapt_energies"}),
+        "monomers": (qt.mbis_monomers(monomers[1], SPEC)[:4], qt.write_monomers, None),
+    }[kind]
+    names = rows["entry_name"].unique()
+    parts = {
+        split: rows[rows["entry_name"].isin(chosen)]
+        for split, chosen in {
+            "train": names[:1], "val": names[1:2], "test": names[2:4]
+        }.items()
+    }
+    common = dict(ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False)
+
+    def second_dataset():
+        if options is None:
+            return AtomModel(**common).dataset[1]
+        model = APNet2_AM_Model(
+            atom_model=AtomModel().model, ds_skip_compile=True, **options, **common
+        )
+        return model.dataset[1]
+
+    write(train=parts["train"], test=parts["test"], root=tmp_path)
+    data = second_dataset()
+    assert len(data) == len(parts["test"])
+    del data
+    write(**parts, root=tmp_path)
+    data = second_dataset()
+    assert len(data) == len(parts["val"])
+    item, row = data[0], parts["val"].iloc[0]
+    coordinates = (item.R, row["R"]) if options is None else (item.RB, row["RB"])
+    np.testing.assert_allclose(*coordinates, atol=1e-5)
+    # Leaving val out again would silently train and test on another split.
+    with pytest.raises(ValueError, match="already has"):
+        write(train=parts["train"], test=parts["test"], root=tmp_path)
+
+
+@pytest.mark.parametrize("model_class", [APNet3_AtomType_Model, APNet3D3_AtomType_Model])
+def test_ap3_models_use_the_fsapt_val_split(model_class, fsapt, tmp_path):
+    qt.write_fsapt_fragments(
+        train=fsapt[:3], val=fsapt[3:6], test=fsapt[6:], root=tmp_path
+    )
+    model = model_class(
+        pre_trained_model_path=str(
+            Path(__file__).parent / "test_models" / "ap3d3_1_saptpbe0.pt"
+        ),
+        ds_root=str(tmp_path),
+        ds_spec_type="qca",
+        ds_type="fsapt_energies",
+        ignore_database_null=False,
+        use_precomputed_classical=False,
+        ds_skip_compile=True,
+        use_GPU=False,
+    )
+    assert [len(d) for d in model.dataset] == [3, 3]
+    np.testing.assert_allclose(model.dataset[1][0].RB, fsapt["RB"][3], atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [ap2_fused_module_dataset, ap2_fused_module_dataset_lmdb]
+)
+def test_each_split_can_be_loaded(dataset_class, dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    options = dict(spec_type="qca", atom_model=AtomModel(), skip_compile=True)
+    qt.write_dimers(df[:3], df[3:4], tmp_path)
+    with pytest.raises(FileNotFoundError, match="dimers_qca_val"):
+        dataset_class(str(tmp_path), split="val", **options)
+    qt.write_dimers(train=df[:3], val=df[3:4], test=df[4:], root=tmp_path)
+    sizes = {
+        split: len(dataset_class(str(tmp_path), split=split, **options))
+        for split in ("train", "val", "test", "all")
+    }
+    assert sizes == {"train": 3, "val": 1, "test": 2, "all": 6}
+
+
+def test_atom_model_keeps_a_written_monomer_split(monomers, tmp_path):
+    waters = qt.mbis_monomers(monomers[1], SPEC)
+    qt.write_monomers(waters[:7], tmp_path, test=waters[7:])
+    options = dict(ds_root=str(tmp_path), ds_spec_type="qca", ignore_database_null=False)
+    for reprocess in (False, True):
+        train, test = AtomModel(ds_force_reprocess=reprocess, **options).dataset
+        positions = [item.R.numpy() for item in (*train, *test)]
+        np.testing.assert_allclose(positions, np.stack(waters["R"]), atol=1e-5)
+        assert (len(train), len(test)) == (7, 3)
+    # Testing mode reads one file for every split, so it must stay one dataset.
+    waters.to_pickle(tmp_path / "raw" / "testing.pkl")
+    model = AtomModel(ds_testing=True, ds_max_size=10, **options)
+    assert not isinstance(model.dataset, list)
+    # Writing everything to one file would make AtomModel draw a new split.
+    with pytest.raises(ValueError, match="pass test="):
+        qt.write_monomers(waters, tmp_path)
+
+
+def test_interrupted_write_keeps_the_old_split(dimers, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(df[:4], df[4:], tmp_path)
+    unpicklable = df[4:].assign(note=[lambda: None] * 2)
+    with pytest.raises((AttributeError, pickle.PicklingError)):
+        qt.write_dimers(df[:2], unpicklable, tmp_path)
+    assert [len(d) for d in qt.read_split(tmp_path).values()] == [4, 2]

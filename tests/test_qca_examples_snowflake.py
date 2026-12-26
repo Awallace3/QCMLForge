@@ -35,6 +35,7 @@ from qcfractalcompute.process_targets import QCFComputeThread  # noqa: E402
 
 from qcmlforge import qca_datasets as qd  # noqa: E402
 from qcmlforge import qca_training as qt  # noqa: E402
+from qcmlforge import qcschema  # noqa: E402
 
 pytestmark = [
     pytest.mark.qcarchive,
@@ -195,6 +196,22 @@ def test_fsapt_training_rows_sum_to_the_dimer(frames):
         for column, term in columns.items():
             assert pairs[column].sum() == pytest.approx(dimers.loc[entry, term], abs=1e-4)
             assert total[column].item() == pytest.approx(dimers.loc[entry, term], abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "name, spec, collect",
+    [
+        ("Example: HF MBIS multipoles (monomers)", "hf/sto-3g MBIS", qt.mbis_monomers),
+        ("Example: SAPT(PBE0) (S22)", "saptdft_dhf/sto-3g", qt.sapt_dimers),
+        ("Example: F-SAPT0 (ethanol dimers)", "fisapt0/sto-3g", qt.fsapt_fragments),
+    ],
+)
+def test_saved_qcschema_files_give_the_same_rows(frames, tmp_path, name, spec, collect):
+    ds = _dataset(frames, name)
+    expected = collect(ds, spec).drop(columns="spec_name")
+    saved = qcschema.load_folder(qcschema.save_dataset(ds, tmp_path, spec))
+    found = collect(saved, *saved.specification_names).drop(columns="spec_name")
+    pd.testing.assert_frame_equal(found, expected, check_exact=True)
 
 
 def test_written_files_avoid_the_pandas_3_string_dtype(frames, tmp_path):

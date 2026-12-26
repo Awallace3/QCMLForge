@@ -5,6 +5,7 @@ import numpy as np
 import warnings
 import time
 from ..AtomModels.ap2_atom_model import AtomMPNN
+from ..atomic_datasets import selection_split
 from ..pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     APNet2_fused_DataLoader,
@@ -1153,7 +1154,7 @@ class APNet3_AtomType_Model:
                             skip_processed=ds_skip_process,
                             skip_compile=ds_skip_compile,
                             random_seed=ds_random_seed,
-                            split="test",
+                            split=selection_split(ds_root, ds_spec_type, ds_type),
                             datapoint_storage_n_objects=ds_datapoint_storage_n_objects,
                             print_level=print_lvl,
                             qcel_molecules=ds_qcel_molecules[1],
@@ -1197,7 +1198,7 @@ class APNet3_AtomType_Model:
                             skip_processed=ds_skip_process,
                             skip_compile=ds_skip_compile,
                             random_seed=ds_random_seed,
-                            split="test",
+                            split=selection_split(ds_root, ds_spec_type, ds_type),
                             datapoint_storage_n_objects=ds_datapoint_storage_n_objects,
                             print_level=print_lvl,
                             qcel_molecules=ds_qcel_molecules[1],
