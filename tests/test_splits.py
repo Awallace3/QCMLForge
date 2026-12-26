@@ -338,7 +338,7 @@ def test_example_script_runs(tmp_path):
         env=os.environ | {"PYTHONPATH": str(repo / "src")},
         check=True,
     )
-    parts = qt.read_split(tmp_path / "data_split")
+    parts = qt.read_split(tmp_path / "data_qca" / "split")
     assert {name: len(part) for name, part in parts.items()} == {
         "train": 124,
         "test": 20,

@@ -67,8 +67,8 @@ parts = splits.split(qt.sapt_dimers(ds, "my spec"), "system")
 qt.write_cotrain_dimers(**parts, root="sapt")  # sapt/train, sapt/val, sapt/test
 ```
 
-`examples/qca/collect/main.py` writes such a split and
-`examples/qca/cotrain/main.py` loads a batch of it. There is no writer for the TE side yet.
+`examples/qca/cotrain/main.py` computes a small example and loads a batch.
+There is no writer for the TE side yet.
 
 ## Split format
 

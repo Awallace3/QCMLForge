@@ -88,13 +88,13 @@ then training AP-Net models with QCMLForge.
 Each example takes a dataset through creation, submission, a status check,
 and collection into a pandas DataFrame. The specifications are copied from
 the group's production datasets. See
-[`examples/qca/`](examples/qca/README.md) for the conda env, a runner script,
-and the subtleties. An end-to-end STO-3G test on a throwaway local server
+[`examples/qca/`](examples/qca/README.md) for the conda env, one
+script per task, and the subtleties. An end-to-end STO-3G test on a throwaway local server
 runs in about 50 s:
 
 ```bash
 conda env create -f examples/qca/environment.yml && conda activate qcml-qca
-pip install --no-deps -e .
+pip install -e .
 python -m pytest tests/test_qca_examples_snowflake.py
 ```
 
