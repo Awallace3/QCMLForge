@@ -1,15 +1,15 @@
 """Turn finished QCArchive records into qcmlforge training files.
 
-=================  =======================  ================================
-Collect records    Write                    Train
-=================  =======================  ================================
-`mbis_monomers`    `write_monomers`         ``AtomModel`` (MBIS multipoles)
-`sapt_dimers`      `write_dimers`           ``APNet2_AM_Model`` (SAPT terms)
-`fsapt_fragments`  `write_fsapt_fragments`  ``APNet2_AM_Model`` finetuning
-                                            (``ds_type="fsapt_energies"``)
-`sapt_dimers`      `write_cotrain_dimers`   ``cotrain.MinimalDimerStore``
-                                            (joint total-energy training)
-=================  =======================  ================================
+=================  ========================  ================================
+Collect records    Write                     Train
+=================  ========================  ================================
+`mbis_monomers`    `write_monomers`          ``AtomModel`` (MBIS multipoles)
+`sapt_dimers`      `write_dimers`            ``APNet2_AM_Model`` (SAPT terms)
+`fsapt_fragments`  `write_fsapt_fragments`   ``APNet2_AM_Model`` finetuning
+                                             (``ds_type="fsapt_energies"``)
+`total_energies`   `write_cotrain_energies`  ``cotrain.CompactTEStore``, jointly
+`sapt_dimers`      `write_cotrain_dimers`    with ``cotrain.MinimalDimerStore``
+=================  ========================  ================================
 
 Collecting takes a qcportal singlepoint dataset and a specification name, and
 returns a DataFrame with one row per training example. Pass ``entry_names`` to
@@ -17,16 +17,17 @@ collect only part of a large dataset. Writing puts it in
 ``<root>/raw/`` under the file names that ``spec_type="qca"`` reads, with
 ``root`` being the model's ``ds_root``. It also deletes what the loaders cached
 in ``<root>/processed/`` from an earlier version of the same file.
-`write_cotrain_dimers` has its own layout; see its docstring.
+The ``write_cotrain_*`` functions have their own layout; see their docstrings.
 
 `qcmlforge.splits` divides the rows into train, val and test, and adds new rows
 to a split that `read_split` loads back. The models train on train and keep the
 epoch that is best on val. Without a val file they use test for that.
 
 Geometries are written in angstrom, multipoles in atomic units and energies in
-kcal/mol. The files hold only NumPy arrays and scalars, so they can be written
-in one environment and read in another. Nothing here imports PyTorch, and only
-`fsapt_fragments` needs psi4.
+kcal/mol. Total energies and forces are the exception, in eV and eV/angstrom. The
+files hold only NumPy arrays and scalars, so they can be written in one environment
+and read in another. Nothing here imports PyTorch, and only `fsapt_fragments` needs
+psi4.
 """
 
 import gc
@@ -35,6 +36,7 @@ import json
 import os.path as osp
 import shutil
 import sys
+import warnings
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,17 +48,21 @@ import qcelemental as qcel
 from . import splits
 
 HARTREE_TO_KCALMOL = 627.5094737775374
+HARTREE_TO_EV = qcel.constants.conversion_factor("hartree", "eV")
 BOHR_TO_ANGSTROM = qcel.constants.conversion_factor("bohr", "angstrom")
 QUADRUPOLE_COMPONENTS = np.triu_indices(3)  # xx, xy, xz, yy, yz, zz
 
 MONOMER_FILE = "monomers_qca.pkl"
-COTRAIN_FORMAT = "mastiff-classical-store-v1"
+COTRAIN_DIMERS = "mastiff-classical-store-v1"
+COTRAIN_ENERGIES = "ff4-compact-te-v1"
+REFERENCE_FILE = "reference.json"
 COMPONENT_COLUMNS = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]
 
 
 def _complete_records(ds, specification_name, n_fragments, entry_names):
     """Yield ``(entry_name, record)`` for complete records whose molecule has
-    `n_fragments` fragments and no ghost atoms; report how many were skipped.
+    `n_fragments` fragments (None for any number) and no ghost atoms; report how
+    many were skipped.
     """
     if specification_name not in ds.specification_names:
         raise ValueError(
@@ -70,7 +76,7 @@ def _complete_records(ds, specification_name, n_fragments, entry_names):
         status="complete",
     ):
         molecule = record.molecule
-        if len(molecule.fragments) != n_fragments:
+        if n_fragments not in (None, len(molecule.fragments)):
             skipped[f"not {n_fragments} fragment(s)"] += 1
         elif not np.all(molecule.real):
             skipped["ghost atoms"] += 1
@@ -144,6 +150,43 @@ def mbis_monomers(
             if f"mbis {name}" in properties:
                 row[name] = np.reshape(properties[f"mbis {name}"], (natom, 1))
         rows.append(row)
+    return _table(rows)
+
+
+def total_energies(
+    ds, specification_name: str, entry_names: list[str] | None = None
+) -> pd.DataFrame:
+    """One row per structure with its total energy (eV) and forces (eV/angstrom).
+
+    The specification must have ``driver="gradient"``. Any structure will do,
+    from single molecules to clusters; fragments are ignored. The dipole
+    (e angstrom) is NaN when the method does not give one.
+    """
+    rows = []
+    for entry_name, record in _complete_records(
+        ds, specification_name, None, entry_names
+    ):
+        properties, molecule = record.properties, record.molecule
+        if properties.get("current gradient") is None:
+            raise ValueError(
+                f"{entry_name!r} has no gradient; {specification_name!r} must use "
+                "driver='gradient'"
+            )
+        gradient = np.reshape(properties["current gradient"], (-1, 3))
+        dipole = np.ravel(properties.get("current dipole", [np.nan] * 3))
+        rows.append(
+            {
+                "entry_name": entry_name,
+                "spec_name": specification_name,
+                "Z": np.asarray(molecule.atomic_numbers, dtype=np.int64),
+                "R": np.reshape(molecule.geometry, (-1, 3)) * BOHR_TO_ANGSTROM,
+                "TQ": int(round(molecule.molecular_charge)),
+                "molecular_multiplicity": int(molecule.molecular_multiplicity),
+                "energy": float(properties["current energy"]) * HARTREE_TO_EV,
+                "forces": -gradient * HARTREE_TO_EV / BOHR_TO_ANGSTROM,
+                "dipole": dipole * BOHR_TO_ANGSTROM,
+            }
+        )
     return _table(rows)
 
 
@@ -423,22 +466,11 @@ def write_fsapt_fragments(
     )
 
 
-def _write_cotrain_split(df: pd.DataFrame, folder: Path) -> Path:
-    """Write one split; its manifest is absent until every array is in place."""
-    natoms = np.array([df["ZA"].map(len), df["ZB"].map(len)], dtype=np.int64).T
-    monomers = [
-        (row[f"Z{label}"], row[f"R{label}"])
-        for row in df[["ZA", "RA", "ZB", "RB"]].to_dict("records")
-        for label in "AB"
-    ]
-    arrays = {
-        "atom_offsets": np.concatenate([[0], natoms.sum(axis=1).cumsum()]),
-        "natoms": natoms,
-        "charges": df[["TQA", "TQB"]].to_numpy(dtype=np.int64),
-        "z": np.concatenate([z for z, _ in monomers]).astype(np.int64),
-        "R": np.concatenate([r for _, r in monomers]).astype(np.float64),
-        "targets": df[COMPONENT_COLUMNS].to_numpy(dtype=np.float64),
-    }
+def _write_store(
+    folder: Path, format_name: str, arrays: dict[str, np.ndarray], **extra
+) -> Path:
+    """Write one co-training split. Its manifest, which also holds `extra`, is
+    absent until every array is in place."""
     folder.mkdir(parents=True, exist_ok=True)
     manifest_path = folder / "manifest.json"
     manifest_path.unlink(missing_ok=True)
@@ -453,15 +485,33 @@ def _write_cotrain_split(df: pd.DataFrame, folder: Path) -> Path:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         files[name] = {"bytes": temporary.stat().st_size, "sha256": digest}
         temporary.replace(path)
+    records = len(arrays["natoms"])
     manifest = {
-        "format": COTRAIN_FORMAT,
+        "format": format_name,
         "split": folder.name,
-        "records": len(df),
+        "records": records,
         "files": files,
+        **extra,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))
-    print(f"Wrote {len(df)} rows to {folder}")
+    print(f"Wrote {records} rows to {folder}")
     return folder
+
+
+def _cotrain_parts(train, test, val, root) -> dict[str, pd.DataFrame]:
+    """The splits to write, after checking that none is empty or left out."""
+    parts = {"train": train, "test": test}
+    if val is not None:
+        parts["val"] = val
+    elif (Path(root) / "val").exists():
+        raise ValueError(
+            f"{root} already has a val split, which this write leaves out; pass it "
+            "too, or write to another root"
+        )
+    for name, df in parts.items():
+        if df.empty:
+            raise ValueError(f"no rows to write to {name}")
+    return parts
 
 
 def write_cotrain_dimers(
@@ -477,15 +527,109 @@ def write_cotrain_dimers(
     ``i`` of a split is row ``i`` of its DataFrame. The format has no column for
     the total energy, only its four components.
     """
-    parts = {"train": train, "test": test}
-    if val is not None:
-        parts["val"] = val
-    elif (Path(root) / "val").exists():
-        raise ValueError(
-            f"{root} already has a val split, which this write leaves out; pass it "
-            "too, or write to another root"
+    folders = []
+    for name, df in _cotrain_parts(train, test, val, root).items():
+        natoms = np.array([df["ZA"].map(len), df["ZB"].map(len)], dtype=np.int64).T
+        monomers = [
+            (row[f"Z{label}"], row[f"R{label}"])
+            for row in df[["ZA", "RA", "ZB", "RB"]].to_dict("records")
+            for label in "AB"
+        ]
+        arrays = {
+            "atom_offsets": np.concatenate([[0], natoms.sum(axis=1).cumsum()]),
+            "natoms": natoms,
+            "charges": df[["TQA", "TQB"]].to_numpy(dtype=np.int64),
+            "z": np.concatenate([z for z, _ in monomers]).astype(np.int64),
+            "R": np.concatenate([r for _, r in monomers]).astype(np.float64),
+            "targets": df[COMPONENT_COLUMNS].to_numpy(dtype=np.float64),
+        }
+        folders.append(_write_store(Path(root) / name, COTRAIN_DIMERS, arrays))
+    return folders
+
+
+def fit_reference(df: pd.DataFrame) -> dict[str, dict[int, float]]:
+    """Energy per atom of each element (eV) that best adds up to the total energies.
+
+    One least-squares fit per ``spec_name``, because levels of theory have
+    different zeros of energy. A model then learns the small rest,
+    ``energy - energy_ref``, instead of thousands of eV.
+    """
+    eps = {}
+    for name, rows in df.groupby("spec_name"):
+        elements = np.unique(np.concatenate(list(rows["Z"])))
+        counts = np.array([(z[:, None] == elements).sum(axis=0) for z in rows["Z"]])
+        fit, _, rank, _ = np.linalg.lstsq(
+            counts, rows["energy"].to_numpy(float), rcond=None
         )
+        if rank < len(elements):
+            warnings.warn(
+                f"{name!r}: {len(elements)} elements but only {rank} independent "
+                "formulas, so the reference energies are arbitrary and total "
+                "energies of other formulas will be far off. Add other molecules, "
+                "or pass eps",
+                stacklevel=3,
+            )
+        eps[name] = dict(zip(elements.tolist(), fit.tolist()))
+    return eps
+
+
+def write_cotrain_energies(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    root: str | Path,
+    val: pd.DataFrame | None = None,
+    eps: dict[str, dict[int, float]] | None = None,
+) -> list[Path]:
+    """Write `total_energies` rows for co-training, one folder per split.
+
+    ``apnet_pt.pt_datasets.cotrain.CompactTEStore(root, split, eps, groups)`` reads
+    them. Row ``i`` of a split is row ``i`` of its DataFrame, and its group is its
+    ``spec_name``, so rows of several levels of theory can be concatenated.
+
+    Parameters
+    ----------
+    eps
+        Reference energy of each element, by ``spec_name``. Fitted to `train` by
+        default, and written to ``<root>/reference.json``. After adding data, pass
+        the old ones to continue training a model, since a new fit would shift the
+        energies that it has learned.
+    """
+    parts = _cotrain_parts(train, test, val, root)
+    eps = fit_reference(train) if eps is None else eps
     for name, df in parts.items():
-        if df.empty:
-            raise ValueError(f"no rows to write to {name}")
-    return [_write_cotrain_split(df, Path(root) / s) for s, df in parts.items()]
+        for spec, rows in df.groupby("spec_name"):
+            known = [int(z) for z in eps.get(spec, {})]
+            unknown = np.setdiff1d(np.concatenate(list(rows["Z"])), known)
+            if len(unknown):
+                raise ValueError(
+                    f"{name} has elements {unknown.tolist()} without a reference "
+                    f"energy for {spec!r}; add them to train or pass eps"
+                )
+    folders = []
+    for name, df in parts.items():
+        natoms = df["Z"].map(len).to_numpy(np.int64)
+        dipole = np.stack(list(df["dipole"])).astype(np.float64)
+        groups = sorted(set(df["spec_name"]))
+        arrays = {
+            "atom_offsets": np.concatenate([[0], natoms.cumsum()]),
+            "natoms": natoms,
+            "charge": df["TQ"].to_numpy(np.int64),
+            "multiplicity": df["molecular_multiplicity"].to_numpy(np.int64),
+            "z": np.concatenate(list(df["Z"])).astype(np.int64),
+            "R": np.concatenate(list(df["R"])).astype(np.float64),
+            "energy": df["energy"].to_numpy(np.float64),
+            "forces": np.concatenate(list(df["forces"])).astype(np.float64),
+            "dipole": dipole,
+            # The dipole of a charged structure depends on the origin.
+            "has_dipole": (df["TQ"] == 0).to_numpy() & ~np.isnan(dipole).any(axis=1),
+            "group_idx": np.searchsorted(groups, df["spec_name"].to_numpy(str)),
+            "subset_idx": np.zeros(len(df), dtype=np.int64),
+        }
+        folders.append(
+            _write_store(
+                Path(root) / name, COTRAIN_ENERGIES, arrays, groups=groups, subsets=["all"]
+            )
+        )
+    reference = {"key": "spec_name", "eps": eps}
+    (Path(root) / REFERENCE_FILE).write_text(json.dumps(reference, indent=2))
+    return folders

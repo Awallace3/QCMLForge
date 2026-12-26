@@ -35,7 +35,7 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_collate_update,
     ap3_fused_fsapt_module_dataset_lmdb,
 )
-from apnet_pt.pt_datasets.cotrain import MinimalDimerStore
+from apnet_pt.pt_datasets.cotrain import CompactTEStore, MinimalDimerStore
 from qcmlforge import qca_training as qt
 from qcmlforge import splits
 
@@ -476,6 +476,93 @@ def test_rewriting_cotrain_dimers_keeps_open_stores_valid(dimers, tmp_path):
     np.testing.assert_array_equal(store.R, before)  # still maps the old file
     assert len(MinimalDimerStore(tmp_path, "train")) == 1
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def _gradient_dataset():
+    """Water, a cation, and a dimer, with an energy of -1, -2, ... hartree."""
+    cation = _molecule("1 1\nN 0 0 0\nH 0.9 0 0.3\nH -0.5 0.8 0.3\nH -0.5 -0.8 0.3\nH 0 0 -1")
+    molecules = [_molecule(f"0 1\n{WATER}"), cation, _dimer(0.0)]
+    records = []
+    for i, molecule in enumerate(molecules):
+        gradient = np.random.default_rng(i).normal(size=(len(molecule.symbols), 3))
+        properties = {
+            "current energy": -1.0 - i,
+            "current gradient": gradient,
+            "current dipole": [0.1, 0.2, 0.3],
+        }
+        records.append((f"mol{i}", molecule, properties))
+    return records, _dataset(records)
+
+
+def test_cotrain_energies_round_trip(tmp_path):
+    records, ds = _gradient_dataset()
+    df = qt.total_energies(ds, SPEC)
+    eps = {SPEC: {1: -10.0, 7: -20.0, 8: -30.0}}
+    qt.write_cotrain_energies(df, df[:1], tmp_path, val=df[1:2], eps=eps)
+    saved = json.loads((tmp_path / "reference.json").read_text())["eps"]
+    store = CompactTEStore(tmp_path, "train", saved, sorted(saved), verify=True)
+    batch = store.batch_continuous_cpu([2, 0, 1])
+    for i, row in enumerate([2, 0, 1]):
+        _, molecule, properties = records[row]
+        atoms = batch["atom_dimer"] == i
+        np.testing.assert_array_equal(batch["z"][atoms], molecule.atomic_numbers)
+        np.testing.assert_allclose(
+            batch["R"][atoms], molecule.geometry * 0.529177210903, atol=1e-8
+        )
+        # Forces are minus the gradient, and 1 Eh/bohr is 51.422 eV/angstrom.
+        np.testing.assert_allclose(
+            batch["forces"][atoms], -51.4220675 * properties["current gradient"], rtol=1e-6
+        )
+        assert batch["energy"][i].item() == pytest.approx(-27.2113862 * (1 + row))
+    assert batch["charge"].tolist() == [1, 0, 1]
+    assert batch["has_dipole"].tolist() == [False, True, False]
+    np.testing.assert_allclose(batch["dipole"][1], [0.0529177, 0.1058354, 0.1587532], rtol=1e-5)
+    assert batch["energy_ref"].tolist() == [-110.0, -50.0, -60.0]
+    with pytest.raises(ValueError, match="already has a val split"):
+        qt.write_cotrain_energies(df, df[:1], tmp_path, eps=eps)
+
+
+def test_total_energies_need_gradients(monomers):
+    with pytest.raises(ValueError, match="driver='gradient'"):
+        qt.total_energies(monomers[1], SPEC)
+
+
+def test_reference_energies_are_fitted_to_train(tmp_path):
+    def rows(formulas, spec="low", offset=0.0):
+        true = {1: -13.0 + offset, 6: -1030.0, 8: -2040.0}
+        return pd.DataFrame(
+            {
+                "entry_name": f"{spec}{i}",
+                "spec_name": spec,
+                "Z": np.array(z),
+                "R": np.random.default_rng(i).normal(size=(len(z), 3)),
+                "TQ": 0,
+                "molecular_multiplicity": 1,
+                "energy": sum(true[a] for a in z),
+                "forces": np.zeros((len(z), 3)),
+                "dipole": np.full(3, np.nan),
+            }
+            for i, z in enumerate(formulas)
+        )
+
+    formulas = [[8, 1, 1], [6, 1, 1, 1, 1], [6, 8, 1, 1]]
+    # Each level of theory has its own zero of energy.
+    both = pd.concat([rows(formulas), rows(formulas, "high", offset=-1.0)])
+    eps = qt.fit_reference(both)
+    assert eps["low"] == pytest.approx({1: -13.0, 6: -1030.0, 8: -2040.0})
+    assert eps["high"] == pytest.approx({1: -14.0, 6: -1030.0, 8: -2040.0})
+    qt.write_cotrain_energies(both, both[4:], tmp_path)
+    store = CompactTEStore(tmp_path, "test", eps, ["low", "high"])
+    batch = store.batch_continuous_cpu([0, 1])
+    assert batch["group_idx"].tolist() == [1, 1]
+    np.testing.assert_allclose(batch["energy_ref"], batch["energy"])
+    assert not batch["has_dipole"].any()
+
+    with pytest.warns(UserWarning, match="only 1 independent formulas"):
+        qt.fit_reference(rows([[8, 1, 1]] * 3))
+    with pytest.raises(ValueError, match=r"test has elements \[6\] without"):
+        qt.write_cotrain_energies(rows([[8, 1, 1], [1, 1]]), rows([[6, 1, 1]]), tmp_path)
+    assert len(CompactTEStore(tmp_path, "test", eps, ["low", "high"])) == 2
 
 
 def test_rewriting_files_replaces_processed_data(monomers, dimers, fsapt, tmp_path):

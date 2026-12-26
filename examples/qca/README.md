@@ -81,7 +81,8 @@ load with `ds_spec_type="qca"`:
 | MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
 | SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
-| SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | your own loop over `MinimalDimerStore` ([docs](../../docs/cotrain-datasets.md)) |
+| Total energies and forces, for co-training | `total_energies` | `write_cotrain_energies` | your own loop over `CompactTEStore`, as in `cotrain/main.py` ([docs](../../docs/cotrain-datasets.md)) |
+| SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | the same loop, over `MinimalDimerStore` |
 
 Collecting F-SAPT needs psi4. The files hold only NumPy arrays, so you can also
 collect in one environment and train in another.
