@@ -225,6 +225,7 @@ TASKS.md
 agent_scratch
 scratch
 examples/*
+!examples/README.md
 !examples/qca/
 mpi_train.sh
 logs
