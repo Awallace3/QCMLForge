@@ -87,6 +87,23 @@ loss functions there as a template for yours.
   for example by dropping it with `splits.drop_groups(energies, sapt_test, "entry")` when
   both use the same entry names.
 
+### Extend OMol25 with psi4
+
+psi4 gradients can be added to a TE set from OMol25, which was computed with ORCA at
+ωB97M-V/def2-TZVPD. Use `method="wb97m-v"`, `basis="def2-tzvpd"` and
+`keywords={"scf_type": "df", "dft_radial_points": 99, "dft_spherical_points": 590}`.
+For six OMol25 molecules of 3 or 4 atoms (H, N, O, F, Na, P, S, Cl; charges -1, 0 and +1),
+recomputed at the stored geometries:
+
+| | psi4 - OMol25 |
+|---|---|
+| Forces, mean absolute difference | 0.001-0.002 eV/Å |
+| Forces, largest difference | 0.005 eV/Å |
+| Total energy | +2 to +7 meV per molecule |
+
+Larger molecules and heavier elements were not compared. To train on both, pass the
+OMol25 reference energies as `eps`, under the psi4 specification's name.
+
 ## Split format
 
 Each `<root>/<split>/manifest.json` has `format`, `split`, `records` and

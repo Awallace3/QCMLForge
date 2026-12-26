@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from qcfractal.snowflake import FractalSnowflake
 from qcportal.molecules import Molecule
@@ -188,11 +189,21 @@ def main():
     )
     sapt_ds.submit()
     snowflake.await_results()
+    print(energy_ds.status_table())
+    print(sapt_ds.status_table())
 
     print("\n### 3. Collect, split and write each dataset on its own")
     energies = qt.total_energies(energy_ds, "pbe0/def2-svp")
     dimers = qt.sapt_dimers(sapt_ds, "sapt0/jun-cc-pvdz")
     snowflake.stop()
+    largest = energies["forces"].map(lambda forces: abs(forces).max())
+    print("\nTotal energies (eV) and the largest force component (eV/angstrom):")
+    print(energies[["entry_name", "energy"]].assign(largest_force=largest).to_string())
+    print(f"\nForces on the atoms of {energies['entry_name'][0]} (eV/angstrom):")
+    print(pd.DataFrame(energies["forces"][0], energies["Z"][0], list("xyz")).round(3))
+    print("\nSAPT components (kcal/mol):")
+    labels = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug", "Total_aug"]
+    print(dimers[["entry_name", *labels]].round(3).to_string(), "\n")
     qt.write_cotrain_energies(
         **splits.split(energies, "entry", fractions, seed), root=root / "energies"
     )
