@@ -555,7 +555,7 @@ def fit_reference(df: pd.DataFrame) -> dict[str, dict[int, float]]:
     ``energy - energy_ref``, instead of thousands of eV.
     """
     eps = {}
-    for name, rows in df.groupby("spec_name"):
+    for name, rows in df[df["energy"].notna()].groupby("spec_name"):
         elements = np.unique(np.concatenate(list(rows["Z"])))
         counts = np.array([(z[:, None] == elements).sum(axis=0) for z in rows["Z"]])
         fit, _, rank, _ = np.linalg.lstsq(

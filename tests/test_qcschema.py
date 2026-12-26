@@ -62,6 +62,25 @@ def test_folder_replaces_a_dataset(source, version, tmp_path):
     assert len(qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz", ["b"])) == 1
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_gradients_of_other_programs(version, tmp_path):
+    """They fill the standard fields and leave out psi4's variables."""
+    gradient = np.arange(12.0).reshape(4, 3)
+    result = _result(version=version) | {
+        "return_result": gradient.ravel().tolist(),
+        "properties": {"return_energy": -2.0},
+        "extras": {},
+    }
+    inputs = result["input_data"]["specification"] if version == 2 else result
+    inputs["driver"] = "gradient"
+    _write(tmp_path, a=result)
+    ds = qcschema.load_folder(tmp_path)
+    row = qt.total_energies(ds, "sapt0/jun-cc-pvdz").iloc[0]
+    assert row["energy"] == pytest.approx(-2 * qt.HARTREE_TO_EV)
+    np.testing.assert_allclose(row["forces"], -51.4220675 * gradient, rtol=1e-6)
+    assert np.isnan(row["dipole"]).all()
+
+
 def test_unfinished_and_other_files_are_skipped(tmp_path, capsys):
     failed = {"success": False, "error": {}, "input_data": {}}
     _write(tmp_path, good=_result(), failed=failed, other=[1, 2])

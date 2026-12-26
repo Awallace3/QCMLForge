@@ -558,6 +558,10 @@ def test_reference_energies_are_fitted_to_train(tmp_path):
     np.testing.assert_allclose(batch["energy_ref"], batch["energy"])
     assert not batch["has_dipole"].any()
 
+    missing = rows([*formulas, [8, 8]])
+    missing.loc[3, "energy"] = np.nan  # such rows can still have forces
+    assert qt.fit_reference(missing)["low"] == pytest.approx(eps["low"])
+
     with pytest.warns(UserWarning, match="only 1 independent formulas"):
         qt.fit_reference(rows([[8, 1, 1]] * 3))
     with pytest.raises(ValueError, match=r"test has elements \[6\] without"):
