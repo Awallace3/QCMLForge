@@ -55,6 +55,7 @@ def main():
         model_path=f"{root}/ap2.pt",
         skip_compile=True,
         dataloader_num_workers=0,
+        pretrain_test_loss=False,  # save an epoch even if none beats the start
     )
 
 
