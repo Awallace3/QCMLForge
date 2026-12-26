@@ -612,6 +612,28 @@ def create_atomic_data(
     return Data(**data_dict)
 
 
+def qca_raw_files(raw_dir, kind, split="all"):
+    """Files of `kind` ("dimers", "fsapt" or "monomers") that qcmlforge.qca_training writes."""
+    names = [f"{kind}_qca_{name}.pkl" for name in ("train", "val", "test")]
+    # val is optional: list it only if it was written or is asked for.
+    if split != "val" and not osp.exists(osp.join(raw_dir, names[1])):
+        del names[1]
+    return names
+
+
+def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
+    """Split whose loss picks the checkpoint: a written QCA val split, else test."""
+    kind = {
+        "total_component_energies": "dimers",
+        "fsapt_energies": "fsapt",
+        "multipoles": "monomers",
+    }[ds_type]
+    if spec_type != "qca" or ds_root is None:
+        return "test"
+    path = osp.join(ds_root, "raw", f"{kind}_qca_val.pkl")
+    return "val" if osp.exists(path) else "test"
+
+
 class atomic_module_dataset(Dataset):
     def __init__(
         self,
@@ -673,7 +695,9 @@ class atomic_module_dataset(Dataset):
             os.makedirs(root)
 
         if self.force_reprocess:
-            file_cmd = f"{root}/processed/data_spec_{self.spec_type}_*.pt"
+            file_cmd = (
+                f"{root}/processed/data{self.split_name}_spec_{self.spec_type}_*.pt"
+            )
             spec_files = glob(file_cmd)
             spec_files = [i.split("/")[-1] for i in spec_files]
             if len(spec_files) > 0:
@@ -698,6 +722,12 @@ class atomic_module_dataset(Dataset):
             print(f"Loaded in {total_time_seconds:4d} seconds")
             self.get = self.get_in_memory
         self.batch_size = batch_size
+
+    @property
+    def split_name(self):
+        """File-name part of a train or test split that has files of its own."""
+        has_split_files = self.spec_type in [7, "qca"] and self.split != "all"
+        return f"_{self.split}" if has_split_files else ""
 
     @property
     def raw_file_names(self):
@@ -755,7 +785,7 @@ class atomic_module_dataset(Dataset):
                     f"SPICE_monomer_spec_{self.spec_type}.pkl",
                 ]
             elif self.spec_type == "qca":  # from qcmlforge.qca_training
-                return ["monomers_qca.pkl"]
+                return [f"monomers_qca{self.split_name}.pkl"]
         raise ValueError("spec_type must be 1, 2, or 3!")
         return []
 
@@ -766,14 +796,8 @@ class atomic_module_dataset(Dataset):
         if self.testing:
             return [f"data_{i}.pt" for i in range(self.MAX_SIZE - 1)]
         else:
-            if self.split == "train":
-                file_cmd = (
-                    f"{self.root}/processed/data_train_spec_{self.spec_type}_*.pt"
-                )
-            elif self.split == "test":
-                file_cmd = f"{self.root}/processed/data_test_spec_{self.spec_type}_*.pt"
-            else:
-                file_cmd = f"{self.root}/processed/data_spec_{self.spec_type}_*.pt"
+            name = "" if self.split == "all" else f"_{self.split}"
+            file_cmd = f"{self.root}/processed/data{name}_spec_{self.spec_type}_*.pt"
             spec_files = glob(file_cmd)
             spec_files = [i.split("/")[-1] for i in spec_files]
             if len(spec_files) > 0:
@@ -874,10 +898,7 @@ class atomic_module_dataset(Dataset):
         """
         idx = 0
         for raw_path in self.raw_paths:
-            split_name = ""
-            if self.spec_type in [7]:
-                split_name = f"_{self.split}" if self.split != "all" else ""
-                print(f"{split_name=}")
+            split_name = self.split_name
             print(f"raw_path: {raw_path}")
             # converting to qcel monomer to crudely validate structure
             monomers, cartesian_multipoles, total_charge = util.load_monomer_dataset(
@@ -928,9 +949,7 @@ class atomic_module_dataset(Dataset):
                 osp.join(self.processed_dir, f"data_{idx}.pt"), weights_only=False
             )
         else:
-            split_name = ""
-            if self.spec_type in [7]:
-                split_name = f"_{self.split}" if self.split != "all" else ""
+            split_name = self.split_name
             return torch.load(
                 osp.join(
                     self.processed_dir,

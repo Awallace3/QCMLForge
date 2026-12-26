@@ -1,9 +1,8 @@
-# Server + compute manager + psi4 in one env, for a local test instance.
+# Server, compute manager, psi4 and PyTorch in one env, so that one script can
+# compute data and train on it.
 #   conda env create -f examples/qca/environment.yml
 #   conda activate qcml-qca
-#   pip install --no-deps -e .        # from the repository root
-# --no-deps: qcmlforge.qca_datasets needs only the packages below, and the
-# full qcmlforge dependency list would pull in PyTorch.
+#   pip install -e .                  # from the repository root
 name: qcml-qca
 channels:
   - conda-forge
@@ -16,3 +15,11 @@ dependencies:
   - qcmanybody            # needed by manybody records
   - pandas
   - pyyaml
+  - pytest
+  - pip
+  - pip:
+      # The CPU build, as in the main environment.yml. For CUDA, use the index
+      # of environment-gpu.yml.
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      - torch==2.15.*
+      - pint<0.26.2  # 0.26.2 breaks qcelemental
