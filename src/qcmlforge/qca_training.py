@@ -569,10 +569,19 @@ def write_dimers(
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
     """Write `sapt_dimers` rows, one table per split."""
+    # "lmdb_ap3_fused*_spec_qca" would also match the F-SAPT caches.
+    ap3_lmdb = [
+        f"lmdb_ap3_fused{split}_spec_qca" for split in ("", "_train", "_val", "_test")
+    ]
     return _write_splits(
         "dimers",
         {"train": train, "val": val, "test": test},
-        ["dimer_ap2_fused*_spec_qca_*", "lmdb_ap2_fused*_spec_qca"],
+        [
+            "dimer_ap2_fused*_spec_qca_*",
+            "lmdb_ap2_fused*_spec_qca",
+            "dimer_ap3_fused*_spec_qca_*",
+            *ap3_lmdb,
+        ],
         root,
     )
 

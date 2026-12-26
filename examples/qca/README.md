@@ -79,7 +79,7 @@ load with `ds_spec_type="qca"`:
 | Records | Collect | Write | Train |
 |---|---|---|---|
 | MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
-| SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model` |
+| SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model`, or the AP-Net3 models |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
 | Total energies and forces, for co-training | `total_energies` | `write_cotrain_energies` | your own loop over `CompactTEStore`, as in `cotrain/main.py` ([docs](../../docs/cotrain-datasets.md)) |
 | SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | the same loop, over `MinimalDimerStore` |

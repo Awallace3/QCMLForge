@@ -27,9 +27,16 @@ from apnet_pt.AtomPairwiseModels.apnet2_fused import (
 )
 from apnet_pt.AtomPairwiseModels.apnet3_d3_fused import APNet3D3_AtomType_Model
 from apnet_pt.AtomPairwiseModels.apnet3_fused import APNet3_AtomType_Model
+from apnet_pt.AtomPairwiseModels.apnet3_fused_variants import (
+    APNet3_AtomType_Model as APNet3_Variant_Model,
+)
 from apnet_pt.pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     ap2_fused_module_dataset_lmdb,
+)
+from apnet_pt.pt_datasets.ap3_fused_ds import (
+    ap3_fused_module_dataset,
+    ap3_fused_module_dataset_lmdb,
 )
 from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_collate_update,
@@ -41,6 +48,13 @@ from qcmlforge import splits
 
 HARTREE = qt.HARTREE_TO_KCALMOL
 SPEC = "spec"
+AP3_PATH = str(Path(__file__).parent / "test_models" / "ap3d3_1_saptpbe0.pt")
+SAPT_DATASETS = [
+    ap2_fused_module_dataset,
+    ap2_fused_module_dataset_lmdb,
+    ap3_fused_module_dataset,
+    ap3_fused_module_dataset_lmdb,
+]
 WATER = "O 0.0 0.0 0.0\nH 0.76 0.0 0.5\nH -0.76 0.0 0.5"
 
 
@@ -221,12 +235,7 @@ def test_open_shell_monomers_are_kept(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "dataset_class",
-    [
-        ap2_fused_module_dataset,
-        ap2_fused_module_dataset_lmdb,
-        ap3_fused_fsapt_module_dataset_lmdb,
-    ],
+    "dataset_class", [*SAPT_DATASETS, ap3_fused_fsapt_module_dataset_lmdb]
 )
 def test_split_all_reads_both_files(dataset_class, dimers, fsapt, tmp_path):
     """Also after a rewrite, which must drop the "all" cache."""
@@ -263,9 +272,7 @@ def _split_all_dataset(dataset_class, root, **options):
     )
 
 
-@pytest.mark.parametrize(
-    "dataset_class", [ap2_fused_module_dataset, ap2_fused_module_dataset_lmdb]
-)
+@pytest.mark.parametrize("dataset_class", SAPT_DATASETS)
 @pytest.mark.parametrize("max_size, expected", [(1, 1), (5, 5), (100, 6)])
 def test_max_size_spans_both_sapt_files(
     dataset_class, max_size, expected, dimers, tmp_path
@@ -768,9 +775,7 @@ def test_ap3_models_use_the_fsapt_val_split(model_class, fsapt, tmp_path):
         train=fsapt[:3], val=fsapt[3:6], test=fsapt[6:], root=tmp_path
     )
     model = model_class(
-        pre_trained_model_path=str(
-            Path(__file__).parent / "test_models" / "ap3d3_1_saptpbe0.pt"
-        ),
+        pre_trained_model_path=AP3_PATH,
         ds_root=str(tmp_path),
         ds_spec_type="qca",
         ds_type="fsapt_energies",
@@ -783,9 +788,79 @@ def test_ap3_models_use_the_fsapt_val_split(model_class, fsapt, tmp_path):
     np.testing.assert_allclose(model.dataset[1][0].RB, fsapt["RB"][3], atol=1e-5)
 
 
+@pytest.mark.parametrize("ds_class_type", ["pt", "lmdb"])
 @pytest.mark.parametrize(
-    "dataset_class", [ap2_fused_module_dataset, ap2_fused_module_dataset_lmdb]
+    "model_class, checkpoint, precomputed",
+    [
+        (APNet3_AtomType_Model, AP3_PATH, False),
+        (APNet3_AtomType_Model, AP3_PATH, True),
+        (APNet3D3_AtomType_Model, AP3_PATH, False),
+        (APNet3D3_AtomType_Model, AP3_PATH, True),
+        (APNet3_Variant_Model, None, False),  # the checkpoint does not fit it
+    ],
 )
+def test_ap3_models_keep_the_written_dimer_split(
+    model_class, checkpoint, precomputed, ds_class_type, dimers, tmp_path
+):
+    """They used to pool every split and draw a new one, test dimers included."""
+    df = qt.sapt_dimers(dimers, SPEC)
+
+    def splits_read():
+        model = model_class(
+            pre_trained_model_path=checkpoint,
+            ds_root=str(tmp_path),
+            ds_spec_type="qca",
+            ds_class_type=ds_class_type,
+            ignore_database_null=False,
+            use_precomputed_classical=precomputed,
+            ds_skip_compile=True,
+            use_GPU=False,
+        )
+        assert isinstance(model.dataset, list)
+        return [sorted(float(item.RB[0, 2]) for item in d) for d in model.dataset]
+
+    def written(rows):
+        return pytest.approx(sorted(r[0, 2] for r in rows["RB"]), abs=1e-5)
+
+    qt.write_dimers(train=df[:2], test=df[2:4], root=tmp_path)
+    assert splits_read() == [written(df[:2]), written(df[2:4])]
+    # Adding data must replace what the models cached, and val must be used.
+    qt.write_dimers(train=df[:3], val=df[4:], test=df[3:4], root=tmp_path)
+    assert splits_read() == [written(df[:3]), written(df[4:])]
+
+
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_ap3d3_trains_on_qca_dimers(precomputed, dimers, tmp_path, capsys):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(train=df[:3], val=df[3:4], test=df[4:], root=tmp_path)
+    model = APNet3D3_AtomType_Model(
+        pre_trained_model_path=AP3_PATH,
+        ds_root=str(tmp_path),
+        ds_spec_type="qca",
+        ignore_database_null=False,
+        use_precomputed_classical=precomputed,
+        ds_skip_compile=True,
+        use_GPU=False,
+    )
+    before = [p.detach().clone() for p in model.model.parameters()]
+    model.train(n_epochs=1, lr=1e-4, skip_compile=True, dataloader_num_workers=0)
+    assert "Training on 3 samples, Testing on 1 samples" in capsys.readouterr().out
+    after = list(model.model.parameters())
+    assert all(torch.isfinite(p).all() for p in after)
+    assert any(not torch.equal(a, b) for a, b in zip(before, after))
+
+
+def test_rewriting_dimers_keeps_the_fsapt_cache(dimers, fsapt, tmp_path):
+    df = qt.sapt_dimers(dimers, SPEC)
+    qt.write_dimers(df[:4], df[4:], tmp_path)
+    qt.write_fsapt_fragments(fsapt[:9], fsapt[9:], tmp_path)
+    open_dataset = _split_all_dataset(ap3_fused_fsapt_module_dataset_lmdb, tmp_path)
+    qt.write_dimers(df[:2], df[2:3], tmp_path)
+    assert Path(open_dataset.lmdb_path).exists()
+    assert len(open_dataset) == 12
+
+
+@pytest.mark.parametrize("dataset_class", SAPT_DATASETS)
 def test_each_split_can_be_loaded(dataset_class, dimers, tmp_path):
     df = qt.sapt_dimers(dimers, SPEC)
     options = dict(spec_type="qca", atom_model=AtomModel(), skip_compile=True)
