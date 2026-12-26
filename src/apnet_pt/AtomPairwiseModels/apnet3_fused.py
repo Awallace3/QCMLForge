@@ -44,6 +44,11 @@ import qcelemental as qcel
 from importlib import resources
 from copy import deepcopy
 from apnet_pt.torch_util import set_weights_to_value
+from .fsapt import (
+    fragment_component_loss,
+    fragment_maes,
+    sum_fragment_components,
+)
 from .mtp_mtp import (
     AtomTypeParamNN,
     DimerProp,
@@ -2032,58 +2037,11 @@ units angstrom
             optimizer.zero_grad()
             batch = batch.to(rank_device, non_blocking=True)
             E_sr_dimer, E_sr, E_elst, E_ind, hAB, hBA = self.model(batch)
-            # For FSAPT training, use only MPNN predictions (E_sr),
-            # not classical frozen components (E_elst, E_ind)
-            full_pairwise_energies = torch.zeros(E_elst.size(0), 4, device=rank_device)
-            full_pairwise_energies[:, 0] = E_elst
-            full_pairwise_energies[:, 2] = E_ind
-            # Everything is ordered based on e_ABfull_source/target, so we
-            # need to map e_ABsr edges to full edges. We can do this by
-            # learning the mapping from e_ABsr to e_ABfull.
-            e_ABsr_source = batch.e_ABsr_source
-            e_ABsr_target = batch.e_ABsr_target
-            e_ABfull_source = batch.e_ABfull_source
-            e_ABfull_target = batch.e_ABfull_target
-            # For each edge in e_ABsr, find the corresponding index in e_ABfull
-            mapping_indices = []
-            for src, tgt in zip(e_ABsr_source, e_ABsr_target):
-                mask_source = e_ABfull_source == src
-                mask_target = e_ABfull_target == tgt
-                mask = mask_source & mask_target
-                index = torch.nonzero(mask, as_tuple=False).squeeze()
-                mapping_indices.append(index)
-            # if only long-range edges, mapping_indices will be empty.
-            # Generally, long-range models will not be trainable here, but
-            # we need to handle this case and not adjust model outputs.
-            if len(mapping_indices) > 0:
-                mapping_indices = torch.stack(mapping_indices)
-                # Now we add the short-range energies to the full pairwise
-                # energies to assemble all pairwise contributions in one tensor
-                full_pairwise_energies[mapping_indices, :] += E_sr
-            # Okay, now we want to only sum over SPECIFIC pairwise contributions
-            # defined by frag1_ind and frag2_ind. We will loop over dimers
-            # in the batch and sum only the relevant pairwise contributions. Note,
-            # frag1_ind and frag2_ind are lists of atom indices for each fragment that
-            # are comparable to the atom indices in e_ABfull_source/target.
-            ndimer = batch.total_charge_A.size(0)
-            preds = torch.zeros(ndimer, 4, device=rank_device)
-            for i in range(ndimer):
-                frag1_idx = batch.frag1_ind[i]
-                frag2_idx = batch.frag2_ind[i]
-                # Find edges where source is in frag1 AND target is in frag2
-                mask_source = torch.isin(e_ABfull_source, frag1_idx)
-                mask_target = torch.isin(e_ABfull_target, frag2_idx)
-                mask = mask_source & mask_target
-                # Sum the edge contributions for this fragment pair
-                preds[i, :] = full_pairwise_energies[mask, :].sum(dim=0)
-
-            # Labels are [batch_size, 5], we use first 4 components
+            preds = sum_fragment_components(batch, E_sr, E_elst, E_ind)
+            # The fifth label column is the total.
             labels = batch.y[:, :4]
-            comp_errors = preds - labels
-            batch_loss = (
-                torch.mean(torch.square(comp_errors))
-                if (loss_fn is None)
-                else loss_fn(preds, labels)
+            batch_loss, comp_errors = fragment_component_loss(
+                preds, labels, loss_fn
             )
             batch_loss.backward()
             optimizer.step()
@@ -2093,13 +2051,7 @@ units angstrom
         if scheduler is not None:
             scheduler.step()
 
-        comp_errors_t = torch.cat(comp_errors_t, dim=0).reshape(-1, 4)
-        total_MAE_t = torch.mean(torch.abs(torch.sum(comp_errors_t, axis=1)))
-        elst_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 0]))
-        exch_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 1]))
-        indu_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 2]))
-        disp_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 3]))
-        return total_loss, total_MAE_t, elst_MAE_t, exch_MAE_t, indu_MAE_t, disp_MAE_t
+        return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     def __evaluate_batches_fsapt_single_proc(self, dataloader, loss_fn, rank_device):
         """
@@ -2122,78 +2074,16 @@ units angstrom
             for n, batch in enumerate(dataloader):
                 batch = batch.to(rank_device, non_blocking=True)
                 E_sr_dimer, E_sr, E_elst, E_ind, hAB, hBA = self.model(batch)
-                # For FSAPT evaluation, use only MPNN predictions (E_sr),
-                # not classical frozen components (E_elst, E_ind)
-                full_pairwise_energies = torch.zeros(
-                    E_elst.size(0), 4, device=rank_device
-                )
-                # Don't initialize with frozen classical values
-                full_pairwise_energies[:, 0] = E_elst
-                full_pairwise_energies[:, 2] = E_ind
-                # Everything is ordered based on e_ABfull_source/target, so we
-                # need to map e_ABsr edges to full edges. We can do this by
-                # learning the mapping from e_ABsr to e_ABfull.
-                e_ABsr_source = batch.e_ABsr_source
-                e_ABsr_target = batch.e_ABsr_target
-                e_ABfull_source = batch.e_ABfull_source
-                e_ABfull_target = batch.e_ABfull_target
-                # For each edge in e_ABsr, find the corresponding index in e_ABfull
-                mapping_indices = []
-                for src, tgt in zip(e_ABsr_source, e_ABsr_target):
-                    mask_source = e_ABfull_source == src
-                    mask_target = e_ABfull_target == tgt
-                    mask = mask_source & mask_target
-                    index = torch.nonzero(mask, as_tuple=False).squeeze()
-                    mapping_indices.append(index)
-                # if only long-range edges, mapping_indices will be empty.
-                # Generally, long-range models will not be trainable here, but
-                # we need to handle this case and not adjust model outputs.
-                if len(mapping_indices) > 0:
-                    mapping_indices = torch.stack(mapping_indices)
-                    # Now we add the short-range energies to the full pairwise
-                    # energies to assemble all pairwise contributions in one tensor
-                    full_pairwise_energies[mapping_indices, :] += E_sr
-                ndimer = batch.total_charge_A.size(0)
-                preds = torch.zeros(ndimer, 4, device=rank_device)
-                # Okay, now we want to only sum over SPECIFIC pairwise contributions
-                # defined by frag1_ind and frag2_ind. We will loop over dimers
-                # in the batch and sum only the relevant pairwise contributions. Note,
-                # frag1_ind and frag2_ind are lists of atom indices for each fragment that
-                # are comparable to the atom indices in e_ABfull_source/target.
-                for i in range(ndimer):
-                    frag1_idx = batch.frag1_ind[i]
-                    frag2_idx = batch.frag2_ind[i]
-                    # Find edges where source is in frag1 AND target is in frag2
-                    mask_source = torch.isin(e_ABfull_source, frag1_idx)
-                    mask_target = torch.isin(e_ABfull_target, frag2_idx)
-                    mask = mask_source & mask_target
-                    # Sum the edge contributions for this fragment pair
-                    preds[i, :] = full_pairwise_energies[mask, :].sum(dim=0)
-
-                # Labels are [batch_size, 5], we use first 4 components
+                preds = sum_fragment_components(batch, E_sr, E_elst, E_ind)
+                # The fifth label column is the total.
                 labels = batch.y[:, :4]
-
-                # No precomputed classical correction for FSAPT supported currently
-                # if self.use_precomputed_classical:
-                #     labels[:, 0] -= batch.E_classical_elst if hasattr(batch, 'E_classical_elst') else 0
-                #     labels[:, 2] -= batch.E_classical_ind if hasattr(batch, 'E_classical_ind') else 0
-
-                comp_errors = preds - labels
-                batch_loss = (
-                    torch.mean(torch.square(comp_errors))
-                    if (loss_fn is None)
-                    else loss_fn(preds, labels)
+                batch_loss, comp_errors = fragment_component_loss(
+                    preds, labels, loss_fn
                 )
                 total_loss += batch_loss.item()
                 comp_errors_t.append(comp_errors.detach().cpu())
 
-        comp_errors_t = torch.cat(comp_errors_t, dim=0).reshape(-1, 4)
-        total_MAE_t = torch.mean(torch.abs(torch.sum(comp_errors_t, axis=1)))
-        elst_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 0]))
-        exch_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 1]))
-        indu_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 2]))
-        disp_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 3]))
-        return total_loss, total_MAE_t, elst_MAE_t, exch_MAE_t, indu_MAE_t, disp_MAE_t
+        return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     ########################################################################
     # SINGLE-PROCESS TRAINING

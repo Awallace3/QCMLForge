@@ -38,6 +38,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import qcelemental as qcel
 from copy import deepcopy
 from apnet_pt.torch_util import set_weights_to_value
+from .fsapt import fragment_component_loss, fragment_maes, sum_fragment_edges
 from .apnet2_parity import (
     APNetLazyLinear,
     checkpoint_score,
@@ -155,23 +156,23 @@ def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
     Returns:
         torch.Tensor: ``(ndimer, 4)`` elst, exch, indu, disp energies.
     """
-    in_frag1 = E_sr.new_zeros(batch.ZA.size(0))
-    in_frag2 = E_sr.new_zeros(batch.ZB.size(0))
-    in_frag1[torch.cat(batch.frag1_ind)] = 1.0
-    in_frag2[torch.cat(batch.frag2_ind)] = 1.0
-    ndimer = batch.total_charge_A.size(0)
-
-    mask_sr = in_frag1[batch.e_ABsr_source] * in_frag2[batch.e_ABsr_target]
-    mask_lr = in_frag1[batch.e_ABlr_source] * in_frag2[batch.e_ABlr_target]
-    components = scatter_sum_compile(
-        E_sr * mask_sr.unsqueeze(-1), batch.dimer_ind, dim_size=ndimer, reduce="add"
+    components = sum_fragment_edges(
+        batch, E_sr, batch.e_ABsr_source, batch.e_ABsr_target, batch.dimer_ind
     )
-    elst = scatter_sum_compile(
-        E_elst_sr * mask_sr, batch.dimer_ind, dim_size=ndimer, reduce="add"
-    ) + scatter_sum_compile(
-        E_elst_lr * mask_lr, batch.dimer_ind_lr, dim_size=ndimer, reduce="add"
+    elst = sum_fragment_edges(
+        batch,
+        E_elst_sr.reshape(-1, 1),
+        batch.e_ABsr_source,
+        batch.e_ABsr_target,
+        batch.dimer_ind,
+    ) + sum_fragment_edges(
+        batch,
+        E_elst_lr.reshape(-1, 1),
+        batch.e_ABlr_source,
+        batch.e_ABlr_target,
+        batch.dimer_ind_lr,
     )
-    return torch.cat([components[:, :1] + elst.unsqueeze(-1), components[:, 1:]], dim=1)
+    return torch.cat([components[:, :1] + elst, components[:, 1:]], dim=1)
 
 
 class APNet2_AM_MPNN(nn.Module):
@@ -1399,11 +1400,8 @@ units angstrom
             optimizer.zero_grad()
             batch = batch.to(rank_device, non_blocking=True)
             preds, labels = self._component_predictions(batch, self.model(batch))
-            comp_errors = preds - labels
-            batch_loss = (
-                torch.mean(torch.square(comp_errors))
-                if (loss_fn is None)
-                else loss_fn(preds, labels)
+            batch_loss, comp_errors = fragment_component_loss(
+                preds, labels, loss_fn
             )
             batch_loss.backward()
             optimizer.step()
@@ -1414,13 +1412,7 @@ units angstrom
         if scheduler is not None:
             scheduler.step()
 
-        comp_errors_t = torch.cat(comp_errors_t, dim=0).reshape(-1, 4)
-        total_MAE_t = torch.mean(torch.abs(torch.sum(comp_errors_t, axis=1)))
-        elst_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 0]))
-        exch_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 1]))
-        indu_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 2]))
-        disp_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 3]))
-        return total_loss, total_MAE_t, elst_MAE_t, exch_MAE_t, indu_MAE_t, disp_MAE_t
+        return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
@@ -1431,21 +1423,12 @@ units angstrom
             for n, batch in enumerate(dataloader):
                 batch = batch.to(rank_device, non_blocking=True)
                 preds, labels = self._component_predictions(batch, self.model(batch))
-                comp_errors = preds - labels
-                batch_loss = (
-                    torch.mean(torch.square(comp_errors))
-                    if (loss_fn is None)
-                    else loss_fn(preds, labels)
+                batch_loss, comp_errors = fragment_component_loss(
+                    preds, labels, loss_fn
                 )
                 total_loss += batch_loss.item()
                 comp_errors_t.append(comp_errors.detach().cpu())
-        comp_errors_t = torch.cat(comp_errors_t, dim=0).reshape(-1, 4)
-        total_MAE_t = torch.mean(torch.abs(torch.sum(comp_errors_t, axis=1)))
-        elst_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 0]))
-        exch_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 1]))
-        indu_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 2]))
-        disp_MAE_t = torch.mean(torch.abs(comp_errors_t[:, 3]))
-        return total_loss, total_MAE_t, elst_MAE_t, exch_MAE_t, indu_MAE_t, disp_MAE_t
+        return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler

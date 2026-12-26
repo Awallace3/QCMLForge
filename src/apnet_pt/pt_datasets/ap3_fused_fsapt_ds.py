@@ -11,6 +11,7 @@ calculation against the FSAPT reference values.
 """
 
 import os
+import numpy as np
 import qcelemental as qcel
 from typing import List, Optional, Sequence, Union
 from torch_geometric.data.data import BaseData
@@ -671,6 +672,21 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
 AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8, "qca"})
 
 
+def mask_fragment_induction(targets, frag1_inds, frag2_inds, ZA, ZB):
+    """Set F-Induction to NaN in rows that are not the whole dimer.
+
+    The fragment rows of the 90K file hold only the A<-B half of the induction
+    energy; its All/All rows are complete. Training skips NaN labels.
+    """
+    targets = np.array(targets, dtype=np.float64)
+    partial = [
+        len(f1) < len(za) or len(f2) < len(zb)
+        for f1, f2, za, zb in zip(frag1_inds, frag2_inds, ZA, ZB)
+    ]
+    targets[partial, 2] = np.nan
+    return targets
+
+
 def fsapt_spec_type_uses_split_files(spec_type):
     return spec_type in AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES
 
@@ -772,11 +788,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         self.lmdb = lmdb
         self.json = json
         self.print_level = print_level
-        try:
-            assert spec_type in [5, 6, 7, 8, "qca", None]
-        except Exception:
-            print("Currently spec_type must be 5 or None")
-            raise ValueError
+        if spec_type not in (*AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES, None):
+            raise ValueError(
+                f"F-SAPT spec_type must be 5-8, 'qca' or None, got {spec_type!r}"
+            )
         self.spec_type = spec_type
         assert atomic_batch_size <= datapoint_storage_n_objects, (
             f"atomic_batch_size must be <= datapoint_storage_n_objects, "
@@ -1268,6 +1283,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                         random_seed_shuffle=self.random_seed,
                     )
                 )
+                if self.spec_type == 8:
+                    target = mask_fragment_induction(
+                        target, frag1_ind, frag2_ind, ZA, ZB
+                    )
                 RAs.extend(RA)
                 RBs.extend(RB)
                 ZAs.extend(ZA)
