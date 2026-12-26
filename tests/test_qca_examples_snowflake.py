@@ -13,8 +13,12 @@ module is skipped, so GitHub CI never runs it.
 """
 
 import os
+import pickle
 import shutil
+import sys
 import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -36,6 +40,10 @@ from qcfractalcompute.process_targets import QCFComputeThread  # noqa: E402
 from qcmlforge import qca_datasets as qd  # noqa: E402
 from qcmlforge import qca_training as qt  # noqa: E402
 from qcmlforge import qcschema  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import build_splinter_fsapt as splinter  # noqa: E402
 
 pytestmark = [
     pytest.mark.qcarchive,
@@ -241,3 +249,54 @@ def test_fsapt_fragment_name_all_is_rejected(frames):
     }
     with pytest.raises(ValueError, match="named 'All'"):
         qt.fsapt_fragments(ds, "fisapt0/sto-3g", fragments=named_all)
+
+
+def test_fsapt_fragments_takes_a_partition_function(frames, tmp_path):
+    """Saved QCSchema files need no fragment attributes to be partitioned."""
+    ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
+    folder = qcschema.save_dataset(ds, tmp_path, "fisapt0/sto-3g")
+    saved = qcschema.load_folder(folder)
+    df = qt.fsapt_fragments(
+        saved, "fisapt0/sto-3g", fragments=qt.functional_group_fragments
+    )
+    dimers = frames["fsapt"].set_index("entry")
+    pairs = df[df["Frag1"] != "All"].groupby("entry_name")["F-Total"].sum()
+    np.testing.assert_allclose(pairs, dimers.loc[pairs.index, "total"], atol=1e-4)
+
+
+def test_splinter_labels_grow_without_moving_a_dimer(frames, tmp_path):
+    ds = _dataset(frames, "Example: F-SAPT0 (ethanol dimers)")
+    record = next(iter(ds.iterate_records(["ethanol_water"], ["fisapt0/sto-3g"])))[2]
+    molecule = record.molecule
+    row = {
+        "props": {k: np.asarray(v) if np.size(v) > 1 else np.ravel(v)[0]
+                  for k, v in record.properties.items()
+                  if k.startswith(("fsapt", "sapt")) and np.size(v)},
+        "Z": np.asarray(molecule.atomic_numbers),
+        "R": np.asarray(molecule.geometry),
+        "fragments": [np.asarray(atoms) for atoms in molecule.fragments],
+        "q": list(molecule.fragment_charges),
+        "mult": list(molecule.fragment_multiplicities),
+    }
+    records, root = tmp_path / "records", tmp_path / "root"
+    records.mkdir()
+    pd.DataFrame({"id": ["d01", "d11"]}).to_pickle(tmp_path / "test.pkl")
+    args = SimpleNamespace(
+        records=records, root=root, workers=2, splitter="entry",
+        test_ids=tmp_path / "test.pkl",
+    )
+
+    def add_chunk(number, names):
+        rows = {(name, splinter.SPECIFICATIONS[0]): row for name in names}
+        (records / f"{number:04d}.pkl").write_bytes(pickle.dumps(rows))
+        splinter.label(args)
+        parts = qt.read_split(root, "fsapt")
+        return {name: set(part["entry_name"]) for name, part in parts.items()}
+
+    first = add_chunk(0, [f"d{i:02d}" for i in range(10)])
+    assert first["test"] == {"d01"} and len(first["val"]) == 1
+    grown = add_chunk(1, ["d10", "d11"])
+    assert grown["train"] == first["train"] | {"d10"}
+    assert grown["val"] == first["val"]
+    assert grown["test"] == {"d01", "d11"}
+    splinter.label(args)  # nothing new

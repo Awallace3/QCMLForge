@@ -31,6 +31,7 @@ import os.path as osp
 import shutil
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -255,7 +256,7 @@ def _connected(start: int, bonded: dict, without: int | None = None) -> set:
 def fsapt_fragments(
     ds,
     specification_name: str,
-    fragments: dict | None = None,
+    fragments: dict | Callable | None = None,
     include_total: bool = True,
     entry_names: list[str] | None = None,
 ) -> pd.DataFrame:
@@ -278,8 +279,8 @@ def fsapt_fragments(
         Partition of each entry: ``{entry_name: {"fragments_a": {name: atoms},
         "fragments_b": {name: atoms}}}``. Atoms count from 1 over the whole
         dimer, and every atom must belong to a fragment. Defaults to these two
-        keys in each entry's ``attributes``. :func:`functional_group_fragments`
-        makes them from a geometry.
+        keys in each entry's ``attributes``. Or a function that makes them from
+        a molecule, such as :func:`functional_group_fragments`.
     include_total
         Add an ``All``/``All`` row with the whole-dimer energies whenever there
         is more than one fragment pair.
@@ -299,7 +300,10 @@ def fsapt_fragments(
                 f"{specification_name!r} stored no F-SAPT data; use an F-SAPT "
                 "method with FISAPT_FSAPT_FILEPATH='none'"
             )
-        partition = fragments.get(entry_name) or {}
+        if callable(fragments):
+            partition = fragments(molecule)
+        else:
+            partition = fragments.get(entry_name) or {}
         # psi4 modifies the dictionaries it is given, so pass copies.
         sides = []
         for key, atoms in zip(("fragments_a", "fragments_b"), molecule.fragments):

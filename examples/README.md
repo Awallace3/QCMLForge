@@ -27,7 +27,7 @@ the trained models are not useful.
 |---|---|---|
 | [`qca/sapt/main.py`](qca/sapt/main.py) | SAPT(PBE0) on two dimers, then trains AP-Net2 on the four components. **Start here.** | the dataset and specification passed to `sapt_dimers` |
 | [`qca/atom_model/main.py`](qca/atom_model/main.py) | MBIS charges, dipoles and quadrupoles of nine monomers, then trains the atomic model | the dataset passed to `mbis_monomers` |
-| [`qca/fsapt/main.py`](qca/fsapt/main.py) | F-SAPT0 on two dimers, then finetunes the published AP-Net2 on energies between functional groups | the atoms of each group, in the entry attributes |
+| [`qca/fsapt/main.py`](qca/fsapt/main.py) | F-SAPT0 on two dimers, then finetunes the published AP-Net2 on energies between functional groups | the atoms of each group, in the entry attributes, or pass `fragments=qt.functional_group_fragments` to choose them automatically |
 | [`qca/add_data/main.py`](qca/add_data/main.py) | trains, computes more dimers, adds them without moving old ones, continues training, and scores both models on the same test set | `MONOMERS`, `distances`, and how new systems are divided |
 
 ## Prepare data

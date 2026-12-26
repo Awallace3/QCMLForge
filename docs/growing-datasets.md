@@ -80,6 +80,9 @@ joins it. The options decide where the rest go:
   column, so `test[test["round"] == 0]` is the original test set.
 - **Use one splitter throughout.** The files do not record which one was used.
 - **Keep benchmarks out** with `splits.drop_groups(new, benchmark, "system")`.
+- **Keep a published test set** with a splitter that sends its entries to test, such
+  as `fixed_test` in `scripts/build_splinter_fsapt.py`. It works in `split` and
+  `extend`.
 - **Split related tables alike.** `splits.split_like(fragments, parts, "system")`
   gives F-SAPT rows the split of the SAPT dimers, so that finetuning does not see
   test dimers. With `"monomer"` it does the same for MBIS monomers and the atomic

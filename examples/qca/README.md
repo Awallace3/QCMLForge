@@ -117,8 +117,8 @@ qt.write_dimers(**parts, root="data_qca")
 - **F-SAPT fragments** list atoms from 1 over the whole dimer and must cover
   every atom. Cut through single bonds. Pass `fragments=` to repartition
   finished records without recomputing them.
-  `functional_group_fragments(molecule)` makes such a partition by cutting the
-  acyclic C-C single bonds.
+  `fragments=qt.functional_group_fragments` makes the partition for you, by
+  cutting the acyclic C-C single bonds.
 - **F-SAPT records must add up.** `fsapt_fragments` skips records whose fragment
   energies do not sum to their SAPT components and prints how many.
 - **F-SAPT training** runs on one process only.
@@ -127,7 +127,9 @@ qt.write_dimers(**parts, root="data_qca")
 
 `scripts/build_splinter_fsapt.py` rebuilds the splinter SAPT(PBE0)-D4(I)
 fragment labels from the group server without new QM. Its dimer energies equal
-the 225K totals that the AP3-D3 models are trained on. Prefer it to
+the 225K totals that the AP3-D3 models are trained on. It writes train, val and
+test; `--test-ids` keeps the 225K test dimers in test. Run it again after more
+records finish to add them without moving any dimer. Prefer it to
 `ds_spec_type=8` (`90K_fsaptpbe0-d4_fsapt_*.pkl`), where:
 
 - fragments overlap, so they do not add up to the dimer;
@@ -152,7 +154,7 @@ dimers = qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz")
 - Entries are named after their files, and failed or cut-off results are skipped.
 - Dimers must have been computed as two fragments (`--` in the psi4 input).
 - F-SAPT files do not say which atoms form a group, so pass `fragments=` to
-  `fsapt_fragments`.
+  `fsapt_fragments`, such as `fragments=qt.functional_group_fragments`.
 - `qcschema.save_dataset(ds, "data_dir", "my spec")` writes such a folder from a
   QCArchive dataset. It keeps the F-SAPT groups.
 

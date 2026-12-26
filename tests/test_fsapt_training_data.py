@@ -1,6 +1,8 @@
 """F-SAPT fragment labels: loading, partitioning, summing and training."""
 
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -21,6 +23,11 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_module_dataset_lmdb,
 )
 from qcmlforge import qca_training as qt
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import build_splinter_fsapt as splinter  # noqa: E402
 
 AP3D3_PATH = os.path.join(
     os.path.dirname(os.path.realpath(__file__)), "test_models/ap3d3_1_saptpbe0.pt"
@@ -247,3 +254,46 @@ def test_ap3d3_finetunes_on_spec_8(tmp_path):
     after = fragment_energies()
     assert torch.isfinite(after).all()
     assert not torch.allclose(before, after)
+
+
+def _entries(*numbers):
+    """Two fragment rows for each entry ``d<number>``."""
+    rows = [
+        {"entry_name": f"d{i:03d}", "Frag1": "water", "Frag2": side}
+        for i in numbers
+        for side in ("methyl", "alcohol")
+    ]
+    return pd.DataFrame(rows)
+
+
+def _names(parts):
+    return {name: set(part["entry_name"]) for name, part in parts.items()}
+
+
+def test_splinter_labels_keep_the_given_test_dimers():
+    test_ids = {"d003", "d007", "d020", "d021", "never computed"}
+    first = splinter.add_to_split(_entries(*range(20)), {}, "entry", test_ids)
+    names = _names(first)
+    assert names["test"] == {"d003", "d007"}
+    assert len(names["val"]) == 2 and len(names["train"]) == 16
+    assert sum(map(len, first.values())) == 40
+
+    grown = splinter.add_to_split(_entries(*range(20, 30)), first, "entry", test_ids)
+    for name, part in first.items():  # nothing moved
+        kept = grown[name][grown[name]["round"] == 0].drop(columns="round")
+        pd.testing.assert_frame_equal(kept, part)
+    names = _names(grown)
+    assert names["test"] == {"d003", "d007", "d020", "d021"}
+    assert names["val"] == _names(first)["val"]
+    assert len(names["train"]) == 24
+
+
+def test_splinter_labels_split_without_test_dimers():
+    first = splinter.add_to_split(_entries(*range(20)), {}, "entry", None)
+    assert {k: len(v) for k, v in _names(first).items()} == {
+        "train": 16, "val": 2, "test": 2,
+    }
+    grown = splinter.add_to_split(_entries(*range(25)), first, "entry", None)
+    assert _names(grown)["train"] - _names(first)["train"] == {
+        f"d{i:03d}" for i in range(20, 25)
+    }
