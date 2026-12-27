@@ -90,7 +90,8 @@ python examples/qca/sapt/main.py   # SAPT data -> trained AP-Net2
 It also shows how to
 [predict with the trained model](examples/README.md#predict-with-a-trained-model),
 [use QCEngine instead of a server](examples/README.md#use-qcengine-instead-of-a-server),
-and [add data after training](examples/qca/add_data/main.py).
+[add data after training](examples/qca/add_data/main.py), and
+[let the models choose what to compute](examples/qca/select/main.py).
 
 ## Co-training datasets
 

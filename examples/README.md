@@ -29,6 +29,7 @@ the trained models are not useful.
 | [`qca/atom_model/main.py`](qca/atom_model/main.py) | MBIS charges, dipoles and quadrupoles of nine monomers, then trains the atomic model | the dataset passed to `mbis_monomers` |
 | [`qca/fsapt/main.py`](qca/fsapt/main.py) | F-SAPT0 on two dimers, then finetunes the published AP-Net2 on energies between functional groups | the atoms of each group, in the entry attributes, or pass `fragments=qt.functional_group_fragments` to choose them automatically |
 | [`qca/add_data/main.py`](qca/add_data/main.py) | trains, computes more dimers, adds them without moving old ones, continues training, and scores both models on the same test set | `MONOMERS`, `distances`, and how new systems are divided |
+| [`qca/select/main.py`](qca/select/main.py) | trains three models, computes only the candidates on which they disagree most, and continues training on those too | `add_dimers`, `n_next`, and the score passed to `select` |
 | [`qca/cotrain/main.py`](qca/cotrain/main.py) | psi4 energies and forces of single molecules, SAPT0 components of dimers of *other* molecules, then trains one small network on both | the two datasets, and `SmallModel` |
 
 `cotrain` is for data of two kinds. Energies and forces teach how atoms bond, SAPT
