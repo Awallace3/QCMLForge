@@ -107,7 +107,7 @@ pool = splits.drop_groups(pool, parts["test"], "system")  # and the same for val
 predictions = selection.predict(models, pool)
 scores = selection.disagreement(predictions)  # kcal/mol
 chosen = selection.select(pool, scores, 100, group="system", max_per_group=5)
-ds.submit(entry_names=chosen["entry_name"].tolist())
+ds.submit(chosen["entry_name"].tolist(), specification_names="my spec")
 ```
 
 When they finish, add them as above and continue training every model.

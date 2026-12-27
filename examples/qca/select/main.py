@@ -7,7 +7,8 @@ Edit the settings at the top of main(), then run:
 Every candidate is an entry of the dataset, but only a few are computed at first.
 Several models train on those. Where they disagree most, the data does not pin the
 answer down yet, so those candidates are computed next and the models continue
-training. Repeat steps 3 to 5 for more rounds.
+training. This is one round. For more, loop over steps 3 to 5 before stopping the
+server, start each round from the last checkpoints, and give the new ones new names.
 """
 
 from itertools import combinations_with_replacement
@@ -115,7 +116,7 @@ def main():
     print(chosen[["entry_name", "score"]].to_string(index=False))
 
     print("\n### 4. Compute only those, and add them to train")
-    ds.submit(entry_names=chosen["entry_name"].tolist())
+    ds.submit(chosen["entry_name"].tolist(), specification_names="sapt0")
     snowflake.await_results()
     parts = splits.extend(parts, qt.sapt_dimers(ds, "sapt0"), "system")
     qt.write_dimers(**parts, root=root)

@@ -4,7 +4,7 @@
 >>> pool = splits.drop_groups(pool, parts["test"], "system")
 >>> scores = disagreement(predict(models, pool))        # kcal/mol
 >>> chosen = select(pool, scores, 100, group="system", max_per_group=5)
->>> ds.submit(entry_names=chosen["entry_name"].tolist())
+>>> ds.submit(chosen["entry_name"].tolist(), specification_names="sapt0")
 
 Train the models on the same split from different random weights, or finetune
 different members of a published ensemble. Where the data pins the answer down they
@@ -28,6 +28,8 @@ import pandas as pd
 from . import splits
 from .qca_training import _monomers, _table
 
+POOL_COLUMNS = ["entry_name", "spec_name", "RA", "ZA", "TQA", "RB", "ZB", "TQB"]
+
 
 def uncomputed_dimers(ds, specification_name: str) -> pd.DataFrame:
     """The dimers of `ds` that have no record for this specification yet.
@@ -41,10 +43,13 @@ def uncomputed_dimers(ds, specification_name: str) -> pd.DataFrame:
             f"available: {list(ds.specification_names)}"
         )
     submitted = {
-        entry_name
-        for entry_name, name, _ in ds.detailed_status()
+        entry_name: status
+        for entry_name, name, status in ds.detailed_status()
         if name == specification_name
     }
+    unfinished = sum(status != "complete" for status in submitted.values())
+    if unfinished:
+        print(f"{unfinished} submitted entries are not complete; they stay out")
     names = [name for name in ds.entry_names if name not in submitted]
     rows, skipped = [], 0
     for entry in ds.iterate_entries(names) if names else ():
@@ -60,7 +65,7 @@ def uncomputed_dimers(ds, specification_name: str) -> pd.DataFrame:
         )
     if skipped:
         print(f"Skipped {skipped} entries that are not two real fragments")
-    return _table(rows)
+    return _table(rows) if rows else pd.DataFrame(columns=POOL_COLUMNS)
 
 
 def predict(models: Sequence, df: pd.DataFrame, batch_size: int = 16) -> np.ndarray:
@@ -68,7 +73,7 @@ def predict(models: Sequence, df: pd.DataFrame, batch_size: int = 16) -> np.ndar
 
     `models` are pairwise models of `apnet_pt`, or any objects with their
     ``predict_qcel_mols(molecules, batch_size=)``. Dimers with elements that
-    the models do not support are NaN.
+    `apnet_pt` does not support are NaN, whatever the model.
     """
     from apnet_pt.constants import z_to_elem  # imports PyTorch
     from apnet_pt.util import dimerdata_to_qcel
@@ -83,7 +88,8 @@ def predict(models: Sequence, df: pd.DataFrame, batch_size: int = 16) -> np.ndar
     predictions = []
     for model in models:
         energies = np.asarray(model.predict_qcel_mols(molecules, batch_size=batch_size))
-        energies = energies.reshape(len(molecules), -1)
+        if energies.ndim == 1:
+            energies = energies[:, None]
         predictions.append(np.full((len(df), energies.shape[1]), np.nan))
         predictions[-1][supported] = energies
     return np.stack(predictions)

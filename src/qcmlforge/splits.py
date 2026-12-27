@@ -133,7 +133,9 @@ def drop_groups(
     """Rows of `df` that share no group with `reference`, such as a benchmark
     that must stay out of every split."""
     held = _key_set(reference, group)
-    keep = [held.isdisjoint(keys) for keys in group_keys(df, group)]
+    keep = np.array(
+        [held.isdisjoint(keys) for keys in group_keys(df, group)], dtype=bool
+    )
     print(f"Dropped {len(df) - sum(keep)} rows whose {group} is in the reference")
     return df[keep].reset_index(drop=True)
 

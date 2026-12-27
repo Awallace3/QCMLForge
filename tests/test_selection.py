@@ -57,15 +57,50 @@ def test_uncomputed_dimers_are_entries_without_a_record(capsys):
     )
     pool = selection.uncomputed_dimers(ds, SPEC)
     assert pool["entry_name"].tolist() == ["elsewhere", "new"]
-    assert "Skipped 1 entries" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "Skipped 1 entries" in printed
+    assert "1 submitted entries are not complete" in printed
     np.testing.assert_allclose(pool["RB"][0][0], [0, 0, 3.0], atol=1e-6)
     with pytest.raises(ValueError, match="no specification"):
         selection.uncomputed_dimers(ds, "typo")
 
 
-def test_nothing_left_to_compute():
+@pytest.fixture
+def silent_model():
+    """Returns one row per molecule, and accepts none, like the real models."""
+    return SimpleNamespace(
+        predict_qcel_mols=lambda molecules, batch_size: np.zeros((len(molecules), 4))
+    )
+
+
+def test_nothing_left_to_compute(pool, silent_model):
+    """The last round ends with an empty choice, not with an error."""
     ds = _dataset({"done": _dimer(3.0)}, {("done", SPEC): "complete"})
-    assert selection.uncomputed_dimers(ds, SPEC).empty
+    rest = selection.uncomputed_dimers(ds, SPEC)
+    assert rest.empty and list(rest) == list(pool)
+    for _ in range(2):  # once for val, once for test
+        rest = splits.drop_groups(rest, pool, "system")
+    predictions = selection.predict([silent_model] * 2, rest)
+    assert predictions.shape == (2, 0, 4)
+    with pytest.warns(UserWarning, match="only 0 of 3"):
+        chosen = selection.select(
+            rest, selection.disagreement(predictions), 3, max_per_group=1
+        )
+    assert chosen.empty and "entry_name" in chosen
+
+
+def test_a_pool_of_unsupported_elements_has_no_scores(pool, silent_model):
+    pool = pool.assign(ZB=[np.array([54, 1, 1])] * len(pool))
+    predictions = selection.predict([silent_model] * 2, pool)
+    assert predictions.shape == (2, len(pool), 4) and np.isnan(predictions).all()
+
+
+def test_a_model_may_return_one_number_per_dimer(pool):
+    model = SimpleNamespace(
+        predict_qcel_mols=lambda molecules, batch_size: np.arange(len(molecules))
+    )
+    predictions = selection.predict([model] * 2, pool)
+    assert predictions.shape == (2, 5, 1)
 
 
 def test_pool_has_the_columns_that_splits_need(pool):
@@ -121,6 +156,7 @@ def test_select_rejects_bad_arguments(pool, scores, n, limit):
         selection.select(pool, scores, n, max_per_group=limit)
 
 
+@pytest.mark.pretrained_models("ap2_fused_ensemble")
 def test_published_models_score_a_pool(pool):
     """Real models: rows line up, unsupported elements get no score."""
     models = [
