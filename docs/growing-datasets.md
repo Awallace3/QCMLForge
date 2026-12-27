@@ -126,11 +126,15 @@ When they finish, add them as above and continue training every model.
 
 ### What to expect
 
+**Disagreement finds the dimers that the models get wrong**, before any label exists:
+
+![True error of the candidates, grouped by disagreement](images/selection-error.png)
+
 **It lowers the largest errors, not the typical one.** Disagreement in kcal/mol is
 largest for strong interactions, such as ions and close contacts, so those are what it
 adds. If the typical dimer matters more to you, choose at random or use another score.
 
-This was tested on SAPT0 dimers of at most 16 atoms whose labels were hidden. Four
+Both were tested on SAPT0 dimers of at most 16 atoms whose labels were hidden. Four
 AP-Net2 models were trained from scratch on 300 random dimers, then twice on 200 more,
 chosen from 2,500. Six random splits, each with its own 800 test dimers:
 

@@ -43,6 +43,11 @@ network needs both to get both right. Mean errors on the test geometries:
 | SAPT components | 1.92 | 0.04 |
 | both | 0.27 | 0.20 |
 
+`select` starts from 16 of 60 candidates. Its models then chose these 8, mostly close
+contacts:
+
+![Disagreement of the three models on every candidate, and the eight they chose](../docs/images/selection-example.png)
+
 ## Prepare data
 
 | Script | What it does | Change it for your own work |
