@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..ff1.model import SCALAR_HEADS
+from .dispersion import AtomicATM, SiteATM
 from .ff4 import FF4FullEnergy
 
 SAPT_ROWS = ("A", "B", "D", "C", "eta_B", "eta")
@@ -206,3 +207,23 @@ class FF5FullEnergy(FF4WaveI):
             self.backbone = backbone
         super().__init__(*args, **kwargs)
         self.te.many_body = many_body
+
+
+class FF7(FF5FullEnergy):
+    """Spin-conditioned double helix with shared pair corrections and site ATM.
+
+    Supply explicit ``num_unpaired_electrons`` (multiplicity minus one) per
+    charge unit, including closed shells. D's spin energy is TE-only.
+    """
+
+    def __init__(
+        self, groups: Sequence[str] = (), *, variant: str, extension: str = "", **options
+    ) -> None:
+        if variant not in tuple("ABCDE") or extension not in ("", *"FGHIJ"):
+            raise ValueError("expected FF7 variant A–E and optional extension F–J")
+        if not options.get("use_disp", True):
+            raise ValueError("FF7 requires dispersion")
+        super().__init__(
+            groups, backbone=f"ff7_{variant}{extension}", pair_residual=True,
+            many_body=SiteATM(AtomicATM(beta=1.2, cutoff=10.0)), **options,
+        )

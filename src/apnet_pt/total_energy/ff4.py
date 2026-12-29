@@ -57,6 +57,7 @@ from ..ff2 import kernels as K
 from ..ff2 import physics
 from ..ff2 import total_batching as tb
 from ..ff2.double_helix_trunk import DoubleHelixTrunk
+from ..ff2.ff7_trunk import FF7Trunk
 from ..ff2.hybrid_trunk import HybridTrunk
 from ..ff2.spin_trunk import SpinTrunk
 from ..ff2.model import (A_POL_FIELD_INIT, A_POL_FIELD_MAX, A_POL_FIELD_MIN,
@@ -889,7 +890,7 @@ class FF4FullEnergy(nn.Module):
 
     def __init__(
         self,
-        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk | DoubleHelixTrunk,
+        so3lr_trunk: SO3LRTrunk | HybridTrunk | SpinTrunk | DoubleHelixTrunk | FF7Trunk,
         groups: Sequence[str] = (),
         *,
         n_feat: int = 128,
@@ -960,7 +961,10 @@ class FF4FullEnergy(nn.Module):
             if topo_mode != "trunk_head" or qeq_prior != "topo_bond_flow":
                 raise ValueError("dh_unified requires trunk_head and topo_bond_flow")
             bond_dim = so3lr_trunk.bond_dim
-        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk, DoubleHelixTrunk)):
+        self.ff7 = isinstance(so3lr_trunk, FF7Trunk)
+        if self.ff7 and topo_mode != "trunk_head":
+            raise ValueError("FF7 requires trunk_head topology")
+        if isinstance(so3lr_trunk, (HybridTrunk, SpinTrunk, DoubleHelixTrunk, FF7Trunk)):
             if use_charge_embed or qeq_prior not in ("none", "topo_bond_flow"):
                 raise ValueError("scratch trunk requires no charge embedding or SO3LR prior")
             if so3lr_trunk.cutoff != r_cut_topo:
@@ -1217,6 +1221,10 @@ class FF4FullEnergy(nn.Module):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
             trunk = SpinTrunk(int(backbone[4]), cutoff, attention=backbone.endswith("_attn"))
+        elif backbone.startswith("ff7_"):
+            if group_size is not None:
+                raise ValueError("group_size applies only to hybrid backbones")
+            trunk = FF7Trunk(backbone[4:5], backbone[5:])
         elif backbone in ("dh_trunk", "dh_unified"):
             if group_size is not None:
                 raise ValueError("group_size applies only to hybrid backbones")
@@ -2118,6 +2126,12 @@ class FF4FullEnergy(nn.Module):
 
         R_td = R.to(td)
         num_unpaired = batch.get("num_unpaired_electrons")
+        electronic = {}
+        if self.ff7:
+            if not fast_near or _blocks is not None:
+                raise ValueError("FF7 requires eager batches with matching pair_near_idx")
+            if num_unpaired is None or num_unpaired.shape != q_mon.shape:
+                raise ValueError("FF7 requires num_unpaired_electrons (M−1) per unit")
         if self.use_charge_embed:
             q_trunk = q_mon
         else:
@@ -2177,7 +2191,12 @@ class FF4FullEnergy(nn.Module):
         elif fast_near:
             near_idx = batch["pair_near_idx"]
             i_n, j_n = i[near_idx], j[near_idx]
-            if use_compiled and near_idx.shape[0] >= 2 and "trunk_undir" in _blocks:
+            if self.ff7:
+                x, ev, electronic = self.so3lr_trunk(
+                    z, R_td, i_n, j_n, mon, q_mon, num_unpaired, i, j
+                )
+                trunk_out = x, ev, x.new_zeros(z.shape)
+            elif use_compiled and near_idx.shape[0] >= 2 and "trunk_undir" in _blocks:
                 trunk_out = _blocks["trunk_undir"](
                     z, R_td, i_n, j_n, mon, q_trunk, num_unpaired
                 )
@@ -2437,6 +2456,7 @@ class FF4FullEnergy(nn.Module):
         )
 
         return {
+            **electronic,
             "R_b": R_b,
             "bond": bonds[0] if self.pair_bond else None,
             "x": x,
@@ -2549,6 +2569,11 @@ class FF4FullEnergy(nn.Module):
             comp[:, 3] = comp[:, 3] + mbd / EV_PER_KCAL
             phys["components_kcal"] = comp
         e_total = phys["physics_ev"]
+        if "spin" in phys:
+            extra.update(spin=phys["spin"], latent_charge=phys["latent_charge"])
+        if "spin_atomic_ev" in phys:
+            extra["energy_spin"] = per_structure(batch, phys["spin_atomic_ev"])
+            e_total = e_total + extra["energy_spin"]
         components = phys["components_kcal"]
         if self.pair_residual is not None:
             extra.update(self._residual_terms(
@@ -2888,6 +2913,8 @@ class CompiledFF4(nn.Module):
         **options,
     ):
         super().__init__()
+        if model.ff7:
+            raise ValueError("FF7 electronic state is not supported by the FF4 block VJP")
         self.model = model
         self.min_atoms = int(min_atoms)
         self.min_structs = int(min_structs)
