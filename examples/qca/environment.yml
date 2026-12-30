@@ -11,7 +11,8 @@ dependencies:
   - qcfractal>=0.59       # server; also installs qcportal (the client)
   - qcfractalcompute>=0.59  # compute manager
   - postgresql            # qcfractal-server and FractalSnowflake run their own
-  - psi4                  # the QC program the workers call through QCEngine
+  - psi4>=1.10.1          # the QC program the workers call through QCEngine;
+                          # older builds accept a libint that they cannot load
   - qcmanybody            # needed by manybody records
   - pandas
   - pyyaml
