@@ -2128,8 +2128,8 @@ class FF4FullEnergy(nn.Module):
         num_unpaired = batch.get("num_unpaired_electrons")
         electronic = {}
         if self.ff7:
-            if not fast_near or _blocks is not None:
-                raise ValueError("FF7 requires eager batches with matching pair_near_idx")
+            if not fast_near:
+                raise ValueError("FF7 requires matching pair_near_idx")
             if num_unpaired is None or num_unpaired.shape != q_mon.shape:
                 raise ValueError("FF7 requires num_unpaired_electrons (M−1) per unit")
         if self.use_charge_embed:
@@ -2192,7 +2192,8 @@ class FF4FullEnergy(nn.Module):
             near_idx = batch["pair_near_idx"]
             i_n, j_n = i[near_idx], j[near_idx]
             if self.ff7:
-                x, ev, electronic = self.so3lr_trunk(
+                trunk = _blocks["ff7"] if use_compiled else self.so3lr_trunk
+                x, ev, electronic = trunk(
                     z, R_td, i_n, j_n, mon, q_mon, num_unpaired, i, j
                 )
                 trunk_out = x, ev, x.new_zeros(z.shape)
@@ -2913,8 +2914,6 @@ class CompiledFF4(nn.Module):
         **options,
     ):
         super().__init__()
-        if model.ff7:
-            raise ValueError("FF7 electronic state is not supported by the FF4 block VJP")
         self.model = model
         self.min_atoms = int(min_atoms)
         self.min_structs = int(min_structs)
@@ -2949,6 +2948,10 @@ class CompiledFF4(nn.Module):
                 else model._block_pol_solve
             ),
         }
+        if model.ff7:
+            self.compiled_blocks["ff7"] = _wrap_dynamic_block(
+                model.so3lr_trunk, **options
+            )
         # Subclasses (angular, sparse, third-party terms) own their forward.
         term = model.many_body
         if type(term) is AtomicATM or (type(term) is SiteATM and type(term.kernel) is AtomicATM):
@@ -3177,6 +3180,22 @@ class CompiledFF4(nn.Module):
             ),
             "trunk_undir_vjp": _wrap_dynamic_block(_trunk_undir_vjp, **opts),
         }
+        if m.ff7:
+            def _ff7_vjp(z, pos, ii, jj, mon, charge, spin, i, j, cot_x, cot_ev):
+                def f(rt):
+                    x, ev, state = m.so3lr_trunk(
+                        z, rt, ii, jj, mon, charge, spin, i, j
+                    )
+                    energy = (x * cot_x).sum() + (ev * cot_ev).sum()
+                    # D's explicit exchange is already in eV and bypasses
+                    # the topology and atomic-property heads entirely.
+                    if "spin_atomic_ev" in state:
+                        energy = energy + state["spin_atomic_ev"].sum()
+                    return energy
+
+                return torch.func.grad(f)(pos)
+
+            self._vjp_blocks["ff7"] = _wrap_dynamic_block(_ff7_vjp, **opts)
         if m.topo_mode == "bond_graph":
             def _adapter_props_vjp(
                 z, R_td, x, ev, q_so3lr, topo_probs_near, mon, q_mon, i_n, j_n,
@@ -3249,7 +3268,8 @@ class CompiledFF4(nn.Module):
         )
         if not fast_near:
             return False
-        if (m.topo_mode == "bond_graph" or m.double_helix) and batch["pair_near_idx"].shape[0] < 2:
+        needs_undir = m.topo_mode == "bond_graph" or m.double_helix or m.ff7
+        if needs_undir and batch["pair_near_idx"].shape[0] < 2:
             return False
         if not (m.use_elst and m.use_pol and (m.use_exch or m.use_ct or m.use_disp or m.use_nlh)):
             return False
@@ -3324,6 +3344,8 @@ class CompiledFF4(nn.Module):
         R_td = R.to(td)
 
         num_unpaired = batch.get("num_unpaired_electrons")
+        if m.ff7 and (num_unpaired is None or num_unpaired.shape != q_mon.shape):
+            raise ValueError("FF7 requires num_unpaired_electrons (M−1) per unit")
         if m.use_charge_embed:
             q_trunk = q_mon
         else:
@@ -3365,7 +3387,13 @@ class CompiledFF4(nn.Module):
                 h, q, chi, eta_qeq = ap_out[:4]
                 at = dict(zip(_ATOM_PROP_KEYS, ap_out[4:]))
             else:
-                if use_undir:
+                if m.ff7:
+                    electronic_args = (
+                        z, R_td, i[near_idx], j[near_idx], mon, q_mon, num_unpaired, i, j
+                    )
+                    x, ev, electronic = fwd["ff7"](*electronic_args)
+                    trunk_out = x, ev, x.new_zeros(z.shape)
+                elif use_undir:
                     i_n, j_n = i[near_idx], j[near_idx]
                     x0_trunk = m.so3lr_trunk.init_node_features(
                         z, mon, q_trunk, num_unpaired,
@@ -3661,7 +3689,11 @@ class CompiledFF4(nn.Module):
                 cot_R_td_tap, cot_x_tap, cot_ev_tap, cot_qs_tap, *cot_bond = tap_grads
                 if m.pair_bond:
                     cot_bond[0] = cot_bond[0] + edge_grad[0]
-                if use_undir:
+                if m.ff7:
+                    cot_R_td_trunk = vjp["ff7"](
+                        *electronic_args, cot_x_phi + cot_x_tap, cot_ev_tap
+                    )
+                elif use_undir:
                     assert x0_trunk is not None
                     cot_R_td_trunk = vjp["trunk_undir_vjp"](
                         z, R_td, i_n, j_n, mon, q_trunk, x0_trunk,
@@ -3696,6 +3728,13 @@ class CompiledFF4(nn.Module):
             physics_ev = physics_ev + mbd
             components_kcal[:, 3] = components_kcal[:, 3] + mbd / EV_PER_KCAL
         e_total = physics_ev + e_phi + e_shift
+        if m.ff7 and "spin" in electronic:
+            extra.update(
+                spin=electronic["spin"], latent_charge=electronic["latent_charge"]
+            )
+            if "spin_atomic_ev" in electronic:
+                extra["energy_spin"] = per_structure(batch, electronic["spin_atomic_ev"])
+                e_total = e_total + extra["energy_spin"]
         forces = -((cot_Rb_pair + cot_Rb_pol) * ANG2BOHR + cot_R_td_total.to(pd))
         if m.pair_residual is not None:
             extra.update(m._residual_terms(pair_delta, pdim[near_idx], components_kcal))

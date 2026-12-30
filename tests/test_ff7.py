@@ -77,13 +77,48 @@ def test_ff7_route_and_missing_spin():
     b, mask = batch()
     m = model("C")
     assert torch.isfinite(m.forward_sapt(b, mask)[1]["pred"]).all()
-    with pytest.raises(ValueError, match="FF7"):
-        compile_ff4(m.te)
+    runner = compile_ff4(m.te, backend="eager")
     del b["num_unpaired_electrons"]
     with pytest.raises(ValueError, match="num_unpaired"):
         m(b)
+    with pytest.raises(ValueError, match="num_unpaired"):
+        runner.forward_te_and_forces(b)
     with pytest.raises(ValueError, match="incompatible"):
         model("B").load_state_dict(m.state_dict())
+
+
+@pytest.mark.parametrize("arm", ["DI", "EH"])
+def test_compiled_ff7_spin_forces_and_gradients(arm):
+    m = model(arm).te
+    b, mask = batch()
+    b["monomer_charge"] = torch.tensor([1.0, -1.0], dtype=torch.double)
+    b["charge"] = b["monomer_charge"].clone()
+    b["num_unpaired_electrons"] = torch.tensor([1, 3])
+    runner = compile_ff4(m, backend="eager")
+    assert runner._can_compile_te_2nd(b, False)
+    ref = m(b, exact_2nd_order=True)
+    ref["forces"] = -torch.autograd.grad(
+        ref["energy"].sum(), b["R"], create_graph=True
+    )[0]
+    out = runner.forward_te_and_forces(b)
+    for key in ("energy", "forces", "spin", "latent_charge", "q"):
+        torch.testing.assert_close(out[key], ref[key])
+    if arm == "DI":
+        torch.testing.assert_close(out["energy_spin"], ref["energy_spin"])
+    else:
+        assert "energy_spin" not in out
+
+    def gradients(result):
+        loss = result["energy"].mean() + result["forces"].square().mean()
+        return torch.autograd.grad(loss, tuple(m.parameters()), allow_unused=True)
+
+    torch.testing.assert_close(gradients(out), gradients(ref))
+    static = runner({**b, "R": b["R"].detach()})
+    torch.testing.assert_close(static["energy"], ref["energy"])
+    sapt = runner.forward_sapt(b, mask)
+    phys = m.forward_physics(b, exact_2nd_order=False)
+    expected = m.sapt_readout_q9a(phys, b, mask)
+    torch.testing.assert_close(sapt["pred"], expected["pred"])
 
 
 def test_ff7_separated_units_and_long_cutoff():
