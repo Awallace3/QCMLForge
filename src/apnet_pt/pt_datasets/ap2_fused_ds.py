@@ -868,6 +868,25 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
 
 
 def ap2_fused_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
+    """Predict monomer properties and build one CPU graph per paired input.
+
+    Parameters
+    ----------
+    molA_data, molB_data : sequences of Data
+        Corresponding monomer graphs with Cartesian positions in ångströms.
+    atom_model : AtomModel
+        Harness that predicts multipoles and hidden states for each side.
+    r_cut, r_cut_im : float
+        Intramolecular cutoff and short/long intermolecular split in ångströms.
+    index : int, optional
+        Initial dimer ID shared by all output records, default zero.
+
+    Returns
+    -------
+    list of Data
+        Dimer graphs with int64 edge indices, column charges, dipoles,
+        quadrupoles and atom embeddings, in input order.
+    """
     batch_A = atomic_datasets.atomic_collate_update_no_target(molA_data)
     qAs, muAs, thAs, hlistAs = atom_model.predict_multipoles_batch(batch_A)
     batch_B = atomic_datasets.atomic_collate_update_no_target(molB_data)
@@ -1011,6 +1030,7 @@ def load_hdf5_data_objects(filepath):  # type: ignore
 
 
 class ap2_fused_module_dataset(Dataset):
+    """Shard fused AP-Net2 graphs for joint monomer and dimer evaluation."""
     split_spec_types = AP2_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod
@@ -1175,8 +1195,7 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # TODO: enable users to specify data source via QCArchive, url, or local file
-        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
+        """Select split pickles or local QCArchive files; a null specification creates a placeholder."""
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1281,6 +1300,11 @@ class ap2_fused_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch SPLINTER archives unless molecules and labels are supplied.
+
+        QCArchive inputs must already be present locally; missing files raise
+        FileNotFoundError rather than triggering an archive query.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         if self.spec_type == "qca":
@@ -1585,6 +1609,7 @@ class ap2_fused_module_dataset(Dataset):
         return self
 
     def get(self, idx):
+        """Read one stored record by shard and offset, reusing the active shard or optional LRU cache."""
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1631,6 +1656,7 @@ class ap2_fused_module_dataset(Dataset):
 
 
 class ap2_fused_module_dataset_lmdb(Dataset):
+    """Store fused AP-Net2 graphs in LMDB with worker-local access and a record cache."""
     split_spec_types = AP2_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod
@@ -1838,10 +1864,12 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
+        """Use the same raw filenames as the sharded AP-Net2 fused dataset."""
         return ap2_fused_module_dataset.raw_file_names.fget(self)
 
     @property
     def processed_file_names(self):
+        """Report the LMDB store only for positive metadata length, otherwise a processing placeholder."""
         if self.force_reprocess:
             return ["file"]
         if not hasattr(self, "lmdb_path") or self.lmdb_path is None:
@@ -1873,6 +1901,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
+        """Delegate SPLINTER retrieval and local QCArchive file checks to the sharded dataset."""
         return ap2_fused_module_dataset.download(self)
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
@@ -1896,6 +1925,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
+        """Build CPU dimer graphs from supplied or file-backed inputs and write filtered records to LMDB."""
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
             self._raw_cursor if self.skip_processed and self._raw_cursor else 0
@@ -2018,6 +2048,11 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
+        """Read a cached graph or deserialize the LMDB record keyed by decimal index.
+
+        Raises RuntimeError without a database handle and IndexError when the
+        key is missing. Only open databases containing trusted pickles.
+        """
         import pickle
 
         self._check_worker_init()

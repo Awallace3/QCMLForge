@@ -630,6 +630,25 @@ class APNet2_DataLoader(torch.utils.data.DataLoader):
 
 
 def apnet2_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
+    """Predict monomer properties and build one CPU graph per paired input.
+
+    Parameters
+    ----------
+    molA_data, molB_data : sequences of Data
+        Corresponding monomer graphs with Cartesian positions in ångströms.
+    atom_model : AtomModel
+        Harness that predicts multipoles and hidden states for each side.
+    r_cut, r_cut_im : float
+        Intramolecular cutoff and short/long intermolecular split in ångströms.
+    index : int, optional
+        Initial dimer ID shared by all output records, default zero.
+
+    Returns
+    -------
+    list of Data
+        Dimer graphs with int64 edge indices, column charges, dipoles,
+        quadrupoles and atom embeddings, in input order.
+    """
     batch_A = atomic_datasets.atomic_collate_update_no_target(molA_data)
     qAs, muAs, thAs, hlistAs = atom_model.predict_multipoles_batch(batch_A)
     batch_B = atomic_datasets.atomic_collate_update_no_target(molB_data)
@@ -693,6 +712,7 @@ def apnet2_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
 
 
 class apnet2_module_dataset(Dataset):
+    """Store dimer graphs with precomputed atomic multipoles for AP-Net2."""
     split_spec_types = APNET2_SPLIT_SPEC_TYPES
 
     @classmethod
@@ -843,8 +863,7 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # TODO: enable users to specify data source via QCArchive, url, or local file
-        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
+        """Choose raw dimer pickles by specification, falling back to SPLINTER. For a null spec, create a placeholder."""
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -888,6 +907,12 @@ class apnet2_module_dataset(Dataset):
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def reprocess_file_names(self):
+        """Return naturally sorted shard names for the split and specification.
+
+        The size limit is applied in whole shards, retaining at least one
+        when files exist. Missing files or forced processing produce a
+        placeholder name instead.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -945,6 +970,7 @@ class apnet2_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch the SPLINTER archives and extract them if the dimer directory is absent. Explicit molecules with labels bypass the download."""
         if self.energy_labels and self.qcel_molecules:
             return
 
@@ -1244,6 +1270,11 @@ class apnet2_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count stored objects, which can be batches rather than individual dimers.
+
+        In memory, prebatched data use the first and last block lengths.
+        On disk all but the last shard are assumed full.
+        """
         if self.in_memory and self.prebatched:
             print((len(self.data) - 1) * len(self.data[0]), len(self.data[-1]))
             return (len(self.data) - 1) * len(self.data[0]) + len(self.data[-1])
@@ -1263,6 +1294,7 @@ class apnet2_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
+        """Map a record index to an AP-Net2 shard and offset, reusing the last loaded shard."""
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1299,7 +1331,7 @@ class apnet2_module_dataset(Dataset):
 
 
 class apnet3_module_dataset(Dataset):
-    # class apnet2_module_dataset(torch.utils.data.IterableDataset):
+    """Store dimer graphs with precomputed atomic multipoles and Hirshfeld features for AP-Net3."""
     def __init__(
         self,
         root,
@@ -1404,8 +1436,7 @@ class apnet3_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # TODO: enable users to specify data source via QCArchive, url, or local file
-        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
+        """Choose raw dimer pickles by specification, falling back to SPLINTER."""
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1436,6 +1467,12 @@ class apnet3_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
+        """Return naturally sorted shard names for the split and specification.
+
+        The size limit is applied in whole shards, retaining at least one
+        when files exist. Missing files or forced processing produce a
+        placeholder name instead.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1493,6 +1530,7 @@ class apnet3_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch the SPLINTER archives and extract them if the dimer directory is absent."""
         print(
             "Downloading Splinter dataset of ~1.6M Dimers. This might take a while..."
         )
@@ -1785,6 +1823,7 @@ class apnet3_module_dataset(Dataset):
         return
 
     def len(self):
+        """Infer the disk record count from full shards and the length of the last shard."""
         d = torch.load(
             osp.join(self.processed_dir, self.processed_file_names[-1]),
             weights_only=False,
@@ -1798,6 +1837,7 @@ class apnet3_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
+        """Map a record index to an AP-Net3 shard and offset, reusing the last loaded shard."""
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:

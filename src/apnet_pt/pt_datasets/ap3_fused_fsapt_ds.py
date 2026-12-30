@@ -311,6 +311,11 @@ def ap3_fused_fsapt_collate_update(batch):
 
 
 def ap3_fused_fsapt_collate_update_no_target(batch):
+    """Batch unlabeled dimers and retain fragment indices as two lists.
+
+    Each list contains one tensor per input with atom offsets for that
+    side of the dimer. Input dimer IDs are replaced by batch positions.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -477,6 +482,12 @@ def ap3_fused_fsapt_collate_update_no_target(batch):
 
 
 def ap3_fused_collate_update_no_target_monomer_indices(batch):
+    """Batch dimers with precomputed atomic multipoles and hidden states.
+
+    Concatenate each side's per-atom properties along axis zero, offset
+    edges separately for A and B, and replace the input graphs' dimer
+    indices with batch-local IDs. The returned graph has no targets.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -715,14 +726,17 @@ def mask_fragment_induction(targets, frag1_inds, frag2_inds, ZA, ZB):
 
 
 def fsapt_spec_type_uses_split_files(spec_type):
+    """Return True for F-SAPT specs 5, 6, 7, 8 and ``'qca'``."""
     return spec_type in AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES
 
 
 class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
+    """Store fused dimer graphs with fragment assignments for F-SAPT training in LMDB."""
     split_spec_types = AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use split stores for a split-file spec or explicit train/test molecule collections."""
         return fsapt_spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )

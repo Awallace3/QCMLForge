@@ -107,6 +107,31 @@ def dimer_fused_data(
     check_validity=True,
     **kwargs,
 ):
+    """Build one fused AP-Net3 graph without evaluating an atom model.
+
+    Parameters
+    ----------
+    RA, RB : array-like
+        Coordinates in ångströms, shape ``(nA, 3)`` and ``(nB, 3)``.
+    ZA, ZB : array-like
+        Atomic numbers in the corresponding coordinate order.
+    TQA, TQB : int
+        Total charges of the two monomers.
+    dimer_ind : int
+        Initial index stored as a one-element long tensor.
+    r_cut, r_cut_im : float, optional
+        Intramolecular cutoff (5 Å) and intermolecular split (8 Å).
+    check_validity : bool, optional
+        Check both monomer featurizations by default.
+    **kwargs
+        Extra graph attributes, such as a target ``y``.
+
+    Returns
+    -------
+    Data or None
+        Graph with AA, BB and short- and long-range AB edge endpoints,
+        or None for unsupported elements or failed validity checks.
+    """
     atomic_props_A = atomic_datasets.create_atomic_data(ZA, RA, TQA, r_cut=r_cut)
     atomic_props_B = atomic_datasets.create_atomic_data(ZB, RB, TQB, r_cut=r_cut)
     if atomic_props_A is None or atomic_props_B is None:
@@ -429,6 +454,11 @@ def ap3_fused_collate_update(batch):
 
 
 def ap3_fused_collate_update_no_target(batch):
+    """Combine unlabeled dimers into a graph with separate A and B atomic batches.
+
+    Atom indices are offset independently on each side. The input graphs'
+    dimer IDs are overwritten with zero-based batch positions.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -585,6 +615,12 @@ def ap3_fused_collate_update_no_target(batch):
 
 
 def ap3_fused_collate_update_no_target_monomer_indices(batch):
+    """Batch dimers with precomputed atomic multipoles and hidden states.
+
+    Concatenate each side's per-atom properties along axis zero, offset
+    edges separately for A and B, and replace the input graphs' dimer
+    indices with batch-local IDs. The returned graph has no targets.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -872,6 +908,7 @@ def load_hdf5_data_objects(filepath):  # type: ignore
 
 
 class ap3_fused_module_dataset(Dataset):
+    """Shard fused AP-Net3 graphs for joint monomer and dimer evaluation."""
     split_spec_types = AP3_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod
@@ -1059,9 +1096,7 @@ class ap3_fused_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # TODO: enable users to specify data source via QCArchive, url, or local file
-        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
-        # spec 10 SAPT(PBE0)-D4(I)/aug-cc-pVDZ
+        """Select split pickles or local QCArchive files; a null specification creates a placeholder."""
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1107,6 +1142,12 @@ class ap3_fused_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
+        """Return naturally sorted shard names for the split and specification.
+
+        The size limit is applied in whole shards, retaining at least one
+        when files exist. Missing files or forced processing produce a
+        placeholder name instead.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1151,6 +1192,11 @@ class ap3_fused_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch SPLINTER archives unless molecules and labels are supplied.
+
+        QCArchive inputs must already be present locally; missing files raise
+        FileNotFoundError rather than triggering an archive query.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         if self.spec_type == "qca":
@@ -1541,6 +1587,7 @@ class ap3_fused_module_dataset(Dataset):
         return self
 
     def get(self, idx):
+        """Read one stored record by shard and offset, reusing the active shard or optional LRU cache."""
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1584,6 +1631,7 @@ class ap3_fused_module_dataset(Dataset):
 
 
 class ap3_fused_module_dataset_lmdb(Dataset):
+    """Store fused AP-Net3 graphs in LMDB with worker-local access and a record cache."""
     split_spec_types = AP3_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod

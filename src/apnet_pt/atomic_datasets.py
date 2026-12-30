@@ -612,6 +612,7 @@ def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
 
 
 class atomic_module_dataset(Dataset):
+    """Store monomer graphs and atomic multipole labels in individual PyTorch files."""
     def __init__(
         self,
         root,
@@ -768,6 +769,11 @@ class atomic_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
+        """List monomer files by split and spec, in natural order up to ``MAX_SIZE``.
+
+        Missing data and forced reprocessing use placeholder names so PyG
+        requests processing. Testing mode uses sequential ``data_`` names.
+        """
         if self.force_reprocess:
             return ["file"]
         if self.testing:
@@ -787,6 +793,13 @@ class atomic_module_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
+        """Request StockholderMultipoles records from QCArchive for specs 1 and 2.
+
+        The query selects only ``spec_1`` but the writer asserts that
+        ``spec_2`` is nonempty. Supply local files rather than relying on
+        this route to populate both. Missing ``qca`` files raise
+        FileNotFoundError; other unsupported specifications raise ValueError.
+        """
         if self.spec_type in [1, 2]:
             import qcportal as ptl
             from tqdm import tqdm
@@ -918,9 +931,11 @@ class atomic_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count listed monomer files, including any processing placeholder."""
         return len(self.processed_file_names)
 
     def get(self, idx):
+        """Load the trusted graph file for a zero-based monomer index in the active split."""
         if self.testing:
             return torch.load(
                 osp.join(self.processed_dir, f"data_{idx}.pt"), weights_only=False
@@ -941,6 +956,7 @@ class atomic_module_dataset(Dataset):
         return self.data[idx]
 
     def train_test_loaders(self):
+        """Randomly partition indices 90:10 and return training and test loaders, shuffling only training batches."""
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -962,6 +978,7 @@ class atomic_module_dataset(Dataset):
 
 
 class atomic_hirshfeld_module_dataset(Dataset):
+    """Store multipoles, Hirshfeld volume ratios and valence widths alongside each monomer graph."""
     def __init__(
         self,
         root,
@@ -1032,7 +1049,7 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise ValueError."""
         if self.spec_type in [1, 5]:
             print(
                 f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl",
@@ -1051,6 +1068,7 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
+        """List naturally sorted AP-Net3 monomer files or a placeholder when processing is required."""
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1072,6 +1090,12 @@ class atomic_hirshfeld_module_dataset(Dataset):
         raise ValueError("Downloads are not available!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
+        """Write one labeled graph per retained monomer using a 5 Å default cutoff.
+
+        All-zero multipole rows are removed before converting labels to
+        float32. Monomers with NaN volume ratios are skipped. The optional
+        filter runs before the transform. ``edge_index_only`` is unused.
+        """
         idx = 0
         for raw_path in self.raw_paths:
             print(f"raw_path: {raw_path}")
@@ -1124,9 +1148,11 @@ class atomic_hirshfeld_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count the filenames selected for this Hirshfeld specification."""
         return len(self.processed_file_names)
 
     def get(self, idx):
+        """Load the indexed AP-Net3 monomer graph from a trusted PyTorch file."""
         return torch.load(
             osp.join(self.processed_dir, f"monomer_ap3_{self.spec_type}_{idx}.pt"),
             weights_only=False,
@@ -1994,6 +2020,7 @@ class atomic_module_dataset_lmdb(Dataset):
 
 
 class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
+    """Cache monomer graphs with volume-ratio and valence-width targets in LMDB."""
     def __init__(
         self,
         root,
@@ -2159,7 +2186,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise ValueError."""
         if self.spec_type in [1, 5]:
             print(
                 f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl",
