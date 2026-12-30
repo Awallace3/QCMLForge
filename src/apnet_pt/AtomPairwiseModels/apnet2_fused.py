@@ -13,6 +13,7 @@ from ..pt_datasets.ap2_fused_ds import (
     APNet2_fused_DataLoader,
     ap2_fused_collate_update,
     ap2_fused_collate_update_no_target,
+    dimer_fused_data,
     qcel_dimer_to_fused_data,
 )
 from ..pt_datasets.ap3_fused_fsapt_ds import (
@@ -21,6 +22,12 @@ from ..pt_datasets.ap3_fused_fsapt_ds import (
 )
 from .. import constants
 from .. import model_io
+from ..external_potential import (
+    add_external_atoms,
+    field_energy,
+    parse_external_potential,
+    split_atoms,
+)
 from ..training_tracking import (
     TrackerBackend,
     WandbConfig,
@@ -319,7 +326,7 @@ class APNet2_AM_MPNN(nn.Module):
         oodR = 1.0 / dR
 
         # Identity for 3D
-        delta = torch.eye(3, device=qA.device)
+        delta = torch.eye(3, device=qA.device, dtype=qA.dtype)
 
         # Extracting tensor elements
         qA_source = qA.squeeze(-1).index_select(0, e_ABsr_source)
@@ -513,6 +520,23 @@ class APNet2_AM_MPNN(nn.Module):
         qA = qA.reshape(-1, 1)
         qB, muB, quadB, _ = self.atom_model(batch.batch_atomic_B)
         qB = qB.reshape(-1, 1)
+        if "external_index_A" in batch:
+            qA, muA, quadA = add_external_atoms(
+                qA,
+                muA,
+                quadA,
+                batch.atom_index_A,
+                batch.external_index_A,
+                batch.external_charge_A,
+            )
+            qB, muB, quadB = add_external_atoms(
+                qB,
+                muB,
+                quadB,
+                batch.atom_index_B,
+                batch.external_index_B,
+                batch.external_charge_B,
+            )
 
         ################################################################
         ### predict SAPT components via intramonomer message passing ###
@@ -1213,6 +1237,80 @@ class APNet2_AM_Model:
             pair_energies_batch[i][atomA, atomB] += e_elst_lr
         return pair_energies_batch
 
+    def _batch_with_external_atoms(self, data, external_atoms, r_cut, r_cut_im):
+        """Batch `data` with the external atoms of each dimer appended to it.
+
+        The atomic model still sees the isolated QM monomers; see
+        `add_external_atoms` for the multipoles.
+        """
+        extended = []
+        index = {f"{kind}_{side}": [] for kind in ("atom", "external") for side in "AB"}
+        charge = {"A": [], "B": []}
+        offset = {"A": 0, "B": 0}
+        for n, (dimer, atoms) in enumerate(zip(data, external_atoms)):
+            Z, R = {}, {}
+            for side in "AB":
+                n_atoms, n_external = len(dimer[f"Z{side}"]), len(atoms[side])
+                Z[side] = np.concatenate([dimer[f"Z{side}"].numpy(), atoms[side].Z])
+                R[side] = np.concatenate([dimer[f"R{side}"].numpy(), atoms[side].R])
+                start = offset[side]
+                index[f"atom_{side}"].append(torch.arange(n_atoms) + start)
+                index[f"external_{side}"].append(
+                    torch.arange(n_external) + start + n_atoms
+                )
+                charge[side].append(torch.tensor(atoms[side].q, dtype=torch.float32))
+                offset[side] += n_atoms + n_external
+            extended.append(
+                dimer_fused_data(
+                    RA=R["A"],
+                    ZA=Z["A"],
+                    TQA=dimer.total_charge_A,
+                    RB=R["B"],
+                    ZB=Z["B"],
+                    TQB=dimer.total_charge_B,
+                    dimer_ind=n,
+                    r_cut=r_cut,
+                    r_cut_im=r_cut_im,
+                    check_validity=False,  # a lone external atom has no edges
+                )
+            )
+        qm = ap2_fused_collate_update_no_target(data)
+        batch = ap2_fused_collate_update_no_target(extended)
+        batch.batch_atomic_A = qm.batch_atomic_A
+        batch.batch_atomic_B = qm.batch_atomic_B
+        for name, parts in index.items():
+            kind, side = name.split("_")
+            batch[f"{kind}_index_{side}"] = torch.cat(parts)
+        for side in "AB":
+            batch[f"external_charge_{side}"] = torch.cat(charge[side])
+        return batch
+
+    def _external_field_energies(self, batch, point_charges):
+        """Electrostatics of each dimer in `batch` with its point charges."""
+        multipoles = {}
+        for side in "AB":
+            q, mu, quad, _ = self.atom_model(batch[f"batch_atomic_{side}"])
+            q = q.reshape(-1, 1)
+            if "external_index_A" in batch:
+                q, mu, quad = add_external_atoms(
+                    q,
+                    mu,
+                    quad,
+                    batch[f"atom_index_{side}"],
+                    batch[f"external_index_{side}"],
+                    batch[f"external_charge_{side}"],
+                )
+            multipoles[side] = (q, mu, quad, batch[f"R{side}"])
+        energies = np.zeros(len(point_charges))
+        for n, charges in enumerate(point_charges):
+            if any(map(len, charges.values())):
+                sites = {
+                    side: tuple(x[batch[f"ind{side}"] == n] for x in multipoles[side])
+                    for side in "AB"
+                }
+                energies[n] = field_energy(self.model.mtp_elst, sites, charges)
+        return energies
+
     @torch.inference_mode()
     def predict_qcel_mols(
         self,
@@ -1223,7 +1321,29 @@ class APNet2_AM_Model:
         verbose=False,
         return_pairs=False,
         return_elst=False,
+        external_potentials=None,
+        external_mode="field",
+        external_atomic_numbers=None,
     ):
+        """Predict elst, exch, indu and disp (kcal/mol) of each dimer.
+
+        Parameters
+        ----------
+        external_potentials : list of dict or None, optional
+            Point charges around each dimer, one entry per molecule, as psi4 takes
+            them: ``{"B": [[q, x, y, z], ...]}`` in bohr. ``"A"`` or ``"B"`` is the
+            monomer that they belong to. See ``apnet_pt.external_potential``.
+        external_mode : {"field", "atoms"}
+            ``"field"`` adds the electrostatics between the charges and the
+            multipoles of the other monomer. The other components do not change,
+            and neither do the multipoles. ``"atoms"`` adds the charges to their
+            monomer in the graph, so that they also get exchange, induction,
+            dispersion and charge penetration. Use it when charges touch the other
+            monomer.
+        external_atomic_numbers : list of dict or None, optional
+            Needed by ``"atoms"``: ``{"B": [8, 1, 1, ...]}``, one number per charge.
+            Charges with 0 stay point charges.
+        """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
         )
@@ -1234,6 +1354,16 @@ class APNet2_AM_Model:
 
         N = len(mols)
         predictions = np.zeros((N, 4))
+        if external_potentials is not None:
+            if return_pairs or return_elst or self.model.return_hidden_states:
+                raise ValueError("external_potentials only support dimer energies")
+            numbers = external_atomic_numbers or [None] * N
+            if len(external_potentials) != N or len(numbers) != N:
+                raise ValueError("give one external potential (or None) per molecule")
+            external = [
+                split_atoms(parse_external_potential(*given), external_mode)
+                for given in zip(external_potentials, numbers)
+            ]
         if return_pairs or return_elst:
             pairwise_energies = []
         if self.model.return_hidden_states:
@@ -1263,7 +1393,14 @@ class APNet2_AM_Model:
                     if return_pairs or return_elst:
                         pairwise_energies.append([])
                 continue
-            dimer_batch = ap2_fused_collate_update_no_target(data)
+            if external_potentials is not None:
+                atoms, points = zip(*(external[i + j] for j in valid_indices))
+            if external_potentials is not None and external_mode == "atoms":
+                dimer_batch = self._batch_with_external_atoms(
+                    data, atoms, r_cut, r_cut_im
+                )
+            else:
+                dimer_batch = ap2_fused_collate_update_no_target(data)
             dimer_batch.to(device=self.device)
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
@@ -1330,6 +1467,11 @@ class APNet2_AM_Model:
                         predictions[i + idx] = np.array(
                             [np.nan, np.nan, np.nan, np.nan]
                         )
+            if external_potentials is not None:
+                rows = [i + j for j in valid_indices]
+                predictions[rows, 0] += self._external_field_energies(
+                    dimer_batch, points
+                )
         if verbose:
             print(f"Predictions for {i} to {i + batch_size} out of {N}")
         if self.model.return_hidden_states:

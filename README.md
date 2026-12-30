@@ -277,6 +277,49 @@ print(df_fragments.to_string(index=False))
 #Methyl2_A-T-Butyl_B  0.284465 -0.827971  4.198934 -0.515159 -2.571339
 ```
 
+### External point charges (QM/MM)
+The fused AP-Net2 takes point charges the way psi4 does: rows of `[q, x, y, z]` in
+bohr under the monomer that they belong to.
+
+```py
+from apnet_pt import pretrained_models
+from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
+
+model = APNet2_AM_Model().set_pretrained_model(model_id=1)
+water = [[-0.834, 9.1, 0.9, 0.0], [0.417, 10.2, 2.4, 0.0], [0.417, 10.2, -0.6, 0.0]]
+model.predict_qcel_mols([mol_dimer], external_potentials=[{"B": water}])
+model.predict_qcel_mols(
+    [mol_dimer],
+    external_potentials=[{"B": water}],
+    external_mode="atoms",
+    external_atomic_numbers=[{"B": [8, 1, 1]}],
+)
+```
+
+| `external_mode` | What the charges do | Use it when |
+|---|---|---|
+| `"field"` (default) | add their electrostatics with the multipoles of the other monomer | they are far from the other monomer, or you do not know the elements |
+| `"atoms"` | join their monomer as atoms, which adds exchange, induction, dispersion and charge penetration; they keep the given charge | they touch the other monomer |
+
+For a water dimer with a third water in B, 2.2 Å from A, changes in kcal/mol
+relative to the dimer alone:
+
+| | elst | exch | ind | disp |
+|---|---|---|---|---|
+| psi4 SAPT0, third water as QM | -1.5 | 11.5 | -0.6 | -2.5 |
+| AP-Net2, `"atoms"` | -0.2 | 11.8 | -1.4 | -2.5 |
+| AP-Net2, `"field"` | 4.5 | 0 | 0 | 0 |
+| psi4 F-SAPT0, third water as charges | 3.8 | 0.1 | 0.1 | 0.0 |
+
+- **Elements are never guessed.** A QM/MM field is a bare list of charges, so
+  `"atoms"` raises without `external_atomic_numbers`. Give 0 for charges that are
+  no atoms, such as those moved off a cut bond, and for charges far away: they stay
+  point charges, which is exact beyond all cutoffs and much cheaper.
+- **The charges do not polarize anything**, unlike in psi4. With the third water
+  behind B (4.8 Å from A) psi4's electrostatics change by -0.96, and AP-Net2's by
+  -0.57, which is the unpolarized value.
+- 9,000 charges take about 0.2 s as a field, and 31 s and 5 GB as atoms (CPU).
+
 ### ΔAP-Net2 error and compute-time estimates
 `dapnet2_model_predict` estimates the interaction-energy error (kcal/mol) of a
 level of theory (`m1`) relative to CCSD(T)/CBS/CP (the only `m2`). Models are

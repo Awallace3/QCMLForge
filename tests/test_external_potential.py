@@ -1,0 +1,198 @@
+"""Point charges around a dimer: apnet_pt.external_potential in the fused AP-Net2."""
+
+import numpy as np
+import pytest
+import qcelemental as qcel
+import torch
+
+from apnet_pt import constants
+from apnet_pt.AtomModels.ap2_atom_model import AtomModel
+from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
+from apnet_pt.external_potential import parse_external_potential
+
+DIMER = """
+0 1
+O  -1.551007  -0.114520   0.000000
+H  -1.934259   0.762503   0.000000
+H  -0.599677   0.040712   0.000000
+--
+{b}
+units angstrom
+"""
+WATER = DIMER.format(
+    b="0 1\nO 1.350625 0.111469 0\nH 1.680398 -0.373741 -0.758561\n"
+    "H 1.680398 -0.373741 0.758561"
+)
+CHLORIDE = DIMER.format(b="-1 1\nCl 1.7 0.1 0.0")
+TIP3P = np.array([-0.834, 0.417, 0.417])
+OHH = [8, 1, 1]
+# A TIP3P water of B, in bohr, 2.2 angstrom from A.
+CONTACT = [
+    [-0.834000, -7.543407, -0.177461, 0.000000],
+    [0.417000, -8.166588, 0.739453, 1.433473],
+    [0.417000, -8.166588, 0.739453, -1.433473],
+]
+
+
+def _molecule(text):
+    return qcel.models.Molecule.from_data(text, dtype="psi4")
+
+
+def _water_at(x, y=0.0, z=0.0):
+    """Rows of a TIP3P water with its oxygen at x, y, z angstrom."""
+    xyz = np.array([[0, 0, 0], [0.76, 0, 0.59], [-0.76, 0, 0.59]]) + [x, y, z]
+    return np.column_stack([TIP3P, xyz / constants.au2ang]).tolist()
+
+
+@pytest.fixture(scope="module")
+def model():
+    """Random weights: these tests check bookkeeping, not accuracy."""
+    torch.manual_seed(0)
+    model = APNet2_AM_Model(atom_model=AtomModel(use_GPU=False).model, use_GPU=False)
+    model.model(model.example_input())  # sets the lazy layers' sizes
+    return model
+
+
+def _multipoles(model, mol, side):
+    batch = model._qcel_example_input([mol])
+    q, mu, quad, _ = model.atom_model(batch[f"batch_atomic_{side}"])
+    R = np.asarray(mol.geometry).reshape(-1, 3)[mol.fragments["AB".index(side)]]
+    return (*(x.detach().double().numpy() for x in (q.reshape(-1), mu, quad)), R)
+
+
+def _energy_in_field(q, mu, quad, R, rows):
+    """Independent reference: multipoles times the potential's derivatives."""
+    total = 0.0
+    for charge, *xyz in rows:
+        d = R - np.array(xyz)
+        r = np.linalg.norm(d, axis=1)
+        gradient = -d / r[:, None] ** 3
+        hessian = 3 * d[:, :, None] * d[:, None] / r[:, None, None] ** 5
+        hessian -= np.eye(3) / r[:, None, None] ** 3
+        total += charge * (
+            (q / r).sum() + (mu * gradient).sum() + (quad * hessian).sum() / 3
+        )
+    return 627.509 * total
+
+
+@pytest.mark.parametrize("text", [WATER, CHLORIDE])
+def test_field_adds_the_energy_of_the_other_monomer_only(model, text):
+    mol = _molecule(text)
+    side_a, side_b = _water_at(-4.5, 0.3, 0.2), _water_at(5.0, 0.5)
+    base = model.predict_qcel_mols([mol])[0]
+    changes = [
+        model.predict_qcel_mols([mol], external_potentials=[field])[0] - base
+        for field in ({"B": side_b}, {"A": side_a}, {"A": side_a, "B": side_b})
+    ]
+    np.testing.assert_allclose(np.array(changes)[:, 1:], 0, atol=1e-6)
+    on_a = _energy_in_field(*_multipoles(model, mol, "A"), side_b)
+    on_b = _energy_in_field(*_multipoles(model, mol, "B"), side_a)
+    a, b = np.array(side_a), np.array(side_b)
+    r = np.linalg.norm(a[:, None, 1:] - b[None, :, 1:], axis=-1)
+    between = 627.509 * (np.outer(a[:, 0], b[:, 0]) / r).sum()
+    expected = [on_a, on_b, on_a + on_b + between]
+    assert abs(on_a) > 1e-3 and abs(between) > 1e-3
+    np.testing.assert_allclose([c[0] for c in changes], expected, atol=1e-4)
+
+
+def test_far_atoms_act_like_point_charges(model):
+    """Beyond every cutoff only the electrostatics are left, so the modes agree."""
+    mol = _molecule(WATER)
+    potential = [{"A": _water_at(-30), "B": _water_at(25)}]
+    numbers = [{"A": OHH, "B": OHH}]
+    field = model.predict_qcel_mols([mol], external_potentials=potential)
+    atoms = model.predict_qcel_mols(
+        [mol], external_potentials=potential, external_mode="atoms",
+        external_atomic_numbers=numbers,
+    )
+    np.testing.assert_allclose(atoms, field, atol=2e-5)
+
+
+def test_near_atoms_change_every_component(model):
+    mol = _molecule(WATER)
+    potential = [{"B": _water_at(-2.0, -3.0)}]
+    field = model.predict_qcel_mols([mol], external_potentials=potential)
+    atoms = model.predict_qcel_mols(
+        [mol], external_potentials=potential, external_mode="atoms",
+        external_atomic_numbers=[{"B": OHH}],
+    )
+    assert (abs(atoms - field) > 1e-4).all()
+
+
+def test_charges_without_an_element_stay_point_charges(model):
+    """With only zeros on one side, that side is evaluated as a field."""
+    mol = _molecule(WATER)
+    rows = _water_at(25) + [[0.3, 9.0, 1.0, 0.0]]  # the last sits on a cut bond
+    field = model.predict_qcel_mols([mol], external_potentials=[{"B": rows}])
+    atoms = model.predict_qcel_mols(
+        [mol], external_potentials=[{"B": rows}], external_mode="atoms",
+        external_atomic_numbers=[{"B": [*OHH, 0]}],
+    )
+    np.testing.assert_allclose(atoms, field, atol=2e-5)
+
+
+@pytest.mark.parametrize("mode", ["field", "atoms"])
+def test_a_batch_gives_the_same_as_one_by_one(model, mode):
+    """The potentials, None included, stay with their dimers."""
+    mols = [_molecule(t) for t in (WATER, CHLORIDE, WATER)]
+    potentials = [{"B": _water_at(-2, -3)}, None, {"A": _water_at(3, 3), "B": []}]
+    numbers = [{"B": OHH}, None, {"A": OHH}]
+    run = lambda m, p, z, n: model.predict_qcel_mols(  # noqa: E731
+        m, batch_size=n, external_potentials=p, external_mode=mode,
+        external_atomic_numbers=z,
+    )
+    together = run(mols, potentials, numbers, 3)
+    single = [run([m], [p], [z], 1)[0] for m, p, z in zip(mols[:1], potentials, numbers)]
+    single += [model.predict_qcel_mols(mols[1:2])[0]]
+    single += [run(mols[2:], potentials[2:], numbers[2:], 1)[0]]
+    np.testing.assert_allclose(together, single, atol=2e-5)
+
+
+def test_psi4_row_formats_and_errors(model):
+    flat = parse_external_potential({"B": [[0.5, 1.0, 2.0, 3.0]]})["B"]
+    nested = parse_external_potential({"B": [[0.5, [1.0, 2.0, 3.0]]]})["B"]
+    np.testing.assert_array_equal(flat.R, nested.R)
+    np.testing.assert_allclose(flat.R[0, 0], constants.au2ang)
+    rows = _water_at(5)
+    with pytest.raises(ValueError, match="'C' in psi4"):
+        parse_external_potential({"C": rows})
+    with pytest.raises(ValueError, match="'C' in psi4"):
+        parse_external_potential(rows)
+    with pytest.raises(ValueError, match="3 charges but 2"):
+        parse_external_potential({"B": rows}, {"B": [8, 1]})
+    with pytest.raises(ValueError, match="not supported"):
+        parse_external_potential({"B": rows}, {"B": [92, 1, 1]})
+    mol = _molecule(WATER)
+    with pytest.raises(ValueError, match="needs external_atomic_numbers"):
+        model.predict_qcel_mols(
+            [mol], external_potentials=[{"B": rows}], external_mode="atoms"
+        )
+    with pytest.raises(ValueError, match="one external potential"):
+        model.predict_qcel_mols([mol, mol], external_potentials=[None])
+    with pytest.raises(ValueError, match="dimer energies"):
+        model.predict_qcel_mols([mol], external_potentials=[None], return_pairs=True)
+
+
+@pytest.mark.pretrained_models("ap2_fused_ensemble")
+def test_modes_against_psi4():
+    """References in kcal/mol, HF or SAPT0 in aug-cc-pVDZ."""
+    model = APNet2_AM_Model(use_GPU=False).set_pretrained_model(model_id=1)
+    mol = _molecule(WATER)
+    base = model.predict_qcel_mols([mol])[0]
+    # 4.8 angstrom from A: the charges in the unpolarized HF potential of A.
+    behind_b = [
+        [-0.834000, 7.938031, 0.210646, 0.000000],
+        [0.417000, 8.561211, -0.706268, -1.433473],
+        [0.417000, 8.561211, -0.706268, 1.433473],
+    ]
+    far = model.predict_qcel_mols([mol], external_potentials=[{"B": behind_b}])[0]
+    assert far[0] - base[0] == pytest.approx(-0.572, abs=0.05)
+    # In contact, psi4 fisapt0 with the charges on B.
+    contact = model.predict_qcel_mols([mol], external_potentials=[{"B": CONTACT}])[0]
+    assert contact[0] - base[0] == pytest.approx(3.79, abs=1.0)
+    atoms = model.predict_qcel_mols(
+        [mol], external_potentials=[{"B": CONTACT}], external_mode="atoms",
+        external_atomic_numbers=[{"B": OHH}],
+    )[0]
+    # The same water as a QM part of B.
+    np.testing.assert_allclose((atoms - base)[[1, 3]], [11.52, -2.50], rtol=0.15)
