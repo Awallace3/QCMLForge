@@ -771,11 +771,12 @@ class APNet2Model:
         elst_include_uQ_QQ=False,
         parameter_initialization="pytorch",
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Build a pair network or restore it and its matching atomic submodel.
 
-        use_GPU will check for a GPU and use it if available unless set to false.
+        When a v2 pair checkpoint embeds atomic weights, those take
+        precedence over a separate atom checkpoint. Without a pair
+        checkpoint the architecture arguments construct a new readout.
+        Device selection and dataset configuration apply in either case.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -1880,9 +1881,7 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1947,9 +1946,7 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize against total-energy labels and return epoch loss and total MAE, without component metrics."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0

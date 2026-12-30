@@ -1465,11 +1465,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
-        """
-        Terminate the current PyTorch distributed process group and release its resources.
-
-        This calls torch.distributed.destroy_process_group() to clean up the initialized distributed group for the current process.
-        """
+        """Destroy the active distributed process group for this worker."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(

@@ -382,9 +382,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return model hyperparameters required to reconstruct this model.
-        """
+        """Return architecture dimensions, ångström cutoffs and flags controlling atomic features and classical evaluation. Includes the dispersion readout switch."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -400,7 +398,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the learned short-range readout and its trainable and total parameter counts."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -955,10 +953,11 @@ class APNet3D3_AtomType_Model:
         freeze_dimer_prop_model=True,
         d3_damping_parameters=None,
     ):
-        """
-        the path and all other parameters will be ignored except for dataset.
+        """Configure the classical property evaluator, learned residual and data backend.
 
-        use_GPU will check for a GPU and use it if available unless set to false.
+        The pair checkpoint can embed a dimer property model. A separate
+        property checkpoint is also supported. For training, choose ``'pt'``
+        or ``'lmdb'``; F-SAPT targets require LMDB.
         """
         if use_GPU is None and dimer_prop_model is not None:
             model_param = next(dimer_prop_model.parameters(), None)
@@ -1390,18 +1389,7 @@ class APNet3D3_AtomType_Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo assembling the full AP3D3 architecture tree.
-
-        Produces the human-readable flattened view:
-          APNet3D3_AtomType_Model
-          ├─ [frozen x2] AtomHirshfeldMPNN
-          ├─ [frozen x2] AtomTypeParamNN
-          ├─ Classical  (non-trainable)
-          │   ├─ DampedMTPElectrostatics
-          │   ├─ PointInducedDipole
-          │   └─ DFTD3Dispersion
-          └─ [train] APNet3D3_AtomType_MPNN
-        """
+        """Summarize shared atomic calls, classical terms and the learned dimer correction as a ModelInfo tree."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         def _mark_dual_monomer_calls(info):
@@ -1571,12 +1559,7 @@ class APNet3D3_AtomType_Model:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the dimer_prop_model as a submodel when
-        available.
-        """
+        """Build an AP-Net3-D3 checkpoint with the property submodel when available and return it without writing a file."""
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
 
@@ -2522,9 +2505,7 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.train()
         comp_errors_t = []
@@ -2613,9 +2594,7 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize against total-energy labels and return epoch loss and total MAE, without component metrics."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -3640,9 +3619,7 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """
-        Freeze all model parameters except those in the readout layers for AP2 model
-        """
+        """Enable gradients only on component readouts, excluding dispersion when ``no_disp_nn`` is true."""
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
             if "readout" in name and term[-4:] in ["elst", "exch", "indu", "disp"]:
@@ -3656,8 +3633,6 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """
-        Unfreeze all model parameters for AP3 model
-        """
+        """Enable gradients on every parameter of ``self.model``, including previously frozen submodules."""
         for name, param in self.model.named_parameters():
             param.requires_grad = True

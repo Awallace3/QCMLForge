@@ -25,7 +25,7 @@ def validate_parameter_initialization(value: str) -> ParameterInitialization:
 
 
 class APNetLazyLinear(nn.LazyLinear):
-    """Lazy linear layer supporting Keras-compatible Glorot initialization."""
+    """Delay input-size inference while keeping the configured PyTorch or TensorFlow initialization policy."""
 
     def __init__(
         self,
@@ -63,10 +63,12 @@ def initialize_tensorflow_defaults(module: nn.Module) -> None:
 
 
 def elst_uQ_QQ(dR, dR_xyz, oodR, delta, muA, muB, quadA, quadB):
-    """Dipole-quadrupole and quadrupole-quadrupole electrostatics, in a.u.
+    """Return the dipole–quadrupole and quadrupole–quadrupole sum per pair.
 
-    ``T3``/``T4`` reproduce ``multipoles.py::T_cart`` at ``593d655^`` verbatim,
-    unsymmetrised ``T3`` included; its extra terms vanish against a traceless Q.
+    Distances, Cartesian displacements, reciprocal distances and moments
+    must already share the same edge order and consistent units. The
+    contractions include factors of -1/3 and 1/9, respectively, with
+    no conversion to kcal/mol.
     """
     dR2 = dR * dR
 

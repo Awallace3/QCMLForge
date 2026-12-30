@@ -164,9 +164,7 @@ class DimerProp(nn.Module):
             raise ValueError(f"Unknown dimer_eval: {dimer_eval}")
 
     def get_config(self) -> dict:
-        """
-        Return a reconstruction config for this DimerProp hierarchy.
-        """
+        """Collect the bound evaluator name, damping settings and available nested model configurations, including the atomic cutoff."""
 
         def _infer_nested_r_cut(model):
             """Follow nested atom models to the first cutoff or return None if none is exposed."""
@@ -577,9 +575,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute only the dispersion energy using DFTD3.
-        """
+        """Return dispersion contributions followed by atomic prediction tuples for A and B."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
 
@@ -747,12 +743,11 @@ def load_dimer_prop_from_checkpoint(
     checkpoint: dict,
     freeze_atom_model: bool = False,
 ):
-    """
-    Reconstruct a DimerProp model from a v1/v2 checkpoint.
+    """Reconstruct a DimerProp from a checkpoint mapping and load its state.
 
-    This supports older v2 checkpoints that embedded the full recursive state
-    dict but did not yet store enough nested config to rebuild the hierarchy
-    directly from config alone.
+    The ``AtomTypeParam.`` keys determine the nested network dimensions.
+    The constructor receives the stored damping settings. Unlike direct
+    construction, this helper defaults to ``freeze_atom_model=False``.
     """
     config = model_io.load_config_from_checkpoint(checkpoint) or {}
     state_dict = model_io.load_state_dict_from_checkpoint(checkpoint)
@@ -878,7 +873,7 @@ class AtomTypeParamNN(nn.Module):
                 )
 
     def set_weights_excluding_guess(self, value=0.01):
-        """Sets all weights and biases in the model to a specific value."""
+        """Fill every state tensor whose name lacks ``guess_layer`` with ``value`` (default 0.01), in place."""
         with torch.no_grad():
             for name, param in self.state_dict().items():
                 if "guess_layer" not in name:
@@ -895,15 +890,7 @@ class AtomTypeParamNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return the message and embedding dimensions and the initialization settings for the parameter channels."""
         return {
             "n_message": self.n_message,
             "n_neuron": self.n_neuron,
@@ -914,7 +901,7 @@ class AtomTypeParamNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the site-parameter readout and include the supplied atomic network as a child when present."""
         from apnet_pt.model_print import ModelInfo, _safe_numel, get_model_info
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -953,9 +940,11 @@ class AtomTypeParamNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Use each h_list to predict a correction to the initial guess, might be
-        overkill for some properties...
+        """Append learned site parameters to the atomic network's prediction tuple.
+
+        The first three outputs are charges, dipoles and quadrupoles. Other
+        atomic outputs retain their original order. The final tensor has shape
+        ``(natom,)`` for one parameter and ``(natom, n_params)`` otherwise.
         """
         x = batch.x
         # current_model_device = next(self.parameters()).device
@@ -2907,9 +2896,7 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-        """
+        """Collect the model state, configuration and metadata, optionally including the underlying atomic network as a submodel."""
         if model is None:
             model = self.model
         if atom_model is None:
@@ -2966,9 +2953,7 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
-        """
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by default when available."""
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,
@@ -3322,9 +3307,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler, y_ind=0
     ):
-        """
-        Single-process training loop body.
-        """
+        """Fit the selected classical dimer target and return summed loss and total MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -3771,12 +3754,7 @@ class AtomTypeParamModel:
         monomer_eval_type="hirshfeld_volume_ratio__valence_width",
         freeze_atom_model=True,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
-        """
+        """Construct the selected atomic backbone and parameter network, rejecting unknown ``atom_model_type`` names with ValueError."""
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -3893,9 +3871,7 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-        """
+        """Collect the model state, configuration and metadata, optionally including the underlying atomic network as a submodel."""
         if model is None:
             model = self.model
         if atom_model is None:
@@ -3953,9 +3929,7 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
-        """
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by default when available."""
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,

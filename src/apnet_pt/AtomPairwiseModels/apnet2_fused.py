@@ -755,14 +755,11 @@ class APNet2_AM_Model:
         parameter_initialization="pytorch",
         ds_type="total_component_energies",
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Configure a joint atom and pair model from networks or checkpoints.
 
-        ds_type="fsapt_energies" loads F-SAPT fragment-pair energies instead of
-        dimer energies, and `train` then fits sums over each fragment pair.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        ``ds_type='fsapt_energies'`` selects fragment-pair targets rather
+        than whole-dimer targets. Unsupported dataset types raise ValueError.
+        The device can be selected independently of checkpoint loading.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -1400,8 +1397,7 @@ units angstrom
 
     @staticmethod
     def _component_predictions(batch, outputs):
-        """Predicted and reference components: per dimer, or per fragment pair
-        when the batch carries F-SAPT fragments."""
+        """Pair four predicted components with targets, summing over the requested fragment pairs when fragment indices are present."""
         if "frag1_ind" in batch:
             # F-SAPT labels carry the total as a fifth column.
             return sum_fragment_pairs(batch, *outputs[1:4]), batch.y[:, :4]
@@ -1410,9 +1406,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Fit dimer or fragment components and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1455,9 +1449,7 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize against total-energy labels and return epoch loss and total MAE, without component metrics."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0

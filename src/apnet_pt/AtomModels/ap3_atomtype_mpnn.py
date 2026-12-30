@@ -161,7 +161,7 @@ class AtomTypeParamMPNN(nn.Module):
                 )
 
     def set_weights_excluding_guess(self, value=0.01):
-        """Sets all weights and biases in the model to a specific value."""
+        """Fill every state tensor whose name lacks ``guess_layer`` with ``value`` (default 0.01), in place."""
         with torch.no_grad():
             for name, param in self.state_dict().items():
                 if "guess_layer" not in name:
@@ -292,12 +292,7 @@ class AtomTypeParamModel:
         model_save_path=None,
         monomer_eval_type="hirshfeld_volume_ratio__valence_width",
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
-        """
+        """Initialize the parameter network or restore its state from ``pre_trained_model_path`` and configure the data source separately."""
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")

@@ -144,7 +144,7 @@ class AtomHirshfeldMPNN(MessagePassing):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the joint multipole, volume-ratio and width readouts and count their parameters."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -505,21 +505,7 @@ class AtomHirshfeldModel:
         return
 
     def set_pretrained_model(self, model_path):
-        """
-        Load a pretrained model from a checkpoint file.
-
-        Supports both v1 (legacy) and v2 checkpoint formats.
-
-        Parameters
-        ----------
-        model_path : str
-            Path to a checkpoint file
-
-        Returns
-        -------
-        self
-            Returns self for method chaining
-        """
+        """Load compatible weights from a local checkpoint into the existing network and return self."""
         checkpoint = model_io.load_checkpoint(model_path)
         version = model_io.get_checkpoint_version(checkpoint)
 

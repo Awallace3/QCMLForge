@@ -273,15 +273,7 @@ class APNet3_AtomType_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the model configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Configuration dictionary containing all hyperparameters needed
-            to reconstruct this model.
-        """
+        """Return architecture dimensions, ångström cutoffs and flags controlling atomic features and classical evaluation."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -295,7 +287,7 @@ class APNet3_AtomType_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the learned short-range readout and its trainable and total parameter counts."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -1044,7 +1036,7 @@ class APNet3_AtomType_Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo assembling the APNet3 architecture tree."""
+        """Summarize shared atomic calls, classical terms and the learned dimer correction as a ModelInfo tree."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         def _mark_dual_monomer_calls(info):
@@ -1689,9 +1681,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0

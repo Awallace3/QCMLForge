@@ -103,15 +103,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the model configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Configuration dictionary containing all hyperparameters needed
-            to reconstruct this model.
-        """
+        """Return message depth, basis and layer widths and both cutoffs, excluding the AP-Net2 weights."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -122,7 +114,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the scalar correction readout and the attached AP-Net2 backbone."""
         from apnet_pt.model_print import ModelInfo, get_model_info, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -274,21 +266,13 @@ class dAPNet2_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the model configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Configuration dictionary containing all hyperparameters needed
-            to reconstruct this model.
-        """
+        """Return the hidden width ``n_neuron`` needed to build the scalar readout."""
         return {
             "n_neuron": self.n_neuron,
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Summarize feature inputs and parameter counts for the delta readout alone."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -364,12 +348,7 @@ class APNet2_dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
-        """
+        """Attach the required AP-Net2 network and optional atomic model to the combined correction harness."""
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -535,7 +514,7 @@ class APNet2_dAPNet2Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the dAPNet2 harness."""
+        """Group the atomic, backbone and correction summaries under the name ``dAPNet2Model``."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         children = []
@@ -584,22 +563,11 @@ class APNet2_dAPNet2Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
-        """
-        Load pretrained model weights from checkpoint files.
+        """Load compatible pair and atom states into the existing models and return self.
 
-        Parameters
-        ----------
-        ap2_model_path : str, optional
-            Path to the dAPNet2 checkpoint file
-        am_model_path : str, optional
-            Path to the atom model checkpoint file
-        model_id : int, optional
-            Model ID to load from bundled ensemble models
-
-        Returns
-        -------
-        self
-            The model instance with loaded weights
+        An ensemble index overrides the two paths and resolves legacy AP-Net2
+        and atomic filenames. Without an index both paths are required or
+        ValueError is raised. The pair state must match the combined network.
         """
         if model_id is not None:
             model_paths = resolve_pretrained_paths(
@@ -962,9 +930,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize scalar errors from dimer graphs and return epoch loss and delta MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1605,12 +1571,7 @@ class dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
-        """
+        """Configure the scalar readout and optional AP-Net2 harness for generating directional features."""
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -1763,7 +1724,7 @@ class dAPNet2Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the dAPNet2 harness."""
+        """Summarize the delta readout and any attached atomic and AP-Net2 networks."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         children = []
@@ -2059,9 +2020,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize scalar errors from cached pair features and return epoch loss and delta MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0

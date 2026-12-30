@@ -177,15 +177,7 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return network widths, message count, cutoff and screening and precomputation flags, not weights."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -1233,19 +1225,7 @@ class AtomInducedDipoleModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Checkpoint dictionary in v2 format
-        """
+        """Package the induced-dipole state and unwrapped network configuration with optional metadata."""
         return model_io.create_checkpoint(
             model=self.model,
             config=model_io.unwrap_model(self.model).get_config(),
