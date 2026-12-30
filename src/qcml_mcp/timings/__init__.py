@@ -1,5 +1,7 @@
+"""Probe for the optional Psi4 dependency before loading timing routines."""
+
 def is_psi4_installed():
-    """Check if Psi4 is installed."""
+    """Return False on ImportError while importing Psi4, True on success."""
     try:
         import psi4
 

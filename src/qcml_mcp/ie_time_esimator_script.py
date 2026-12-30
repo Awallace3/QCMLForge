@@ -1,3 +1,5 @@
+"""Compare signed dAPNet2 errors and log CPU times across methods and bases."""
+
 import re
 import os
 import psi4
@@ -14,6 +16,7 @@ def load_coeffs(
     restricted: bool
     ) -> pd.DataFrame:
 
+    """Read the bundled polynomial table indexed by method; ``restricted`` does not change the file."""
     un = "" if restricted else "un"
     ref_path = resources.files("qcml_mcp.data").joinpath(
         f"polynomial_coefficients.pkl"
@@ -31,27 +34,10 @@ def parse_geoms(
     path: str,
     cp: bool,
     ) -> pd.DataFrame:
-    """
-    Parses through a folder containing geometries in QCElemental recognized
-    string format (xyz, xyz+, psi4, psi4+). Note that behaviour is largely undefined
-    if the provided molecular geometries are NOT in the Psi4 format (charge, multiplicity,
-    atomic symbols, coordinates, and units specified):
-    '''
-    <charge_mon1> <multiplicity_mon1>
-    <atom_symbol> <x> <y> <z>
-    <atom_symbol> <x> <y> <z>
-    --
-    <charge_mon2> <multiplicity_mon2>
-    units <unit>
-    '''
+    """Parse regular files in a directory and pass successful molecules to :func:`build_geom_table`.
 
-    Returns a pd.DataFrame with the following columns:
-
-    id:           filename string
-    n_atoms:      numpy.ndarray specifiying total number of atoms
-    qcel_dimer:   qcelemental.models.Molecule representation of dimer
-    qcel_monA:    qcelemental.models.Molecule representation of first monomer
-    qcel_monB:    qcelemental.models.Molecule representation of second monomer
+    File IDs stop at the first period. Parse failures are printed and
+    skipped; a successfully parsed non-dimer still raises ValueError.
     """
     id = []
     mols = []
@@ -101,9 +87,11 @@ def build_geom_table(
     cp: bool,
     ids: list[str] | None = None,
     ) -> pd.DataFrame:
-    """
-    Builds the geometry table that parse_geoms returns from a list of
-    qcelemental.models.Molecule dimers. ids default to the list index.
+    """Return a DataFrame of IDs, atom counts, dimers and their two monomers.
+
+    With ``cp=True`` each monomer retains ghost centers of the other one.
+    Omitted IDs default to zero-based decimal strings. Any molecule with
+    other than two fragments raises ValueError.
     """
     if ids is None:
         ids = [str(i) for i in range(len(mols))]
@@ -133,14 +121,10 @@ def compute_psi4_time_estimation_variables(
         mol_qcel: qcel.models.Molecule,
         basis_set: str,
     ) -> np.array:
-    """
-    Builds the wavefunction for mol_qcel at the given basis_set
-    and returns np.ndarray [[n_occupied, n_virtual, np_total, nbf_aux]].
+    """Count occupied and virtual orbitals, DFT grid points and JK auxiliary functions.
 
-    n_occupied: number of occupied orbitals in the primary basis
-    n_vitual:   number of virtual orbitals in the primary basis
-    np_total:   number of points in the DFT integration grid
-    nbf_aux:    number of functions in the auxilary basis (JKFIT for methods.. this is an approximation)
+    Returns a four-element NumPy array or four NaNs if Psi4 cannot build
+    the molecule from its schema. Changes Psi4 basis and pruning options.
     """
     try:
         mol = psi4.core.Molecule.from_schema(mol_qcel.dict())
@@ -185,10 +169,12 @@ def build_inference_table(
         bases: list[str],
         cp: bool
     ) -> pd.DataFrame:
-    """
-    Modifies a pandas.Dataframe for batch prediction of (supermolecular)
-    interaction energy errors & timings. Timing variables are calculated
-    per molecular system/basis-set pair and copied over to all LOTs considered.
+    """Expand a geometry table into blocks ordered by basis, method, then input row.
+
+    Use a unique increasing index. Each block shares an integer index,
+    a ``Level of Theory`` label and three timing-feature columns. ``cp``
+    selects the label; the input table must already contain the matching
+    ghost or isolated monomers.
     """
     cp_str = "/unCP"
 
@@ -248,20 +234,7 @@ def build_inference_table(
 def predict_ie_errors_batch(
     df: pd.DataFrame,
 ) -> None:
-    """
-    Predict error estimates for multiple molecular complexes.
-
-    Estimates the interaction energy error between a starting level of theory
-    and CCSD(T)/CBS/CP reference using the dAPNet2 model in QCMLForge for
-    multiple molecular complexes. Each p4_string defines a molecular geometry
-    in Psi4 format.
-
-    NOTE Check acceptable starting_level_of_theory values at pretrain_models/dapnet2/
-
-
-    Input dataframe must contain dimer geometries as qcelemental.models.Molecule
-    objects.
-    """
+    """Add signed kcal/mol errors in place by level block, writing NaNs for failed blocks."""
     errors = []
 
     for idx in sorted(df.index.unique()):
@@ -291,8 +264,12 @@ def predict_timing(
     basis: str,
     t_vars: np.ndarray,
 ) -> float:
-    # if uhf_ref and (method == "FNO-CCSD" or method == "FNO-CCSD(T)"):
-    #     raise ValueError(f"Polynomial expressions for unrestricted {method} not implemented yet")
+    """Return log10 seconds for one system, or NaN for an unregistered method.
+
+    ``t_vars`` follows :func:`compute_psi4_time_estimation_variables`.
+    The substring ``aug`` selects the augmented fit, falling back to
+    the method's all-data coefficients when no matching fit exists.
+    """
     if method not in polynomial_expressions:
         print("No timing model is available for the requested method")
         return np.nan
@@ -317,11 +294,7 @@ def predict_timing(
 def predict_timings_batch(
     df: pd.DataFrame,
 ) -> None:
-    """
-    Predict timing for multiple data points using a pd.Dataframe.
-
-    Returns the original Dataframe with added 'predicted_log_time' column
-    """
+    """Add log10 of summed dimer and two monomer CPU seconds to the table in place."""
     # df_copy = df.copy()
     supermolecular_times = []
 
@@ -389,6 +362,29 @@ def main(
     auto_download: bool = False,    # set to True to avoid TTY prompting
     mols: list[qcel.models.Molecule] | None = None,
 ) -> pd.DataFrame:
+    """Tabulate predicted errors and CPU times for a set of dimers.
+
+    Parameters
+    ----------
+    geom_path : str or None, optional
+        Directory of geometry files. Supply exactly one of this and ``mols``.
+    n_threads : int, optional
+        Psi4 thread count, default 4.
+    using_cp : bool, optional
+        Use counterpoise monomers and CP labels, default False.
+    methods, bases : list of str or None, optional
+        Levels to evaluate; omitted lists use the module defaults.
+    auto_download : bool, optional
+        Set the process-wide pretrained download flag to 1 if True.
+    mols : list of Molecule or None, optional
+        In-memory QCElemental dimers instead of files.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per dimer and level, with signed errors in kcal/mol and
+        CPU times in log10 seconds. Also changes Psi4 and pandas display settings.
+    """
     if (geom_path is None) == (mols is None):
         raise ValueError("set exactly one of geom_path or mols")
     if methods is None:

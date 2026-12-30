@@ -1,31 +1,9 @@
-"""
-Model I/O utilities for saving and loading checkpoints.
+"""Save and inspect PyTorch checkpoints without constructing a model.
 
-This module provides helper functions for creating, saving, and loading
-model checkpoints in the v2 format, which supports embedded submodels
-and maintains backward compatibility with v1 checkpoints.
-
-Checkpoint v2 Format Specification
-----------------------------------
-checkpoint = {
-    "checkpoint_version": 2,
-    "model_state_dict": model.state_dict(),
-    "config": { ... model hyperparameters ... },
-    "model_type": "APNet2_MPNN",
-    "metadata": {
-        "apnet_version": "0.0.1",
-        "save_date": "2024-01-01T12:00:00",
-        "device": "cuda",
-    },
-    "submodels": {
-        "atom_model": {
-            "model_state_dict": ...,
-            "config": { ... },
-            "model_type": "AtomMPNN",
-            "submodels": { ... }  # nested if needed
-        }
-    }
-}
+A v2 checkpoint contains ``checkpoint_version``, ``model_state_dict``,
+``config``, ``model_type`` and ``metadata``. Optional ``submodels`` map
+names to nested state, configuration and type dictionaries. Legacy files
+can also contain a bare state dictionary.
 """
 
 import warnings
@@ -42,19 +20,7 @@ CHECKPOINT_VERSION = 2
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:
-    """
-    Unwrap a model from DDP or other wrappers.
-
-    Parameters
-    ----------
-    model : nn.Module
-        The model to unwrap, possibly wrapped in DistributedDataParallel
-
-    Returns
-    -------
-    nn.Module
-        The unwrapped model
-    """
+    """Return ``model.module`` if present, otherwise the original model; unwrap only one level."""
     if hasattr(model, "module"):
         return model.module
     return model
@@ -63,21 +29,7 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 def strip_prefix_from_state_dict(
     state_dict: dict[str, Any], prefix: str = "_orig_mod."
 ) -> dict[str, Any]:
-    """
-    Strip a prefix from state dict keys (e.g., from torch.compile).
-
-    Parameters
-    ----------
-    state_dict : dict
-        The state dict with potentially prefixed keys
-    prefix : str
-        The prefix to strip, default "_orig_mod."
-
-    Returns
-    -------
-    dict
-        State dict with prefix stripped from keys
-    """
+    """Copy a state mapping, removing one leading occurrence of the prefix from each matching key."""
     new_state_dict = {}
     for key, value in state_dict.items():
         if key.startswith(prefix):
@@ -91,21 +43,7 @@ def strip_prefix_from_state_dict(
 def add_prefix_to_state_dict(
     state_dict: dict[str, Any], prefix: str = "_orig_mod."
 ) -> dict[str, Any]:
-    """
-    Add a prefix to state dict keys (e.g., for loading into torch.compile model).
-
-    Parameters
-    ----------
-    state_dict : dict
-        The state dict without prefixed keys
-    prefix : str
-        The prefix to add, default "_orig_mod."
-
-    Returns
-    -------
-    dict
-        State dict with prefix added to keys
-    """
+    """Copy a state mapping, prepending the prefix only to keys that lack it."""
     new_state_dict = {}
     for key, value in state_dict.items():
         if not key.startswith(prefix):
@@ -117,19 +55,7 @@ def add_prefix_to_state_dict(
 
 
 def get_checkpoint_version(checkpoint: dict[str, Any]) -> int:
-    """
-    Determine the version of a checkpoint.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The loaded checkpoint dictionary
-
-    Returns
-    -------
-    int
-        Checkpoint version (1 for legacy, 2 for new format)
-    """
+    """Read ``checkpoint_version`` without validation, assuming version 1 when absent."""
     return checkpoint.get("checkpoint_version", 1)
 
 
@@ -140,26 +66,26 @@ def create_checkpoint(
     submodels: dict[str, dict] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """
-    Create a v2 checkpoint dictionary.
+    """Collect the current model state and reconstruction settings.
 
     Parameters
     ----------
-    model : nn.Module
-        The model to save (will be unwrapped if needed)
+    model : torch.nn.Module
+        Network, optionally wrapped. Leading ``_orig_mod.`` is stripped.
     config : dict
-        Model hyperparameters/configuration
+        Constructor settings to store alongside the weights.
     model_type : str
-        String identifier for the model class (e.g., "AtomMPNN", "APNet2_MPNN")
-    submodels : dict, optional
-        Dictionary of embedded submodel checkpoints, keyed by submodel name
-    metadata : dict, optional
-        Additional metadata to include (e.g., training info)
+        Architecture identifier used when checking compatibility.
+    submodels : dict or None, optional
+        Named nested checkpoints. Omitted from the result if empty.
+    metadata : dict or None, optional
+        Extra fields overriding the default package version and local timestamp.
 
     Returns
     -------
     dict
-        Complete checkpoint dictionary in v2 format
+        Versioned checkpoint, not a file. State tensors can share storage
+        with the model; save before further training to retain this state.
     """
     unwrapped = unwrap_model(model)
     state_dict = unwrapped.state_dict()
@@ -189,27 +115,10 @@ def create_submodel_checkpoint(
     model_type: str,
     submodels: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
-    """
-    Create a checkpoint dictionary for embedding as a submodel.
+    """Build the value for one entry in a parent checkpoint's ``submodels``.
 
-    This is similar to create_checkpoint but without top-level metadata
-    to keep the nested structure cleaner.
-
-    Parameters
-    ----------
-    model : nn.Module
-        The submodel to save
-    config : dict
-        Submodel hyperparameters/configuration
-    model_type : str
-        String identifier for the submodel class
-    submodels : dict, optional
-        Nested submodels if any
-
-    Returns
-    -------
-    dict
-        Submodel checkpoint dictionary
+    Contains prefix-stripped state, configuration, type and optionally
+    further submodels, without a top-level version or metadata.
     """
     unwrapped = unwrap_model(model)
     state_dict = unwrapped.state_dict()
@@ -228,36 +137,26 @@ def create_submodel_checkpoint(
 
 
 def save_checkpoint(checkpoint: dict[str, Any], path: str) -> None:
-    """
-    Save a checkpoint to disk.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The checkpoint dictionary to save
-    path : str
-        Path to save the checkpoint to
-    """
+    """Serialize the supplied mapping to ``path`` with ``torch.save`` without validating it."""
     torch.save(checkpoint, path)
 
 
 def load_checkpoint(
     path: str, map_location: str | torch.device | None = None
 ) -> dict[str, Any]:
-    """
-    Load a checkpoint from disk.
+    """Deserialize a checkpoint with PyTorch's weights-only loader.
 
     Parameters
     ----------
-    path : str
-        Path to the checkpoint file
-    map_location : str or torch.device, optional
-        Device to map tensors to (e.g., "cpu", "cuda")
+    path : path-like
+        Checkpoint file. Lazy ``UninitializedParameter`` objects are allowed.
+    map_location : str, torch.device or None, optional
+        Destination for tensor storage. None explicitly selects CPU.
 
     Returns
     -------
     dict
-        The loaded checkpoint dictionary
+        The stored mapping, without format validation or prefix changes.
     """
     if map_location is None:
         map_location = "cpu"
@@ -271,22 +170,10 @@ def load_state_dict_from_checkpoint(
     checkpoint: dict[str, Any],
     strip_compile_prefix: bool = True,
 ) -> dict[str, Any]:
-    """
-    Extract and clean the model state dict from a checkpoint.
+    """Read ``model_state_dict`` or treat the entire mapping as weights.
 
-    Handles both v1 and v2 checkpoint formats.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The checkpoint dictionary
-    strip_compile_prefix : bool
-        Whether to strip torch.compile prefixes
-
-    Returns
-    -------
-    dict
-        The cleaned model state dict
+    By default return a shallow copy with ``_orig_mod.`` stripped from
+    keys. With ``strip_compile_prefix=False`` return the original mapping.
     """
     state_dict = checkpoint.get("model_state_dict", checkpoint)
 
@@ -297,19 +184,7 @@ def load_state_dict_from_checkpoint(
 
 
 def load_config_from_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any] | None:
-    """
-    Extract config from a checkpoint.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The checkpoint dictionary
-
-    Returns
-    -------
-    dict or None
-        The config dictionary, or None if not present
-    """
+    """Return the stored configuration by reference, or None if absent."""
     return checkpoint.get("config")
 
 
@@ -317,41 +192,13 @@ def get_submodel_checkpoint(
     checkpoint: dict[str, Any],
     submodel_name: str,
 ) -> dict[str, Any] | None:
-    """
-    Extract an embedded submodel checkpoint.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The parent checkpoint dictionary
-    submodel_name : str
-        Name of the submodel to extract (e.g., "atom_model")
-
-    Returns
-    -------
-    dict or None
-        The submodel checkpoint, or None if not present
-    """
+    """Look up an immediate child by name, returning None if not embedded."""
     submodels = checkpoint.get("submodels", {})
     return submodels.get(submodel_name)
 
 
 def has_embedded_submodel(checkpoint: dict[str, Any], submodel_name: str) -> bool:
-    """
-    Check if a checkpoint has an embedded submodel.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The checkpoint dictionary
-    submodel_name : str
-        Name of the submodel to check for
-
-    Returns
-    -------
-    bool
-        True if the submodel is embedded
-    """
+    """Test whether the named child checkpoint exists and is not None."""
     return get_submodel_checkpoint(checkpoint, submodel_name) is not None
 
 
@@ -361,33 +208,11 @@ def embedded_submodel_matches_external(
     external_path: str,
     map_location=None,
 ) -> bool:
-    """
-    Report whether an embedded submodel is identical to a checkpoint on disk.
+    """Compare the configuration and weights of an embedded and a saved model.
 
-    The published APNet2 ensembles ship the pair checkpoint with its atom model
-    embedded *and* publish that same atom model as its own file, so callers that
-    pass both paths are agreeing with the checkpoint rather than overriding it.
-    Comparing before warning keeps :func:`warn_submodel_override` for the case it
-    was written for -- a genuinely different external model being silently
-    discarded.
-
-    Parameters
-    ----------
-    checkpoint : dict
-        The parent checkpoint dictionary
-    submodel_name : str
-        Name of the embedded submodel to compare
-    external_path : str
-        Path to a checkpoint holding the same kind of model
-    map_location : optional
-        Passed through to :func:`load_checkpoint`
-
-    Returns
-    -------
-    bool
-        True when both configs and every state-dict tensor agree exactly. False
-        when they differ, when the submodel is absent, or when the external file
-        cannot be read -- a False never suppresses a warning it should emit.
+    Returns False for a missing child, unreadable file, incompatible config
+    or different state keys. Corresponding tensors must pass ``torch.equal``
+    after prefix removal. Metadata and model type are not compared.
     """
     embedded = get_submodel_checkpoint(checkpoint, submodel_name)
     if embedded is None:
@@ -416,18 +241,7 @@ def warn_submodel_override(
     embedded_type: str | None = None,
     external_path: str | None = None,
 ) -> None:
-    """
-    Emit a warning when using embedded submodel instead of external path.
-
-    Parameters
-    ----------
-    submodel_name : str
-        Name of the submodel
-    embedded_type : str, optional
-        Type of the embedded submodel
-    external_path : str, optional
-        The external path that was provided but will be ignored
-    """
+    """Issue a UserWarning that the embedded child takes precedence over the external path."""
     msg = f"Checkpoint contains embedded '{submodel_name}' (type: {embedded_type}). "
     if external_path:
         msg += f"Ignoring externally provided path: {external_path}. "
@@ -438,25 +252,11 @@ def warn_submodel_override(
 def validate_checkpoint(
     checkpoint: dict[str, Any], expected_type: str | None = None
 ) -> bool:
-    """
-    Validate a checkpoint has required fields.
+    """Check the top-level checkpoint layout without loading network parameters.
 
-    Parameters
-    ----------
-    checkpoint : dict
-        The checkpoint dictionary to validate
-    expected_type : str, optional
-        Expected model_type value
-
-    Returns
-    -------
-    bool
-        True if valid
-
-    Raises
-    ------
-    ValueError
-        If checkpoint is invalid
+    Returns True on success and raises ValueError for missing v2 keys,
+    a v2 ``expected_type`` mismatch or an unrecognized legacy layout.
+    Legacy detection is heuristic and does not verify ``expected_type``.
     """
     version = get_checkpoint_version(checkpoint)
 
@@ -488,22 +288,10 @@ def upgrade_v1_checkpoint(
     config: dict[str, Any],
     model_type: str,
 ) -> dict[str, Any]:
-    """
-    Upgrade a v1 checkpoint to v2 format (in memory, not saved).
+    """Wrap legacy weights in a new v2 mapping, leaving the original unchanged.
 
-    Parameters
-    ----------
-    checkpoint : dict
-        The v1 checkpoint
-    config : dict
-        Config to add (must be provided externally for v1)
-    model_type : str
-        Model type to add
-
-    Returns
-    -------
-    dict
-        Upgraded checkpoint in v2 format
+    Supplied settings win over existing configuration values. This does
+    not strip compile prefixes, embed children or copy old metadata.
     """
     state_dict = checkpoint.get("model_state_dict", checkpoint)
     existing_config = checkpoint.get("config", {})

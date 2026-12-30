@@ -1,10 +1,4 @@
-"""
-Human-readable model architecture printer for AP-Net models.
-
-Provides ModelInfo, get_model_info, and print_model_tree — analogous to
-model_io.py but focused on rendering sub-models, data flow, and shared-weight
-call patterns as an ASCII/Unicode tree.
-"""
+"""Inspect a network or harness as a tree of parameter counts and model roles."""
 
 from __future__ import annotations
 
@@ -17,7 +11,7 @@ from torch.nn.parameter import UninitializedParameter
 
 
 def _safe_numel(p) -> int:
-    """Return numel for *p*, or 0 if it is an uninitialized LazyModule parameter."""
+    """Count an uninitialized lazy parameter as zero instead of calling its ``numel``."""
     if isinstance(p, UninitializedParameter):
         return 0
     return p.numel()
@@ -25,6 +19,12 @@ def _safe_numel(p) -> int:
 
 @dataclass
 class ModelInfo:
+    """One node in a model description, independent of a forward pass.
+
+    ``n_params`` counts trainable parameters and ``n_params_total`` includes
+    frozen ones. ``n_calls`` describes reuse, not extra copies of weights.
+    Children with ``is_group`` set are rendered as non-trainable groups.
+    """
     name: str
     role: str = ""
     inputs: list[str] = field(default_factory=list)
@@ -43,11 +43,7 @@ class ModelInfo:
 
 
 def get_model_info(model) -> ModelInfo:
-    """Return a ModelInfo tree for *model*.
-
-    Delegates to ``model.get_model_info()`` when present; falls back to generic
-    inspection of ``named_children()`` with ``n_calls = 1``.
-    """
+    """Use the model's own description, inspect an nn.Module recursively, or return a type-name node."""
     if hasattr(model, "get_model_info"):
         return model.get_model_info()
     if isinstance(model, nn.Module):
@@ -56,17 +52,17 @@ def get_model_info(model) -> ModelInfo:
 
 
 def print_model_tree(model_or_info, file=None, unicode: bool = True) -> None:
-    """Render a human-readable sub-model / data-flow tree to *file*.
+    """Print a parameter tree for a harness, module or existing description.
 
     Parameters
     ----------
-    model_or_info:
-        An ``nn.Module``, a wrapper with ``get_model_info()``, or a
-        ``ModelInfo`` directly.
-    file:
-        Output stream (defaults to ``sys.stdout``).
-    unicode:
-        Use Unicode box-drawing characters (``True``) or plain ASCII (``False``).
+    model_or_info : object
+        A model or ``ModelInfo`` root. Parent counts left at zero are
+        populated in place from children when both counts are zero.
+    file : text stream or None, optional
+        Destination, default standard output.
+    unicode : bool, optional
+        Use Unicode branches (default) instead of ASCII connectors.
     """
     if file is None:
         file = sys.stdout
@@ -91,7 +87,7 @@ def print_model_tree(model_or_info, file=None, unicode: bool = True) -> None:
 
 
 def model_tree_string(model_or_info, unicode: bool = True) -> str:
-    """Return the rendered model tree as a string."""
+    """Return the output of :func:`print_model_tree` without trailing newlines."""
     buf = io.StringIO()
     print_model_tree(model_or_info, file=buf, unicode=unicode)
     return buf.getvalue().rstrip("\n")
@@ -101,6 +97,7 @@ def model_tree_string(model_or_info, unicode: bool = True) -> str:
 
 
 def _generic_model_info(model: nn.Module) -> ModelInfo:
+    """Count initialized parameters recursively and describe each named child module."""
     n_total = sum(_safe_numel(p) for p in model.parameters())
     n_train = sum(_safe_numel(p) for p in model.parameters() if p.requires_grad)
     return ModelInfo(
@@ -113,6 +110,7 @@ def _generic_model_info(model: nn.Module) -> ModelInfo:
 
 
 def _fmt_params(n: int) -> str:
+    """Abbreviate counts of at least a thousand with k and at least a million with M."""
     if n >= 1_000_000:
         return f"{n / 1e6:.2g} M"
     if n >= 1_000:
@@ -121,7 +119,7 @@ def _fmt_params(n: int) -> str:
 
 
 def _populate_aggregate_counts(info: ModelInfo) -> tuple[int, int]:
-    """Fill missing aggregate counts from children and return (trainable, total)."""
+    """Fill unset parent counts bottom-up and return trainable and total counts."""
     child_counts = [_populate_aggregate_counts(child) for child in info.children]
     if info.children and info.n_params == 0 and info.n_params_total == 0:
         info.n_params = sum(n_train for n_train, _ in child_counts)
@@ -134,6 +132,7 @@ _A = {"branch": "+- ", "last": "\\- ", "pipe": "|   ", "blank": "    "}
 
 
 def _render(info: ModelInfo, prefix: str, last: bool, file, C: dict) -> None:
+    """Print a non-root node with role, call notes, interface and indented descendants."""
     connector = C["last"] if last else C["branch"]
     child_prefix = prefix + (C["blank"] if last else C["pipe"])
 

@@ -1,3 +1,5 @@
+"""Method-specific variables, coefficients and operators for log-time fits."""
+
 dft_methods = [
     "B3LYP",
     "B3LYP-D3",

@@ -1,3 +1,5 @@
+"""FastMCP tools for QCElemental geometry strings, pretrained predictions and Psi4 timing."""
+
 import numpy as np
 import qcelemental as qcel
 from typing import List, Tuple, Dict
@@ -20,21 +22,7 @@ mcp = FastMCP("QCMLForge", port=8001)
 
 @mcp.tool()
 def add(a: int, b: int) -> int:
-    """
-    Add two numbers.
-
-    Parameters
-    ----------
-    a : int
-        First number to add.
-    b : int
-        Second number to add.
-
-    Returns
-    -------
-    int
-        Sum of a and b.
-    """
+    """Return the sum of two integers to check the tool connection."""
     return a + b
 
 
@@ -47,42 +35,19 @@ H 0.260455 0.000000 -0.872893
 units angstrom
     """,
 ) -> Dict:
-    """
-    Run a user defined molecule to get machine-learned atomic multipoles.
-
-    Predicts atomic multipoles for evaluating electrostatics and polarization
-    energies using the AtomicModule in QCMLForge. This approximates MBIS
-    multipoles. The p4_string defines the molecular geometry in Psi4 format,
-    which can be of the format:
-    '''
-    <charge_mon1> <multiplicity_mon1>
-    <atom_symbol> <x> <y> <z>
-    <atom_symbol> <x> <y> <z>
-    --
-    <charge_mon2> <multiplicity_mon2>
-    units <unit>
-    '''
-    Note that "--" is used to separate different molecules in the input string
-    but is not required for monomers.
+    """Predict atomic multipoles for one Psi4-format geometry.
 
     Parameters
     ----------
     p4_string : str, optional
-        Molecular geometry in Psi4 format with charge, multiplicity, atomic
-        symbols, coordinates, and units. Default is a water molecule geometry.
+        Monomer input including charge, multiplicity and units. Defaults to water.
 
     Returns
     -------
     dict
-        Dictionary containing:
-        - "AM-MBIS CHARGES" : list
-            Atomic charges from the AtomModel.
-        - "AM-MBIS DIPOLES" : list
-            Atomic dipoles from the AtomModel.
-        - "AM-MBIS QUADRUPOLES" : list
-            Atomic quadrupoles from the AtomModel.
-        - "geometry" : str
-            Molecular geometry in Psi4 format.
+        ``geometry`` in Psi4 format and three lists in atom order:
+        ``AM-MBIS CHARGES``, ``AM-MBIS DIPOLES`` and ``AM-MBIS QUADRUPOLES``.
+        Each atom has a scalar, three-vector and 3-by-3 matrix in atomic units.
     """
     mol = qcel.models.Molecule.from_data(p4_string)
     charges, dipoles, quadrupoles, _ = apnet_pt.pretrained_models.atom_model_predict(
@@ -100,17 +65,7 @@ units angstrom
 
 @mcp.tool()
 def secret_word():
-    """
-    Return the secret word for QCMLForge to test server.
-
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    str
-    """
+    """Return the fixed demonstration response without calling a model."""
     return "QCMLForgeRocks!"
 
 
@@ -129,49 +84,21 @@ units angstrom
     """,
     weights: str = "qcmlforge",
 ) -> Dict:
-    """
-    Predict machine-learned SAPT0 interaction energies for a molecular complex.
-
-    Computes total interaction energy and its components (electrostatics,
-    exchange, induction, and dispersion) using the APNet2 model in QCMLForge.
-    The p4_string defines the molecular geometry in Psi4 format, which can be
-    of the format:
-    '''
-    <charge_mon1> <multiplicity_mon1>
-    <atom_symbol> <x> <y> <z>
-    <atom_symbol> <x> <y> <z>
-    --
-    <charge_mon2> <multiplicity_mon2>
-    units <unit>
-    '''
-    Note that "--" is used to separate different molecules in the input string
-    but is not required for monomers.
+    """Predict AP-Net2 interaction energies for a two-fragment geometry.
 
     Parameters
     ----------
     p4_string : str, optional
-        Molecular geometry in Psi4 format with charge, multiplicity, atomic
-        symbols, coordinates, and units. Default is a water dimer geometry.
+        Psi4 geometry with fragments separated by ``--``. Defaults to two waters.
     weights : str, optional
-        APNet2 ensemble to use: "qcmlforge" (default), or "ap2_tf_paper" for the
-        ensemble published with the AP-Net2 paper.
+        Ensemble name, default ``"qcmlforge"``.
 
     Returns
     -------
     dict
-        Dictionary containing:
-        - "APNet2 TOTAL INTERACTION (kcal/mol)" : float
-            Total interaction energy.
-        - "APNet2 ELSTROSTATICS (kcal/mol)" : float
-            Electrostatic component of interaction energy.
-        - "APNet2 EXCHANGE (kcal/mol)" : float
-            Exchange component of interaction energy.
-        - "APNet2 INDUCTION (kcal/mol)" : float
-            Induction component of interaction energy.
-        - "APNet2 DISPERSION (kcal/mol)" : float
-            Dispersion component of interaction energy.
-        - "geometry" : str
-            Molecular geometry in Psi4 format.
+        Psi4 ``geometry`` and five floats in kcal/mol: total, electrostatics,
+        exchange, induction and dispersion. The electrostatics key is spelled
+        ``APNet2 ELSTROSTATICS (kcal/mol)``.
     """
     mol = qcel.models.Molecule.from_data(p4_string)
     IE_pred = apnet_pt.pretrained_models.apnet2_model_predict(
@@ -204,48 +131,12 @@ units angstrom
     """,
     starting_level_of_theory: str = "MP2/aug-cc-pVTZ/CP",
 ) -> Dict:
-    """
-    Predict error between a starting level of theory and CCSD(T)/CBS/CP reference.
+    """Estimate the signed error of one dimer interaction energy.
 
-    Estimates the interaction energy error using the dAPNet2 model in QCMLForge
-    for a single molecular complex. The p4_string defines the molecular geometry
-    in Psi4 format.
-
-    Acceptable starting_level_of_theory values currently only include:
-    [
-    "B3LYP-D3/aug-cc-pVTZ/unCP",
-    "B2PLYP-D3/aug-cc-pVTZ/unCP",
-    "wB97X-V/aug-cc-pVTZ/CP",
-    "SAPT0/aug-cc-pVDZ/SA",
-    "MP2/aug-cc-pVTZ/CP",
-    "HF/aug-cc-pVDZ/CP",
-    ]
-
-    Parameters
-    ----------
-    p4_string : str, optional
-        Molecular geometry in Psi4 format with charge, multiplicity, atomic
-        symbols, coordinates, and units. Format:
-        '''
-        <charge_mon1> <multiplicity_mon1>
-        <atom_symbol> <x> <y> <z>
-        <atom_symbol> <x> <y> <z>
-        --
-        <charge_mon2> <multiplicity_mon2>
-        units <unit>
-        '''
-        Note that "--" is used to separate different molecules in the input string
-        but is not required for monomers. Default is a water dimer geometry.
-    starting_level_of_theory : str, optional
-        Level of theory for which to estimate error relative to CCSD(T)/CBS/CP.
-        Default is "MP2/aug-cc-pVTZ/CP".
-
-    Returns
-    -------
-    dict
-        Dictionary containing:
-        - "ERROR ESTIMATES (kcal/mol)" : array
-            Predicted error between starting_level_of_theory and CCSD(T)/CBS/CP.
+    ``p4_string`` specifies two fragments. ``starting_level_of_theory``
+    defaults to ``MP2/aug-cc-pVTZ/CP``. Returns a dictionary with a
+    one-element list under ``ERROR ESTIMATES (kcal/mol)``: the source
+    energy minus the CCSD(T)/CBS/CP reference.
     """
     mol = qcel.models.Molecule.from_data(p4_string)
     IE_pred = apnet_pt.pretrained_models.dapnet2_model_predict(
@@ -276,49 +167,10 @@ units angstrom
     ],
     starting_level_of_theory: str = "MP2/aug-cc-pVTZ/CP",
 ) -> Dict:
-    """
-    Predict error estimates for multiple molecular complexes.
+    """Estimate signed errors for several Psi4 dimer strings at one source level.
 
-    Estimates the interaction energy error between a starting level of theory
-    and CCSD(T)/CBS/CP reference using the dAPNet2 model in QCMLForge for
-    multiple molecular complexes. Each p4_string defines a molecular geometry
-    in Psi4 format.
-
-    Acceptable starting_level_of_theory values currently only include:
-    [
-    "B3LYP-D3/aug-cc-pVTZ/unCP",
-    "B2PLYP-D3/aug-cc-pVTZ/unCP",
-    "wB97X-V/aug-cc-pVTZ/CP",
-    "SAPT0/aug-cc-pVDZ/SA",
-    "MP2/aug-cc-pVTZ/CP",
-    "HF/aug-cc-pVDZ/CP",
-    ]
-
-    Parameters
-    ----------
-    p4_strings : list[str], optional
-        List of molecular geometries in Psi4 format with charge, multiplicity,
-        atomic symbols, coordinates, and units. Format:
-        '''
-        <charge_mon1> <multiplicity_mon1>
-        <atom_symbol> <x> <y> <z>
-        <atom_symbol> <x> <y> <z>
-        --
-        <charge_mon2> <multiplicity_mon2>
-        units <unit>
-        '''
-        Note that "--" is used to separate different molecules in the input string
-        but is not required for monomers. Default is a list with one water dimer.
-    starting_level_of_theory : str, optional
-        Level of theory for which to estimate error relative to CCSD(T)/CBS/CP.
-        Default is "MP2/aug-cc-pVTZ/CP".
-
-    Returns
-    -------
-    dict
-        Dictionary containing:
-        - "ERROR ESTIMATES (kcal/mol)" : array
-            Predicted errors for each molecule in p4_strings.
+    Returns ``ERROR ESTIMATES (kcal/mol)`` mapped to a list in input order.
+    Each estimate is source minus CCSD(T)/CBS/CP, not an absolute error.
     """
     mols = [qcel.models.Molecule.from_data(i) for i in p4_strings]
     IE_pred = apnet_pt.pretrained_models.dapnet2_model_predict(
@@ -344,49 +196,25 @@ units angstrom
     basis_set: str = "aug-cc-pVDZ",
     manybody: bool = True,
 ) -> Dict:
-    """
-    Estimate computational timing for a molecular system.
-
-    Computes the necessary variables for timing estimation for monomers and
-    dimers. When manybody is True, it computes the timing for the dimer and
-    each monomer separately to mimic a supermolecular interaction energy
-    calculation. Manybody should also be set when counterpoise correction (CP)
-    is requested.
-
-    Allowed methods: 'mp2', 'hf', 'b2plyp-d3', 'b3lyp-d3', 'pbe-d3', 'm05-2x',
-    'wb97x-v', 'wb97x-d', 'fno-ccsd', 'fno-ccsd(t)'.
+    """Estimate Psi4 runtime from orbital and basis counts without running an energy job.
 
     Parameters
     ----------
     p4_string : str, optional
-        Molecular geometry in Psi4 format with charge, multiplicity, atomic
-        symbols, coordinates, and units. Format:
-        '''
-        <charge_mon1> <multiplicity_mon1>
-        <atom_symbol> <x> <y> <z>
-        <atom_symbol> <x> <y> <z>
-        --
-        <charge_mon2> <multiplicity_mon2>
-        units <unit>
-        '''
-        Note that "--" separates different molecules in the input string.
-        Default is a water molecule geometry.
+        Psi4 geometry, default water.
     method : str, optional
-        Computational method to use. Default is 'MP2'.
+        Timing fit name, converted to lowercase. Defaults to MP2.
     basis_set : str, optional
-        Basis set to use. Default is 'aug-cc-pVDZ'.
+        Basis for the Psi4 wavefunction, default aug-cc-pVDZ.
     manybody : bool, optional
-        Whether to compute timing for dimer and monomers separately.
-        Default is True.
+        If True, add estimates for explicitly defined fragments.
 
     Returns
     -------
     dict
-        Dictionary containing:
-        - "estimated_compute_time_seconds" : float
-            Estimated computational time in seconds.
-        - "geometry" : str
-            Molecular geometry in Psi4 format.
+        ``estimated_compute_time_seconds`` is the sum in seconds.
+        ``geometry`` describes the last molecule evaluated, which can
+        be the final fragment rather than the full input.
     """
     qcel_molecule = qcel.models.Molecule.from_data(p4_string)
     if is_psi4_installed() is False:
@@ -421,21 +249,7 @@ units angstrom
 
 @mcp.tool()
 def benzene_dimer_geometry() -> str:
-    """
-    Provide parallel displaced benzene dimer geometry.
-
-    Returns a pre-defined benzene dimer geometry in parallel displaced
-    configuration.
-
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    str
-        Benzene dimer geometry in Psi4 format (p4_str).
-    """
+    """Return the two neutral singlet benzene fragments as one Psi4 geometry string."""
     mol = qcel.models.Molecule.from_data("""0 1
 C	0.7500000000	-1.6000000000	-1.3915000000
 C	1.9550743494	-1.6000000000	-0.6957500000
