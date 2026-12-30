@@ -1,7 +1,7 @@
 SPHINXBUILD ?= sphinx-build
 SPHINXOPTS ?= -W
 
-.PHONY: help
+.PHONY: help Makefile
 help:
 	$(SPHINXBUILD) -M help . _build
 
