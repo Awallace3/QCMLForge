@@ -345,6 +345,27 @@ relative to the dimer alone:
   -0.57, which is the unpolarized value.
 - 9,000 charges take about 0.2 s as a field, and 31 s and 5 GB as atoms (CPU).
 
+#### Evaluate a field with another model
+
+Any model that predicts site charges can use
+[`apnet_pt.external_potential`](src/apnet_pt/external_potential.py).
+For example, to evaluate monomer A against the water charges on B above,
+pass A's positions in angstrom and charges in units of the elementary charge
+as PyTorch tensors.
+
+```py
+from apnet_pt.external_potential import parse_external_potential, point_charge_energy
+
+points = parse_external_potential({"B": water})
+delta_elst = point_charge_energy(R_A, q_A, points["B"])  # kcal/mol
+```
+
+Pass `mu=mu_A` and `quad=quad_A` in atomic units when available.
+For charges on both sides, use `field_energy(sites, points)` with
+`sites = {"A": (q_A, mu_A, quad_A, R_A), "B": (q_B, mu_B, quad_B, R_B)}`.
+It includes the interaction between the two sets of point charges once.
+`field_energies` applies the same calculation to a batch of dimers.
+
 ### ΔAP-Net2 error and compute-time estimates
 `dapnet2_model_predict` estimates the interaction-energy error (kcal/mol) of a
 level of theory (`m1`) relative to CCSD(T)/CBS/CP (the only `m2`). Models are

@@ -24,9 +24,8 @@ from .. import constants
 from .. import model_io
 from ..external_potential import (
     add_external_atoms,
-    field_energy,
-    parse_external_potential,
-    split_atoms,
+    field_energies,
+    prepare_external_potentials,
 )
 from ..training_tracking import (
     TrackerBackend,
@@ -434,10 +433,7 @@ class APNet2_AM_MPNN(nn.Module):
             dim=1,
         )
 
-    def forward(
-        self,
-        batch,
-    ):
+    def forward(self, batch, *, return_multipoles: bool = False):
         """
         Compute short-range SAPT components via intramonomer message passing, evaluate multipole electrostatic interactions for intermonomer pairs, and assemble per-edge and per-dimer energy outputs; optionally return atom-pair feature tensors and directional cutoff factors.
 
@@ -449,6 +445,8 @@ class APNet2_AM_MPNN(nn.Module):
                 e_AA_source, e_AA_target, e_BB_source, e_BB_target (intramonomer edge indices for A and B);
                 batch_atomic_A, batch_atomic_B (inputs consumed by the frozen atom_model);
                 total_charge_A (used for determining ndimer size).
+            return_multipoles: Return dimer energies and the site tensors for
+                field evaluation in place of the pair-level outputs.
 
         Returns:
             If self.return_hidden_states is True:
@@ -736,6 +734,8 @@ class APNet2_AM_MPNN(nn.Module):
         padded[:, :cols] = E_elst_dimer
         E_elst_dimer = padded
         E_output = E_sr_dimer + E_elst_dimer
+        if return_multipoles:
+            return E_output, {"A": (qA, muA, quadA, RA), "B": (qB, muB, quadB, RB)}
         if self.return_hidden_states:
             return (
                 E_output,
@@ -1285,32 +1285,6 @@ class APNet2_AM_Model:
             batch[f"external_charge_{side}"] = torch.cat(charge[side])
         return batch
 
-    def _external_field_energies(self, batch, point_charges):
-        """Electrostatics of each dimer in `batch` with its point charges."""
-        multipoles = {}
-        for side in "AB":
-            q, mu, quad, _ = self.atom_model(batch[f"batch_atomic_{side}"])
-            q = q.reshape(-1, 1)
-            if "external_index_A" in batch:
-                q, mu, quad = add_external_atoms(
-                    q,
-                    mu,
-                    quad,
-                    batch[f"atom_index_{side}"],
-                    batch[f"external_index_{side}"],
-                    batch[f"external_charge_{side}"],
-                )
-            multipoles[side] = (q, mu, quad, batch[f"R{side}"])
-        energies = np.zeros(len(point_charges))
-        for n, charges in enumerate(point_charges):
-            if any(map(len, charges.values())):
-                sites = {
-                    side: tuple(x[batch[f"ind{side}"] == n] for x in multipoles[side])
-                    for side in "AB"
-                }
-                energies[n] = field_energy(self.model.mtp_elst, sites, charges)
-        return energies
-
     @torch.inference_mode()
     def predict_qcel_mols(
         self,
@@ -1357,13 +1331,9 @@ class APNet2_AM_Model:
         if external_potentials is not None:
             if return_pairs or return_elst or self.model.return_hidden_states:
                 raise ValueError("external_potentials only support dimer energies")
-            numbers = external_atomic_numbers or [None] * N
-            if len(external_potentials) != N or len(numbers) != N:
-                raise ValueError("give one external potential (or None) per molecule")
-            external = [
-                split_atoms(parse_external_potential(*given), external_mode)
-                for given in zip(external_potentials, numbers)
-            ]
+            external = prepare_external_potentials(
+                N, external_potentials, external_mode, external_atomic_numbers
+            )
         if return_pairs or return_elst:
             pairwise_energies = []
         if self.model.return_hidden_states:
@@ -1394,7 +1364,8 @@ class APNet2_AM_Model:
                         pairwise_energies.append([])
                 continue
             if external_potentials is not None:
-                atoms, points = zip(*(external[i + j] for j in valid_indices))
+                rows = [i + j for j in valid_indices]
+                atoms, points = zip(*(external[row] for row in rows))
             if external_potentials is not None and external_mode == "atoms":
                 dimer_batch = self._batch_with_external_atoms(
                     data, atoms, r_cut, r_cut_im
@@ -1402,6 +1373,18 @@ class APNet2_AM_Model:
             else:
                 dimer_batch = ap2_fused_collate_update_no_target(data)
             dimer_batch.to(device=self.device)
+            if external_potentials is not None:
+                energies, sites = self.model(dimer_batch, return_multipoles=True)
+                correction = field_energies(
+                    sites,
+                    {"A": dimer_batch.indA, "B": dimer_batch.indB},
+                    points,
+                    quadrupole_scale=self.model.quadrupole_scale,
+                )
+                predictions[i:upper_bound] = np.nan
+                predictions[rows] = energies.cpu().numpy()
+                predictions[rows, 0] += correction.cpu().numpy()
+                continue
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
                 E_sr_dimer, E_sr, E_elst_sr, E_elst_lr, hAB, hBA, cutoff = preds
@@ -1467,11 +1450,6 @@ class APNet2_AM_Model:
                         predictions[i + idx] = np.array(
                             [np.nan, np.nan, np.nan, np.nan]
                         )
-            if external_potentials is not None:
-                rows = [i + j for j in valid_indices]
-                predictions[rows, 0] += self._external_field_energies(
-                    dimer_batch, points
-                )
         if verbose:
             print(f"Predictions for {i} to {i + batch_size} out of {N}")
         if self.model.return_hidden_states:

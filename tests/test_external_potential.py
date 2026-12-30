@@ -8,7 +8,11 @@ import torch
 from apnet_pt import constants
 from apnet_pt.AtomModels.ap2_atom_model import AtomModel
 from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
-from apnet_pt.external_potential import parse_external_potential
+from apnet_pt.external_potential import (
+    field_energies,
+    parse_external_potential,
+    point_charge_energy,
+)
 
 DIMER = """
 0 1
@@ -73,6 +77,47 @@ def _energy_in_field(q, mu, quad, R, rows):
             (q / r).sum() + (mu * gradient).sum() + (quad * hessian).sum() / 3
         )
     return 627.509 * total
+
+
+def test_point_charge_energy_without_a_pair_model():
+    """A model can provide just charges, or also dipoles and quadrupoles."""
+    rows = [[0.7, 1.5, 2.0, -1.0], [-0.3, 0.5, -2.0, 1.0]]
+    points = parse_external_potential({"B": rows})["B"]
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.5]], dtype=torch.float64)
+    R = xyz * constants.au2ang
+    q = torch.tensor([0.5, -0.25])
+    mu = torch.tensor([[0.1, -0.3, 0.2], [-0.1, 0.0, 0.1]])
+    quad = torch.arange(18, dtype=torch.float64).reshape(2, 3, 3) / 10
+    coulomb = point_charge_energy(R, q, points)
+    expected = _energy_in_field(q.numpy(), 0.0, 0.0, xyz.numpy(), rows)
+    assert coulomb.item() == pytest.approx(expected, abs=1e-10)
+    full = point_charge_energy(
+        R, q[:, None], points, mu=mu, quad=quad, quadrupole_scale=1.5
+    )
+    expected = _energy_in_field(
+        q.numpy(), mu.numpy(), 1.5 * quad.numpy(), xyz.numpy(), rows
+    )
+    assert full.item() == pytest.approx(expected, abs=1e-10)
+
+
+def test_field_energies_without_a_pair_model():
+    """Two-sided fields count each cross interaction once, within each dimer."""
+    q = torch.tensor([[1.0], [2.0]])
+    R = torch.zeros(2, 3, dtype=torch.float64)
+    sites = {"A": (q, None, None, R), "B": (-q, None, None, R)}
+    indices = {"A": torch.tensor([1, 0]), "B": torch.tensor([0, 1])}
+    points = parse_external_potential({"A": [[1, -1, 0, 0]], "B": [[2, 1, 0, 0]]})
+    energy = field_energies(sites, indices, [points, parse_external_potential(None)])
+    # A atoms with B points, B atoms with A points, then point-point.
+    expected = 627.509 * (2 * 2 - 1 * 1 + 1 * 2 / 2)
+    np.testing.assert_allclose(energy.numpy(), [expected, 0.0], atol=1e-10, rtol=0)
+    assert sites["A"][0] is q
+
+
+def test_point_charge_energy_rejects_mismatched_sites():
+    points = parse_external_potential({"A": CONTACT})["A"]
+    with pytest.raises(ValueError, match="one charge"):
+        point_charge_energy(torch.zeros(2, 3), torch.ones(1), points)
 
 
 @pytest.mark.parametrize("text", [WATER, CHLORIDE])

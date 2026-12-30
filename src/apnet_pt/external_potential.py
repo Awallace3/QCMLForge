@@ -8,7 +8,7 @@ As in psi4's F-SAPT, charges interact with everything on the other side, and the
 interaction between the charges of A and those of B counts as electrostatics.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -99,6 +99,23 @@ def split_atoms(
     )
 
 
+def prepare_external_potentials(
+    n_dimers: int,
+    potentials: Sequence[Mapping[str, Sequence] | None],
+    mode: str = "field",
+    atomic_numbers: Sequence[Mapping[str, Sequence[int]] | None] | None = None,
+) -> list[tuple[dict[str, ExternalCharges], dict[str, ExternalCharges]]]:
+    """Parse one potential per dimer into graph atoms and residual points."""
+    if atomic_numbers is None:
+        atomic_numbers = [None] * n_dimers
+    if len(potentials) != n_dimers or len(atomic_numbers) != n_dimers:
+        raise ValueError("give one external potential (or None) per molecule")
+    return [
+        split_atoms(parse_external_potential(rows, numbers), mode)
+        for rows, numbers in zip(potentials, atomic_numbers)
+    ]
+
+
 def add_external_atoms(q, mu, quad, atom_index, external_index, external_charge):
     """Multipoles of all atoms in the graph, in its order.
 
@@ -115,43 +132,123 @@ def add_external_atoms(q, mu, quad, atom_index, external_index, external_charge)
     return q, mu, quad
 
 
-def _pair_energy(mtp_elst: Callable, a, b) -> torch.Tensor:
-    """Electrostatic energy between two sets of ``(q, mu, quad, R)`` sites."""
-    n_a, n_b = len(a[0]), len(b[0])
-    device = a[0].device
-    source = torch.arange(n_a, device=device).repeat_interleave(n_b)
-    target = torch.arange(n_b, device=device).repeat(n_a)
-    dR = b[3][target] - a[3][source]
-    return mtp_elst(*a[:3], *b[:3], source, target, dR.norm(dim=-1), dR).sum()
+def point_charge_energy(
+    R: torch.Tensor,
+    q: torch.Tensor,
+    points: ExternalCharges,
+    *,
+    mu: torch.Tensor | None = None,
+    quad: torch.Tensor | None = None,
+    quadrupole_scale: float = 1.0,
+) -> torch.Tensor:
+    """Interaction of one set of sites with external point charges.
+
+    Parameters
+    ----------
+    R, q
+        Site coordinates in angstrom (N, 3) and charges in e (N,) or (N, 1).
+    points
+        One side of the output of ``parse_external_potential``.
+    mu, quad
+        Optional dipoles (N, 3) and quadrupoles (N, 3, 3) in atomic units.
+    quadrupole_scale
+        Multiplier for the model's quadrupoles before contracting with the
+        potential Hessian divided by three.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar kcal/mol on the input device. Sum in float64 because the
+        contributions from thousands of charges can largely cancel.
+    """
+    if R.ndim != 2 or R.shape[1] != 3:
+        raise ValueError("site positions must have shape (N, 3)")
+    n = R.shape[0]
+    if q.shape not in ((n,), (n, 1)):
+        raise ValueError("give one charge per site, shape (N,) or (N, 1)")
+    if mu is not None and mu.shape != (n, 3):
+        raise ValueError("site dipoles must have shape (N, 3)")
+    if quad is not None and quad.shape != (n, 3, 3):
+        raise ValueError("site quadrupoles must have shape (N, 3, 3)")
+    xyz = torch.as_tensor(points.R, device=R.device, dtype=torch.float64)
+    charges = torch.as_tensor(points.q, device=R.device, dtype=torch.float64)
+    # Evaluate the sites' potential at each point. Only one end of each
+    # interaction has higher moments, so no dipole-dipole or higher terms enter.
+    dr = (xyz[None, :, :] - R.double()[:, None, :]) / constants.au2ang
+    inv_r = torch.linalg.vector_norm(dr, dim=-1).reciprocal()
+    potential = q.double().reshape(-1, 1) * inv_r
+    if mu is not None:
+        potential = potential + (mu.double()[:, None, :] * dr).sum(-1) * inv_r**3
+    if quad is not None:
+        scaled = quad.double() * quadrupole_scale
+        radial = (torch.bmm(dr, scaled) * dr).sum(-1)
+        trace = scaled.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True)
+        potential = potential + radial * inv_r**5 - trace * inv_r**3 / 3
+    return 627.509 * (potential * charges).sum()
+
+
+# Charge, dipole, quadrupole and position tensors in the same atom order.
+SiteTensors = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]
 
 
 def field_energy(
-    mtp_elst: Callable,
-    sites: dict[str, tuple[torch.Tensor, ...]],
-    charges: dict[str, ExternalCharges],
-) -> float:
-    """Electrostatics (kcal/mol) that point charges add to one dimer.
+    sites: Mapping[str, SiteTensors],
+    charges: Mapping[str, ExternalCharges],
+    *,
+    quadrupole_scale: float = 1.0,
+) -> torch.Tensor:
+    """Return the field correction for one dimer in kcal/mol.
 
-    `sites` holds ``(q, mu, quad, R)`` of the atoms of A and B, and `mtp_elst` is
-    the model's own multipole energy. Sums run in float64, because thousands of
-    charges largely cancel.
+    Both mappings have keys A and B. Each site tuple is ``(q, mu, quad, R)``
+    in the units of ``point_charge_energy``. Pass ``None`` for unavailable
+    dipoles or quadrupoles. Only cross-monomer pairs count.
     """
-    points = {}
-    for side, given in charges.items():
-        sites[side] = tuple(x.double() for x in sites[side])
-        like = sites[side][0]
-        n = len(given)
-        points[side] = (
-            like.new_tensor(given.q).reshape(n, 1),
-            like.new_zeros((n, 3)),
-            like.new_zeros((n, 3, 3)),
-            like.new_tensor(given.R).reshape(n, 3),
-        )
-    energy = 0.0
-    if len(charges["B"]):
-        energy += _pair_energy(mtp_elst, sites["A"], points["B"]).item()
-    if len(charges["A"]):
-        energy += _pair_energy(mtp_elst, points["A"], sites["B"]).item()
+    energy = sites["A"][0].new_zeros((), dtype=torch.float64)
+    for side, other in (("A", "B"), ("B", "A")):
+        if len(charges[other]):
+            q, mu, quad, R = sites[side]
+            energy = energy + point_charge_energy(
+                R,
+                q,
+                charges[other],
+                mu=mu,
+                quad=quad,
+                quadrupole_scale=quadrupole_scale,
+            )
     if len(charges["A"]) and len(charges["B"]):
-        energy += _pair_energy(mtp_elst, points["A"], points["B"]).item()
+        a = charges["A"]
+        energy = energy + point_charge_energy(
+            torch.as_tensor(a.R, device=energy.device),
+            torch.as_tensor(a.q, device=energy.device),
+            charges["B"],
+        )
     return energy
+
+
+def field_energies(
+    sites: Mapping[str, SiteTensors],
+    indices: Mapping[str, torch.Tensor],
+    charges: Sequence[Mapping[str, ExternalCharges]],
+    *,
+    quadrupole_scale: float = 1.0,
+) -> torch.Tensor:
+    """Return one field correction per dimer, in kcal/mol.
+
+    ``sites`` concatenates the tensors of ``field_energy`` along the atom axis.
+    ``indices[side]`` maps atoms to zero-based dimer indices in ``charges``.
+    Include any external atoms in the site tensors and only the remaining
+    point charges in ``charges``, so each interaction is counted once.
+    """
+    energies = sites["A"][0].new_zeros(len(charges), dtype=torch.float64)
+    for n, points in enumerate(charges):
+        if any(map(len, points.values())):
+            dimer = {}
+            for side in "AB":
+                mask = indices[side] == n
+                dimer[side] = tuple(
+                    x[mask] if x is not None else None for x in sites[side]
+                )
+            energies[n] = field_energy(
+                dimer, points, quadrupole_scale=quadrupole_scale
+            )
+    return energies
