@@ -286,6 +286,13 @@ def test_psi4_row_formats_and_errors(model):
         model.predict_qcel_mols(
             [mol], external_potentials=[{"B": rows}], external_mode="atoms"
         )
+    # Zeros say that the charges are no atoms, so they stay a field.
+    atoms = model.predict_qcel_mols(
+        [mol], external_potentials=[{"B": rows}], external_mode="atoms",
+        external_atomic_numbers=[{"B": [0, 0, 0]}],
+    )  # fmt: skip
+    field = model.predict_qcel_mols([mol], external_potentials=[{"B": rows}])
+    np.testing.assert_allclose(atoms, field, atol=1e-5)
     with pytest.raises(ValueError, match="one external potential"):
         model.predict_qcel_mols([mol, mol], external_potentials=[None])
     with pytest.raises(ValueError, match="dimer energies"):

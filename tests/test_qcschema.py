@@ -144,11 +144,11 @@ def test_charges_and_their_elements_are_read_back(where, version, tmp_path, recw
     extras = numbers if where == "qcengine" else {
         "qca_entry": {"name": "a", "attributes": numbers}
     }  # fmt: skip
-    _write(
-        tmp_path,
-        a=_result(keywords=KEYWORDS, version=version, **extras),
-        b=_result(version=version),
-    )
+    result = _result(keywords=KEYWORDS, version=version, **extras)
+    if (where, version) == ("qcengine", 2):  # only the input has them
+        del result["extras"]["external_atomic_numbers"]
+        result["input_data"]["specification"]["extras"] = numbers
+    _write(tmp_path, a=result, b=_result(version=version))
     df = qcschema.external_potentials(qcschema.load_folder(tmp_path))
     assert not recwarn.list  # a field is no other level of theory
     assert list(df["entry_name"]) == ["a", "b"]

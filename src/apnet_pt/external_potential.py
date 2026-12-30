@@ -84,14 +84,14 @@ def parse_external_potential(
 
 
 def split_atoms(
-    sides: dict[str, ExternalCharges], mode: str
+    sides: dict[str, ExternalCharges], mode: str, has_atomic_numbers: bool
 ) -> tuple[dict[str, ExternalCharges], dict[str, ExternalCharges]]:
     """The charges to add to the graph as atoms, and those left as point charges."""
     if mode not in MODES:
         raise ValueError(f"external_mode must be one of {MODES}, not {mode!r}")
     if mode == "field":
         return dict.fromkeys("AB", NO_CHARGES), sides
-    if any(map(len, sides.values())) and not any(s.Z.any() for s in sides.values()):
+    if any(map(len, sides.values())) and not has_atomic_numbers:
         raise ValueError(
             "external_mode='atoms' needs external_atomic_numbers, because a list of "
             "charges does not say which elements they are. Use 0 for charges that "
@@ -115,7 +115,7 @@ def prepare_external_potentials(
     if len(potentials) != n_dimers or len(atomic_numbers) != n_dimers:
         raise ValueError("give one external potential (or None) per molecule")
     return [
-        split_atoms(parse_external_potential(rows, numbers), mode)
+        split_atoms(parse_external_potential(rows, numbers), mode, bool(numbers))
         for rows, numbers in zip(potentials, atomic_numbers)
     ]
 

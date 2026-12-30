@@ -191,8 +191,10 @@ def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
     }
     molecule = Molecule(**molecule)
     saved = extras.get("qca_entry") or {}
-    # QCEngine returns the extras of the input with the result.
-    numbers = extras.get("external_atomic_numbers")
+    # Version 1 results repeat the extras of the input, version 2 results do not.
+    numbers = extras.get("external_atomic_numbers") or (
+        inputs.get("extras") or {}
+    ).get("external_atomic_numbers")
     attributes = {"external_atomic_numbers": numbers} if numbers else {}
     # Each entry has its own point charges, whatever the level of theory.
     options = dict(keywords.get("function_kwargs") or {})
