@@ -133,15 +133,7 @@ class AtomHirshfeldMPNN(MessagePassing):
             )
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return the five architecture arguments needed to construct an untrained copy."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -171,7 +163,7 @@ class AtomHirshfeldMPNN(MessagePassing):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
@@ -397,6 +389,7 @@ class AtomHirshfeldMPNN(MessagePassing):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
     return model.module if isinstance(model, DDP) else model
 
 
@@ -563,20 +556,12 @@ class AtomHirshfeldModel:
         )
 
     def save_model(self, path: str, metadata: dict | None = None) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint
-        metadata : dict, optional
-            Additional metadata to include
-        """
+        """Write a versioned state dictionary and architecture to ``path`` with optional metadata."""
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
+        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -584,15 +569,31 @@ class AtomHirshfeldModel:
         return
 
     def setup(self, rank, world_size):
+        """Initialize a local Gloo process group using port 12355."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
         # torch.manual_seed(42)
 
     def cleanup(self):
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
+        """Take one optimizer step per labeled batch and collect signed errors.
+
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
+
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.train()

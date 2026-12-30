@@ -47,6 +47,12 @@ FSAPT_CACHE_VERSION = 2
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -68,6 +74,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -1381,7 +1408,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         print(f"Processing complete. Total time: {time() - t1:.2f}s")
 
     def len(self):
-        """Return dataset length from LMDB metadata"""
+        """Read the stored length once from LMDB metadata, returning zero if unavailable."""
         if self._length is not None:
             return self._length
 
@@ -1420,7 +1447,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """Retrieve item from LMDB with caching"""
+        """Read a trusted pickled graph by integer key and refresh its cache position.
+
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
+        """
         import pickle
 
         self._check_worker_init()
@@ -1452,7 +1483,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return data
 
     def prefetch(self, indices):
-        """Prefetch multiple items into cache"""
+        """Populate the bounded graph cache in one read transaction, skipping absent keys."""
         import pickle
 
         if self.lmdb_env is None:

@@ -43,7 +43,7 @@ def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
 
 
 def natural_key(text):
-    """Split a filename into text and integer runs so shard 2 sorts before shard 10."""
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
@@ -937,6 +937,7 @@ class atomic_module_dataset(Dataset):
         return
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
@@ -1066,6 +1067,7 @@ class atomic_hirshfeld_module_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
+        """Report required raw files and raise ValueError because no download route is provided."""
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -1131,17 +1133,11 @@ class atomic_hirshfeld_module_dataset(Dataset):
         )
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader pairs from the dataset.
-
-        The dataset is shuffled and split with 90% of samples used for training and 10% for testing. The returned training DataLoader shuffles batches; the test DataLoader does not.
-
-        Returns:
-            (train_loader, test_loader): A tuple where `train_loader` provides batches drawn from the 90% training split with shuffling enabled, and `test_loader` provides batches drawn from the remaining 10% with shuffling disabled. Both loaders use `self.batch_size` and `atomic_hirshfeld_collate_update` as the collate function.
-        """
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -1305,13 +1301,7 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
-        """
-        Indicate that automatic downloading of raw files is unsupported.
-
-        Prints the dataset's expected raw_file_names and raises a ValueError.
-
-        @raises ValueError: Always raised to signal that downloads are not available.
-        """
+        """Report required raw files and raise ValueError because no download route is provided."""
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -1425,26 +1415,11 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         )
 
     def get_in_memory(self, idx):
-        """
-        Retrieve a preloaded dataset item by its index.
-
-        Parameters:
-            idx (int): Integer index of the item in the in-memory cache.
-
-        Returns:
-            The cached data object stored at the given index.
-        """
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader pairs from the dataset.
-
-        The dataset is shuffled and split with 90% of samples used for training and 10% for testing. The returned training DataLoader shuffles batches; the test DataLoader does not.
-
-        Returns:
-            (train_loader, test_loader): A tuple where `train_loader` provides batches drawn from the 90% training split with shuffling enabled, and `test_loader` provides batches drawn from the remaining 10% with shuffling disabled. Both loaders use `self.batch_size` and `atomic_hirshfeld_collate_update` as the collate function.
-        """
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -1778,14 +1753,7 @@ class atomic_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """
-        Indicate that automatic downloading is not supported for this dataset.
-
-        This method notifies callers that no remote download is available and prints the dataset's expected raw file names.
-
-        Raises:
-            ValueError: Always raised with the message "Downloads are not available!".
-        """
+        """Report required raw files and raise ValueError because no download route is provided."""
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -1960,18 +1928,10 @@ class atomic_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """
-        Return the dataset item stored at the given index from the LMDB store, using and updating an LRU cache.
+        """Read a trusted pickled graph by integer key and refresh its cache position.
 
-        Parameters:
-            idx (int): Integer index of the item to retrieve.
-
-        Returns:
-            The deserialized Python object stored for the given index.
-
-        Raises:
-            RuntimeError: If the LMDB environment has not been initialized.
-            IndexError: If the specified index is not present in the LMDB.
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
         """
         import pickle
 
@@ -2008,26 +1968,11 @@ class atomic_module_dataset_lmdb(Dataset):
         return data
 
     def get_in_memory(self, idx):
-        """
-        Retrieve a cached dataset item by index.
-
-        Parameters:
-            idx (int): Index of the item in the in-memory cache.
-
-        Returns:
-            data: The stored data object at the given index.
-        """
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader objects using a 90% / 10% split of the dataset.
-
-        The split is performed by a random permutation of indices; the training loader is shuffled and the test loader is not.
-
-        Returns:
-            tuple: (train_loader, test_loader) — two AtomicDataLoader instances for the training and test subsets, respectively.
-        """
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -2268,6 +2213,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
+        """Report required raw files and raise ValueError because no download route is provided."""
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -2394,7 +2340,11 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """Retrieve item from LMDB with caching"""
+        """Read a trusted pickled graph by integer key and refresh its cache position.
+
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
+        """
         import pickle
 
         self._check_worker_init()
@@ -2426,10 +2376,11 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return data
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def prefetch(self, indices):
-        """Prefetch multiple items into cache"""
+        """Populate the bounded graph cache in one read transaction, skipping absent keys."""
         import pickle
 
         if self.lmdb_env is None:
@@ -2450,6 +2401,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             del self._cache[oldest_key]
 
     def train_test_loaders(self):
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]

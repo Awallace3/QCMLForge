@@ -291,24 +291,11 @@ class InducedDipoleMPNN(torch.nn.Module):
         return m_ij
 
     def get_messages(self, h0, h, rbf, hfvr, vw, e_source, e_target):
-        """
-        Build per-edge message features by concatenating source/target embeddings, their projections onto radial basis functions, the radial basis values, and per-atom HFVR/VW parameters.
+        """Build one feature row per directed edge.
 
-        Parameters:
-            h0 (Tensor): Initial node embeddings, shape [n_nodes, n_embed].
-            h (Tensor): Current node embeddings, shape [n_nodes, n_embed].
-            rbf (Tensor): Radial basis function values for edges, shape [n_edges, n_rbf].
-            hfvr (Tensor): Per-node Hirshfeld volume ratio features, shape [n_nodes, n_hfvr_features].
-            vw (Tensor): Per-node van-der-Waals (or volume-weight) features, shape [n_nodes, n_vw_features].
-            e_source (LongTensor): Source node indices for each edge, shape [n_edges].
-            e_target (LongTensor): Target node indices for each edge, shape [n_edges].
-
-        Returns:
-            Tensor: Per-edge message tensor m_ij with shape [n_edges, 4 * n_embed + 4 * n_embed * n_rbf + n_rbf + (n_hfvr_features + n_vw_features) * 2], containing:
-                - concatenated [h0_source, h0_target, h_source, h_target],
-                - flattened projections of those concatenated embeddings onto `rbf`,
-                - the raw `rbf` values,
-                - concatenated per-edge parameters [hfvr_source, hfvr_target, vw_source, vw_target].
+        Concatenate initial and current endpoint embeddings, their flattened
+        outer product with radial features, the radial features themselves,
+        and both endpoints' volume ratios and valence widths.
         """
         nedge = e_source.size(0)
 
@@ -333,24 +320,7 @@ class InducedDipoleMPNN(torch.nn.Module):
         return m_ij
 
     def get_messages_charges(self, h0, h, rbf, hfvr, vw, q, e_source, e_target):
-        """
-        Build per-edge message vectors for charge prediction by concatenating source/target atom embeddings, their radial-basis interactions, raw RBFs, and per-atom HFVR/VW parameters.
-
-        Parameters:
-            h0 (torch.Tensor): Initial per-atom embeddings used for message construction.
-            h (torch.Tensor): Current per-atom hidden states.
-            rbf (torch.Tensor): Per-edge radial basis functions (shape [n_edges, n_rbf]).
-            hfvr (torch.Tensor): Per-atom Hirshfeld volume ratio features.
-            vw (torch.Tensor): Per-atom van-der-Waals (VW) features.
-            q (torch.Tensor): Per-atom charges (present for API compatibility; not used here).
-            e_source (torch.Tensor): Source atom indices for each edge.
-            e_target (torch.Tensor): Target atom indices for each edge.
-
-        Returns:
-            torch.Tensor: Per-edge message tensor where each row is the concatenation
-            [h0_source, h0_target, h_source, h_target, (h_all dot rbf flattened), rbf, param_all]
-            with param_all = [hfvr_source, hfvr_target, vw_source, vw_target]; one row per edge.
-        """
+        """Build embedding, radial and Hirshfeld edge features; the ``q`` argument is not used."""
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -1614,11 +1584,7 @@ class InducedDipoleModel:
         return self
 
     def compile_model(self):
-        """
-        Enable dynamic-shape compilation for the internal model and replace it with the compiled version.
-
-        This toggles PyTorch Dynamo settings required for dynamic shapes and compiles self.model with dynamic=True so subsequent calls use the compiled graph.
-        """
+        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -1650,11 +1616,7 @@ class InducedDipoleModel:
         # torch.manual_seed(42)
 
     def cleanup(self):
-        """
-        Tear down the distributed process group for the current process.
-
-        This call destroys the active PyTorch distributed process group, releasing associated resources.
-        """
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
@@ -1679,12 +1641,7 @@ class InducedDipoleModel:
         return batches
 
     def example_input(self):
-        """
-        Create a minimal water molecule and return a single-batch model input.
-
-        Returns:
-            A batched input suitable for the model's forward/prediction routines containing one water molecule.
-        """
+        """Return a one-item list containing an unlabeled water graph batch."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -2032,20 +1989,11 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
-        """
-        Evaluate the model over a dataloader on a single process and compute aggregated loss and mean absolute errors.
+        """Return summed batch loss and three componentwise MAEs without gradients.
 
-        Parameters:
-            rank: Process rank (unused for numeric computations, kept for API compatibility).
-            dataloader: Iterable of batches to evaluate. Each batch must move to `rank_device` and contain target tensors `charges`, `dipoles`, and `quadrupoles`.
-            criterion: Loss function (unused by this routine; included for API compatibility).
-            rank_device: torch.device used for moving data and accumulating metrics.
-
-        Returns:
-            total_loss (float): Sum of per-batch losses where each batch loss is the sum of mean-squared errors for charges, dipoles, and quadrupoles.
-            charge_mae (float): Mean absolute error per atomic charge.
-            dipole_mae (float): Mean absolute error per dipole component.
-            qpole_mae (float): Mean absolute error per quadrupole component (each quadrupole has 9 components).
+        The loss sums mean squared charge, dipole and quadrupole errors per
+        batch. MAEs divide absolute errors by the atom count times 1, 3 and 9,
+        respectively. ``criterion`` does not change these calculations.
         """
         self.model.eval()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -2723,19 +2671,11 @@ units angstrom
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
-        """
-        Convert a list of QCEL molecules into batched inputs, run the model, and return per-molecule multipole predictions.
+        """Predict multipoles on QCElemental graphs with full edge indices.
 
-        Parameters:
-            mols (Iterable): Iterable of QCEL molecule objects to predict.
-            batch_size (int): Number of molecules to process per model forward pass.
-
-        Returns:
-            List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]: A list with one tuple per input molecule. Each tuple contains (charges, dipoles, qpoles, hlist) where:
-                - charges: per-atom charge tensor for the molecule,
-                - dipoles: per-atom dipole tensor (3-vector per atom),
-                - qpoles: per-atom quadrupole tensor,
-                - hlist: per-atom hidden-state tensor(s) produced by the model.
+        Return one tuple per molecule: charges, dipoles including induction,
+        quadrupoles and hidden states. Batches contain two molecules by
+        default. This path does not populate precomputed Hirshfeld properties.
         """
         output = []
         mol_data = []
@@ -2762,15 +2702,10 @@ units angstrom
 
     @torch.inference_mode()
     def predict_qcel_mols_dimer(self, mols, batch_size=2):
-        """
-        Create predictions for each input dimer and its two constituent monomers.
+        """Predict whole dimers and their first two fragments independently.
 
-        Parameters:
-            mols (list): List of QCEngine/QCEngine-like dimer molecule objects.
-            batch_size (int): Batch size used when running predictions.
-
-        Returns:
-            tuple: (dimer_output, monA_output, monB_output) where each element is a list of per-molecule prediction tuples (charges, dipoles, quadrupoles, hlist) produced by predict_qcel_mols.
+        Returns three lists in order: dimer, isolated A, isolated B. Each uses
+        the per-molecule tensor layout of :meth:`predict_qcel_mols`.
         """
         monA = [mol.get_fragment([0]) for mol in mols]
         monB = [mol.get_fragment([1]) for mol in mols]
@@ -2780,18 +2715,11 @@ units angstrom
         return dimer_output, monA_output, monB_output
 
     def predict_elst_ind_dimer(self, mols, batch_size=2):
-        """
-        Compute electrostatic and induction energies for molecular dimers.
+        """Compare electrostatics from isolated and whole-dimer predictions.
 
-        Parameters:
-            mols (list): List of QCEngine/QCElemental molecule objects representing dimers.
-            batch_size (int): Number of molecules to process per prediction batch.
-
-        Returns:
-            tuple: Three lists (E_elst, E_elst_dimer, E_induction)
-                - E_elst: Electrostatic interaction energies computed from isolated monomer multipoles.
-                - E_elst_dimer: Electrostatic interaction energies computed from multipoles obtained for the full dimer.
-                - E_induction: Induction energies computed as E_elst_dimer - E_elst for each dimer.
+        Returns three lists in kcal/mol: isolated-monomer electrostatics,
+        dimer-derived electrostatics, and the second minus the first. This
+        difference is an induction estimate, not an AP-Net2 readout.
         """
         E_elst, E_elst_dimer, E_induction = [], [], []
         dimer, monA, monB = self.predict_qcel_mols_dimer(

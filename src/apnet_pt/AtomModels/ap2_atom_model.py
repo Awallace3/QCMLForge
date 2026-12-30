@@ -985,6 +985,12 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Return summed batch loss and three componentwise MAEs without gradients.
+
+        The loss sums mean squared charge, dipole and quadrupole errors per
+        batch. MAEs divide absolute errors by the atom count times 1, 3 and 9,
+        respectively. ``criterion`` does not change these calculations.
+        """
         self.model.eval()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)

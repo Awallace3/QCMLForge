@@ -53,18 +53,10 @@ from .apnet2_parity import (
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
-    """
-    Compute an inverse-time decayed learning rate.
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
 
-    Parameters:
-        step (int or float): Current training step or epoch.
-        initial_lr (float): Initial learning rate before decay.
-        decay_steps (int or float): Normalization factor for the step (controls decay speed).
-        decay_rate (float): Multiplicative decay factor.
-        staircase (bool): If True, use discrete (staircase) decay by applying floor to step/decay_steps.
-
-    Returns:
-        (float): The learning rate after applying inverse time decay.
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
     """
     p = step / decay_steps
     if staircase:
@@ -73,6 +65,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
         super().__init__(
             optimizer,
@@ -89,6 +82,7 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
@@ -114,11 +108,13 @@ def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=Fa
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -126,9 +122,7 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
         super(Envelope, self).__init__()
@@ -140,7 +134,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
-        # Envelope function divided by r
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -152,9 +146,7 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         super(DistanceLayer, self).__init__()
@@ -169,7 +161,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
-        # scale to range [0, 1]
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -388,6 +384,11 @@ class APNet2_MPNN(nn.Module):
         return E_elst
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -1023,7 +1024,7 @@ class APNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
-        """Evaluate stored batches in evaluation mode without collecting or returning outputs."""
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1031,7 +1032,7 @@ class APNet2Model:
         return
 
     def compile_model(self):
-        """Replace the pair network with its compiled version in place."""
+        """Replace the harness network with a compiled PyTorch module in place."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1815,17 +1816,7 @@ class APNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """
-        Create a single-batch example input for the model from a QCEngine/QCElemental molecule.
-
-        Parameters:
-            mol (qcel.models.Molecule | None): Molecule to build the example from. If None, a small default water-like dimer is used.
-            r_cut (float): Short-range cutoff distance (angstrom) used when assembling pairwise inputs.
-            r_cut_im (float): Intramonomer cutoff distance (angstrom) used for internal-distance encodings.
-
-        Returns:
-            A collated batch object formatted for the APNet2 model's evaluation/prediction methods, containing atom features, coordinates, and pairwise assembly for the specified cutoffs.
-        """
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1

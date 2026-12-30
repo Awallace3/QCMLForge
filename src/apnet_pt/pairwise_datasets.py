@@ -34,10 +34,12 @@ APNET2_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9})
 
 
 def spec_type_uses_split_files(spec_type):
+    """Test whether this specification uses distinct raw files for training and evaluation."""
     return spec_type in APNET2_SPLIT_SPEC_TYPES
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
+    """Recognize a two-item molecule collection whose first item is a list as presplit input."""
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -162,6 +164,7 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def apnet2_collate_update_prebatched(batch):
+    """Return only the first already-batched record; set the outer batch size to one."""
     return batch[0]
 
 
@@ -380,6 +383,7 @@ def apnet2_collate_update_no_target_monomer_indices(batch):
 
 
 def apnet3_collate_update_prebatched(batch):
+    """Return only the first already-batched record; set the outer batch size to one."""
     return batch[0]
 
 
@@ -693,6 +697,7 @@ class apnet2_module_dataset(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular inputs."""
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -879,6 +884,7 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def reprocess_file_names(self):
@@ -929,12 +935,7 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs and natural-sorts the whole store; on
-        the 93,750-shard production store over NFS that is seconds per call,
-        and PyG reads this property on every ``processed_paths`` access.
-        """
+        """Cache the shard filename list until the store key changes or processing invalidates it."""
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -985,12 +986,7 @@ class apnet2_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:
@@ -1293,7 +1289,7 @@ class apnet2_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Method for retrieving data when in_memory=True"""
+        """Read a cached record by index, resolving shard and within-shard offsets for prebatched data."""
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects
@@ -1487,12 +1483,7 @@ class apnet3_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs and natural-sorts the whole store; on
-        the 93,750-shard production store over NFS that is seconds per call,
-        and PyG reads this property on every ``processed_paths`` access.
-        """
+        """Cache the shard filename list until the store key changes or processing invalidates it."""
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -1540,12 +1531,7 @@ class apnet3_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:

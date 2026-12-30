@@ -583,6 +583,7 @@ class APNet2_dAPNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -729,16 +730,7 @@ class APNet2_dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint to
-        metadata : dict, optional
-            Additional metadata to include
-        """
+        """Write the harness checkpoint with optional metadata and print the destination path."""
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
@@ -1808,6 +1800,7 @@ class dAPNet2Model:
         return
 
     def compile_model(self):
+        """Replace the harness network with a compiled PyTorch module in place."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1930,16 +1923,7 @@ class dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint to
-        metadata : dict, optional
-            Additional metadata to include
-        """
+        """Write the harness checkpoint with optional metadata and print the destination path."""
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")

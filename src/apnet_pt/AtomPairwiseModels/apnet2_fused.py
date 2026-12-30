@@ -51,6 +51,11 @@ from .apnet2_parity import (
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
+
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
+    """
     p = step / decay_steps
     if staircase:
         p = np.floor(p)
@@ -58,6 +63,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
         super().__init__(
             optimizer,
@@ -74,16 +80,19 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -91,9 +100,7 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
         super(Envelope, self).__init__()
@@ -105,7 +112,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
-        # Envelope function divided by r
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -117,9 +124,7 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         super(DistanceLayer, self).__init__()
@@ -134,7 +139,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
-        # scale to range [0, 1]
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -142,6 +151,7 @@ class DistanceLayer(nn.Module):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
     return model.module if isinstance(model, DDP) else model
 
 
@@ -267,7 +277,7 @@ class APNet2_AM_MPNN(nn.Module):
                 module.apply(initialize_tensorflow_defaults)
 
     def get_config(self) -> dict:
-        """Return all hyperparameters required to reconstruct this model."""
+        """Return network dimensions, cutoffs, electrostatic settings and initialization mode."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -306,6 +316,12 @@ class APNet2_AM_MPNN(nn.Module):
         dR_ang,
         dR_xyz_ang,
     ):
+        """Evaluate one multipole energy in kcal/mol per supplied A–B edge.
+
+        Distances and B-minus-A displacements are in ångströms. Atomic moments
+        are in atomic units. The model scales both quadrupoles and optionally
+        includes dipole–quadrupole and quadrupole–quadrupole interactions.
+        """
         dR = dR_ang / constants.au2ang
         dR_xyz = dR_xyz_ang / constants.au2ang
         oodR = 1.0 / dR
@@ -363,6 +379,11 @@ class APNet2_AM_MPNN(nn.Module):
         return E_elst
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -389,6 +410,7 @@ class APNet2_AM_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -398,6 +420,7 @@ class APNet2_AM_MPNN(nn.Module):
         return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -964,6 +987,7 @@ class APNet2_AM_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored batches through the network in evaluation mode without collecting predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -971,11 +995,7 @@ class APNet2_AM_Model:
         return
 
     def compile_model(self):
-        """
-        Compile the model for optimized execution with dynamic shape support and move it to the configured device.
-
-        This enables PyTorch Dynamo's dynamic-shape configuration, compiles the model using torch.compile(dynamic=True), and ensures the model is placed on self.device.
-        """
+        """Move the model to the harness device and compile it with dynamic shapes enabled."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -985,15 +1005,7 @@ class APNet2_AM_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Set every learnable parameter of the model to the given constant value.
-
-        Parameters:
-            value (float): Scalar to assign to all model parameters.
-
-        Notes:
-            Performs one forward pass on an example input to ensure lazy-initialized parameters are created before assignment.
-        """
+        """Run an example to initialize lazy layers, then fill model parameters in place."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -1060,6 +1072,7 @@ class APNet2_AM_Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -1338,6 +1351,7 @@ class APNet2_AM_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -2195,11 +2209,7 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """
-        Freeze all model parameters except the AP2 model readout layers named with suffixes 'elst', 'exch', 'indu', or 'disp'.
-
-        This sets requires_grad = False for every parameter not belonging to a readout layer whose top-level module name ends with one of the listed suffixes, and sets requires_grad = True for parameters in those readout layers.
-        """
+        """Enable gradients only for readouts in top-level elst, exch, indu and disp blocks."""
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
             if "readout" in name and term[-4:] in ["elst", "exch", "indu", "disp"]:
@@ -2209,11 +2219,7 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """
-        Enable gradient updates for all parameters of the AP2 model.
-
-        Sets `requires_grad = True` on every parameter in `self.model`, allowing all layers to be trained.
-        """
+        """Enable gradients on every model parameter, including previously frozen submodules."""
         for name, param in self.model.named_parameters():
             param.requires_grad = True
         return

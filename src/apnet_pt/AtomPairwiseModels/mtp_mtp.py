@@ -124,7 +124,7 @@ class DimerProp(nn.Module):
         return
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
@@ -967,7 +967,7 @@ class AtomTypeParamNN(nn.Module):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
@@ -3158,6 +3158,7 @@ class AM_DimerParam_Model:
         return
 
     def compile_model(self):
+        """Move the model to the harness device and compile it with dynamic shapes enabled."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -3167,9 +3168,7 @@ class AM_DimerParam_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Sets the weights of the model to a constant value for debugging.
-        """
+        """Run an example to initialize lazy layers, then fill model parameters in place."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -4276,6 +4275,7 @@ class AtomTypeParamModel:
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
+        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -4283,15 +4283,31 @@ class AtomTypeParamModel:
         return
 
     def setup(self, rank, world_size):
+        """Initialize a local Gloo process group using port 12355."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
         # torch.manual_seed(42)
 
     def cleanup(self):
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
+        """Take one optimizer step per labeled batch and collect signed errors.
+
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
+
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.train()

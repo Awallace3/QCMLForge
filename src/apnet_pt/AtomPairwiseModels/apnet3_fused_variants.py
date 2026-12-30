@@ -54,19 +54,10 @@ from .mtp_mtp import AtomTypeParamNN, DimerProp, AtomTypeParamModel
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
-    """
-    Compute an inverse-time learning-rate scaling factor.
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
 
-    Parameters:
-        step (float): Current step or epoch number.
-        initial_lr (float): Base learning rate before decay.
-        decay_steps (float): Normalization factor for the step (controls decay speed).
-        decay_rate (float): Decay coefficient controlling how quickly the learning rate decreases.
-        staircase (bool): If True, use floor(step / decay_steps) so the decay is applied in discrete intervals.
-
-    Returns:
-        float: The scaled learning rate computed as initial_lr / (1 + decay_rate * p), where
-        p = step / decay_steps (or floor(step / decay_steps) when `staircase` is True).
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
     """
     p = step / decay_steps
     if staircase:
@@ -75,6 +66,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
         """
         Create a learning-rate scheduler that applies inverse-time decay to the optimizer.
@@ -104,23 +96,13 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
-    """
-    Compute a multiplicative learning-rate factor that decays exponentially with epoch and is floored by a minimum learning rate.
-
-    Parameters:
-        epoch (int): Current epoch index used to compute decay exponent.
-        decay_factor (float): Per-epoch multiplicative decay (e.g., 0.9 for 10% decay per epoch).
-        initial_lr (float): Reference learning rate before decay.
-        min_lr (float): Minimum allowed learning rate; the decayed value will not fall below this.
-
-    Returns:
-        float: The factor (in (0, 1]) to multiply `initial_lr` by; equals max(initial_lr * decay_factor**epoch, min_lr) divided by `initial_lr`.
-    """
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
         """
         Create an AsymptoticDecayLR scheduler that decays each base learning rate asymptotically.
@@ -134,13 +116,7 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
-        """
-        Compute the learning rates using asymptotic decay based on the current epoch.
-
-        Returns:
-            list[float]: Learning rates for each parameter group, computed as
-            base_lr / (1 + last_epoch / decay_coefficient).
-        """
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -148,9 +124,7 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
         """
@@ -169,16 +143,7 @@ class Envelope(nn.Module):
 
     def forward(self, inputs):
         # Envelope function divided by r
-        """
-        Compute a smooth cutoff envelope divided by r for normalized distances.
-
-        Parameters:
-            inputs (torch.Tensor): Elementwise distances scaled so that 1.0 corresponds to the cutoff; may be any shape.
-
-        Returns:
-            torch.Tensor: Envelope values with the same shape as `inputs`: for elements < 1 the value is
-            1/inputs + a * inputs^(p-1) + b * inputs^p + c * inputs^(p+1), and for elements >= 1 the value is 0.
-        """
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -190,9 +155,7 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         """
@@ -220,14 +183,10 @@ class DistanceLayer(nn.Module):
 
     def forward(self, inputs):
         # scale to range [0, 1]
-        """
-        Compute enveloped sinusoidal radial-basis embeddings for interatomic distances.
+        """Append a radial feature axis to the input distance tensor.
 
-        Parameters:
-            inputs (torch.Tensor): Distances (same units as the layer's cutoff) with arbitrary shape.
-
-        Returns:
-            torch.Tensor: Radial-basis embeddings with shape inputs.shape + (num_radial,), equal to envelope(inputs/r_cut) * sin(frequencies * (inputs/r_cut)). The envelope is zero for distances greater than or equal to the cutoff, so embeddings are zero there.
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
         """
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
@@ -236,12 +195,7 @@ class DistanceLayer(nn.Module):
 
 
 def unwrap_model(model):
-    """
-    Retrieve the underlying nn.Module when a model is wrapped in DistributedDataParallel.
-
-    Returns:
-        nn.Module: The unwrapped module if `model` is a DDP wrapper, otherwise `model` itself.
-    """
+    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
     return model.module if isinstance(model, DDP) else model
 
 
@@ -376,20 +330,10 @@ class APNet3_AtomType_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
-        """
-        Construct per-edge invariant message vectors by combining node states and radial basis features.
+        """Concatenate endpoint embeddings, radial products and radial features.
 
-        Parameters:
-            h0 (Tensor): Initial node embeddings with shape [N, n_embed].
-            h (Tensor): Current node embeddings with shape [N, n_embed].
-            rbf (Tensor): Radial basis features for edges with shape [E, n_rbf].
-            e_source (LongTensor): Source node indices for each edge with shape [E].
-            e_target (LongTensor): Target node indices for each edge with shape [E].
-
-        Returns:
-            Tensor: Per-edge message tensor with shape [E, n_embed*4*n_rbf + n_embed*4 + n_rbf]. Each row is the concatenation of
-            [h0_source, h0_target, h_source, h_target, projections_of_these_on_rbf (flattened), rbf].
-            If E == 0, returns a zero-sized tensor with shape [0, n_embed*4*n_rbf + n_embed*4 + n_rbf].
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
         """
         nedge = e_source.numel()
         if nedge == 0:
@@ -417,22 +361,7 @@ class APNet3_AtomType_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
-        """
-        Builds per-edge pair feature vectors by gathering source and target node features, per-node scalars, and edge radial-basis features.
-
-        Parameters:
-            hA (Tensor): Node feature tensor for monomer A with shape [n_nodes_A, n_h].
-            hB (Tensor): Node feature tensor for monomer B with shape [n_nodes_B, n_h].
-            qA (Tensor): Per-node scalar/vector features for monomer A with shape [n_nodes_A, ...].
-            qB (Tensor): Per-node scalar/vector features for monomer B with shape [n_nodes_B, ...].
-            rbf (Tensor): Edge radial-basis features with shape [n_edges, n_rbf].
-            e_source (LongTensor): Source node indices for each edge (length n_edges).
-            e_target (LongTensor): Target node indices for each edge (length n_edges).
-
-        Returns:
-            Tensor: Concatenated edge features with shape [n_edges, n_h + n_h + qA_dim + qB_dim + n_rbf],
-            formed as [hA[source], hB[target], qA[source], qB[target], rbf] for each edge.
-        """
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -444,22 +373,10 @@ class APNet3_AtomType_MPNN(nn.Module):
     def get_pair_params(
         self, hA, hB, qA, qB, hfvrA, hfvrB, vwA, vwB, rbf, e_source, e_target
     ):
-        """
-        Construct per-edge pair features by selecting source and target atom descriptors and concatenating them with radial-basis features.
+        """Gather endpoint features and charges for each intermolecular pair.
 
-        Parameters:
-            e_source: LongTensor of source atom indices for each edge; used to index into per-atom tensors.
-            e_target: LongTensor of target atom indices for each edge; used to index into per-atom tensors.
-            hfvrA, hfvrB, vwA, vwB: Per-atom property tensors that are included only when `self.use_atom_props` is True.
-
-        Returns:
-            A tensor of per-edge concatenated features with shape [num_edges, F], where each row contains:
-            - source atom embedding,
-            - target atom embedding,
-            - source charge,
-            - target charge,
-            - optional per-atom properties (hfvr and vw) for source and target when `use_atom_props` is True,
-            - the radial-basis features `rbf`.
+        With ``use_atom_props`` enabled, append both volume ratios and then
+        both valence widths. Radial basis channels come last in either case.
         """
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
@@ -491,19 +408,7 @@ class APNet3_AtomType_MPNN(nn.Module):
             return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
-        """
-        Compute pairwise displacement vectors and their Euclidean distances for edges defined by index tensors.
-
-        Parameters:
-            RA (Tensor): Coordinates of atoms in set A with shape [nA, 3].
-            RB (Tensor): Coordinates of atoms in set B with shape [nB, 3].
-            e_source (LongTensor): 1-D tensor of source atom indices (into RA) for each edge with shape [E].
-            e_target (LongTensor): 1-D tensor of target atom indices (into RB) for each edge with shape [E].
-
-        Returns:
-            dR (Tensor): 1-D tensor of Euclidean distances for each edge with shape [E]; distances computed as the L2 norm of the displacement and clamped to be at least 1e-10 before square-rooting to avoid numerical issues.
-            dR_xyz (Tensor): Tensor of displacement vectors RB[e_target] - RA[e_source] with shape [E, 3].
-        """
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -514,16 +419,7 @@ class APNet3_AtomType_MPNN(nn.Module):
 
     # @torch.compile
     def readouts(self, H):
-        """
-        Compute component-wise readout predictions from per-node feature representations.
-
-        Parameters:
-            H: Node feature tensor used as input to the component readout heads.
-
-        Returns:
-            Tensor of concatenated component predictions with the four components ordered as
-            electrostatics, exchange, induction, and dispersion concatenated along feature axis (dim=1).
-        """
+        """Concatenate electrostatics, exchange, induction and dispersion predictions columnwise."""
         return torch.cat(
             [
                 self.readout_layer_elst(H),
@@ -1191,11 +1087,7 @@ class APNet3_AtomType_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
-        """
-        Run the model in evaluation mode over the configured dataset, performing a forward pass for each batch.
-
-        This method sets the model to eval() and iterates through self.dataset, moving each batch to self.device and calling the model. The forward outputs from each batch are not returned or stored by this method.
-        """
+        """Run stored batches through the network in evaluation mode without collecting predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1203,12 +1095,7 @@ class APNet3_AtomType_Model:
         return
 
     def compile_model(self):
-        """
-        Move the model to the configured device and enable TorchDynamo/TorchCompile optimizations.
-
-        This sets a few TorchDynamo configuration flags for dynamic shapes and output-shape capture, then replaces `self.model` with a compiled, dynamically-traced version suitable for runtime acceleration.
-
-        """
+        """Move the model to the harness device and compile it with dynamic shapes enabled."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1218,19 +1105,7 @@ class APNet3_AtomType_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Set every learnable parameter of the wrapped model to a constant value.
-
-        This runs a single example batch through the model to ensure any lazy parameters
-        are created and moved to the configured device, then assigns `value` to all
-        model weights. Intended for debugging and deterministic behavior.
-
-        Parameters:
-            value (float): Constant value to assign to all learnable parameters.
-
-        Returns:
-            None
-        """
+        """Run an example to initialize lazy layers, then fill model parameters in place."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -1276,14 +1151,10 @@ class APNet3_AtomType_Model:
         return self
 
     def load_ap2_pretrained_weights(self, ap2_model_path):
-        """
-        Load weights from an AP2 checkpoint into the current AP3 model, copying parameters for matching shared layers.
+        """Copy matching shared layers from a trusted AP-Net2 checkpoint and return self.
 
-        Parameters:
-            ap2_model_path (str): Path to the AP2 checkpoint file containing a 'model_state_dict'.
-
-        Returns:
-            self: The current instance with the AP3 model's state updated with any matching AP2 parameters.
+        Keys are matched after removing compile prefixes. Matching names must
+        have compatible shapes. Unmatched destination parameters are retained.
         """
         print(f"Loading AP2 pretrained weights from {ap2_model_path}")
         checkpoint = torch.load(
@@ -1354,15 +1225,7 @@ class APNet3_AtomType_Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
-        """
-        Enable or disable returning internal hidden-state tensors from the wrapped model.
-
-        Parameters:
-            value (bool): If `True`, the model will include internal hidden-state tensors in its outputs; if `False`, hidden states will be omitted.
-
-        Returns:
-            self: The object instance, allowing method chaining.
-        """
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -1599,42 +1462,22 @@ class APNet3_AtomType_Model:
         return_pairs=False,
         return_classical_pairs=False,
     ):
-        """
-        Compute model predictions for a list of QCElemental dimer objects and optionally return pairwise or hidden-state details.
+        """Evaluate QCElemental dimers using the model cutoffs unless overridden.
 
-        Parameters:
-            mols (Sequence): Iterable of QCElemental dimer objects to predict.
-            batch_size (int): Number of dimers to process per model batch.
-            r_cut (float | None): Intermolecular distance cutoff to use; defaults to self.model.r_cut when None.
-            r_cut_im (float | None): Intramolecular distance cutoff to use; defaults to self.model.r_cut_im when None.
-            verbose (bool): If True, print progress messages about skipped invalid dimers and batch progress.
-            return_pairs (bool): If True, also return pairwise short-range energy decompositions for each dimer.
-            return_classical_pairs (bool): If True, return per-dimer classical pairwise electrostatic and induction energies. Incompatible with return_pairs.
+        ``r_cut`` and ``r_cut_im`` are in ångströms. ``batch_size`` counts
+        dimers and defaults to one. ``verbose`` reports skipped graphs and
+        progress. Use only one pair flag at a time.
 
-        Returns:
-            If the model is configured to return hidden states:
-                tuple:
-                    predictions (ndarray): Array of shape (N, 4) with four-component dimer energies for each input dimer.
-                    h_ABs (list): Per-batch tensors of hidden-state matrices for A->B pairs.
-                    h_BAs (list): Per-batch tensors of hidden-state matrices for B->A pairs.
-                    cutoffs (list): Per-batch cutoff tensors used by the model.
-                    dimer_inds (list): Per-batch dimer index tensors.
-                    ndimers (list): Per-batch tensors with the number of atoms in monomer A for each dimer.
-            Else if return_pairs is True:
-                tuple:
-                    predictions (ndarray): Array of shape (N, 4) with four-component dimer energies.
-                    pairwise_energies (list): List of per-dimer arrays containing pairwise short-range energy contributions.
-            Else if return_classical_pairs is True:
-                tuple:
-                    predictions (ndarray): Array of shape (N, 4) with four-component dimer energies.
-                    pairwise_elst_energies (list): List of per-dimer arrays of pairwise electrostatic energies.
-                    pairwise_ind_energies (list): List of per-dimer arrays of pairwise induction energies.
-            Else:
-                predictions (ndarray): Array of shape (N, 4) with four-component dimer energies.
-
-        Notes:
-            - Invalid dimers detected during preprocessing are skipped and their prediction rows are filled with NaNs.
-            - The function moves the internal dimer property model to the configured device before inference.
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` energies in kcal/mol: electrostatics, exchange,
+            induction, dispersion. ``return_pairs`` appends a list of component
+            arrays; ``return_classical_pairs`` instead appends two lists for
+            electrostatics and induction. Hidden-state mode takes precedence
+            and appends lists of AB and BA features, distance factors, dimer
+            indices and counts per batch. Supply valid dimers: an entirely
+            rejected batch still reaches the collator.
         """
         assert not (return_classical_pairs and return_pairs), (
             "return_classical_pairs and return_pairs are not compatible"
@@ -1761,17 +1604,7 @@ class APNet3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """
-        Construct a sample batched input for the model from a QCElemental Molecule or a default dimer.
-
-        Parameters:
-            mol (qcel.models.Molecule | None): Molecule to convert into a fused batch. If `None`, a small default dimer example is used.
-            r_cut (float): Inter-monomer distance cutoff (angstrom).
-            r_cut_im (float): Intra-monomer distance cutoff (angstrom).
-
-        Returns:
-            A processed batch (the same structure produced by `_qcel_example_input`) containing a single example ready for model prediction or training.
-        """
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -2853,11 +2686,7 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """
-        Freeze model parameters except the AP2 readout layers.
-
-        Sets each parameter's `requires_grad` to False except for parameters belonging to readout modules whose top-level term ends with `elst`, `exch`, `indu`, or `disp`, which are left with `requires_grad = True`.
-        """
+        """Enable gradients only for readouts in top-level elst, exch, indu and disp blocks."""
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
             if "readout" in name and term[-4:] in ["elst", "exch", "indu", "disp"]:
@@ -2867,9 +2696,7 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """
-        Unfreeze all model parameters for AP3 model
-        """
+        """Enable gradients on every model parameter, including previously frozen submodules."""
         for name, param in self.model.named_parameters():
             param.requires_grad = True
         return

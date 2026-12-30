@@ -73,6 +73,11 @@ def _omitted_metrics(harness) -> tuple[str, ...]:
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
+
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
+    """
     p = step / decay_steps
     if staircase:
         p = np.floor(p)
@@ -80,6 +85,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
         super().__init__(
             optimizer,
@@ -96,12 +102,18 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=False):
-    """Compute component MSE and optionally add a total-energy MSE term."""
+    """Return component loss and signed residuals for aligned ``(B, 4)`` tensors.
+
+    The default loss averages squared errors over dimers and components.
+    ``loss_fn`` replaces that term only. ``include_total_mse`` adds the
+    mean squared difference of row sums, with no extra normalization.
+    """
     comp_errors = preds - labels
     batch_loss = (
         torch.mean(torch.square(comp_errors))
@@ -116,11 +128,13 @@ def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=Fa
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -188,9 +202,7 @@ def build_exponential_decay_scheduler(
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
         super(Envelope, self).__init__()
@@ -202,7 +214,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
-        # Envelope function divided by r
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -214,9 +226,7 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         super(DistanceLayer, self).__init__()
@@ -231,7 +241,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
-        # scale to range [0, 1]
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -239,6 +253,7 @@ class DistanceLayer(nn.Module):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
     return model.module if isinstance(model, DDP) else model
 
 
@@ -417,12 +432,17 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -449,6 +469,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -460,6 +481,11 @@ class APNet3D3_AtomType_MPNN(nn.Module):
     def get_pair_params(
         self, hA, hB, qA, qB, hfvrA, hfvrB, vwA, vwB, rbf, e_source, e_target
     ):
+        """Gather endpoint features and charges for each intermolecular pair.
+
+        With ``use_atom_props`` enabled, append both volume ratios and then
+        both valence widths. Radial basis channels come last in either case.
+        """
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -490,6 +516,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
             return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -1347,6 +1374,7 @@ class APNet3D3_AtomType_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored batches through the network in evaluation mode without collecting predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1475,7 +1503,7 @@ class APNet3D3_AtomType_Model:
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
@@ -1494,9 +1522,7 @@ class APNet3D3_AtomType_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Sets the weights of the model to a constant value for debugging.
-        """
+        """Run an example to initialize lazy layers, then fill model parameters in place."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -1572,14 +1598,17 @@ class APNet3D3_AtomType_Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-        """
+        """Write the harness checkpoint with optional metadata and print the destination path."""
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
 
     def load_ap2_pretrained_weights(self, ap2_model_path):
+        """Copy matching shared layers from a trusted AP-Net2 checkpoint and return self.
+
+        Keys are matched after removing compile prefixes. Matching names must
+        have compatible shapes. Unmatched destination parameters are retained.
+        """
         print(f"Loading AP2 pretrained weights from {ap2_model_path}")
         checkpoint = torch.load(
             ap2_model_path, map_location=self.device, weights_only=False
@@ -1637,6 +1666,7 @@ class APNet3D3_AtomType_Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -2406,6 +2436,7 @@ class APNet3D3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1

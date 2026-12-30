@@ -60,6 +60,11 @@ from .mtp_mtp import (
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
+
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
+    """
     p = step / decay_steps
     if staircase:
         p = np.floor(p)
@@ -67,6 +72,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
         super().__init__(
             optimizer,
@@ -83,16 +89,19 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -100,9 +109,7 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
         super(Envelope, self).__init__()
@@ -114,7 +121,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
-        # Envelope function divided by r
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -126,9 +133,7 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         super(DistanceLayer, self).__init__()
@@ -143,7 +148,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
-        # scale to range [0, 1]
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -331,6 +340,11 @@ class APNet3_AtomType_MPNN(nn.Module):
         )
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -357,22 +371,7 @@ class APNet3_AtomType_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
-        """
-        Build per-edge feature vectors by gathering source/target atom features and concatenating them with per-atom properties and edge radial-basis features.
-
-        Parameters:
-            hA (Tensor): Atom feature matrix for set A with shape (nA, d_h).
-            hB (Tensor): Atom feature matrix for set B with shape (nB, d_h).
-            qA (Tensor): Per-atom property tensor for set A with shape (nA, d_q).
-            qB (Tensor): Per-atom property tensor for set B with shape (nB, d_q).
-            rbf (Tensor): Per-edge radial-basis features with shape (n_edges, d_rbf).
-            e_source (LongTensor): Indices of source atoms into A for each edge with shape (n_edges,).
-            e_target (LongTensor): Indices of target atoms into B for each edge with shape (n_edges,).
-
-        Returns:
-            Tensor: Per-edge feature tensor with shape (n_edges, d_h + d_h + d_q + d_q + d_rbf) formed by concatenating
-            [hA[source], hB[target], qA[source], qB[target], rbf] along the last dimension.
-        """
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -384,25 +383,10 @@ class APNet3_AtomType_MPNN(nn.Module):
     def get_pair_params(
         self, hA, hB, qA, qB, hfvrA, hfvrB, vwA, vwB, rbf, e_source, e_target
     ):
-        """
-        Construct per-edge feature vectors by gathering source and target atom features and concatenating them with radial-basis encodings and, optionally, additional atom properties.
+        """Gather endpoint features and charges for each intermolecular pair.
 
-        Parameters:
-            hA (Tensor): Per-atom hidden states for set A.
-            hB (Tensor): Per-atom hidden states for set B.
-            qA (Tensor): Per-atom multipole/charge features for set A.
-            qB (Tensor): Per-atom multipole/charge features for set B.
-            hfvrA (Tensor): Per-atom fluctuating-valence (or other atomic) properties for set A; used only if `self.use_atom_props` is True.
-            hfvrB (Tensor): Per-atom fluctuating-valence properties for set B; used only if `self.use_atom_props` is True.
-            vwA (Tensor): Per-atom additional scalar/vector properties for set A; used only if `self.use_atom_props` is True.
-            vwB (Tensor): Per-atom additional scalar/vector properties for set B; used only if `self.use_atom_props` is True.
-            rbf (Tensor): Radial-basis function encodings for each edge (shape aligned to edges).
-            e_source (LongTensor): 1D index tensor mapping each edge to its source atom index in A.
-            e_target (LongTensor): 1D index tensor mapping each edge to its target atom index in B.
-
-        Returns:
-            Tensor: Per-edge feature tensor with shape (num_edges, F) where each row is the concatenation of:
-                hA[source], hB[target], qA[source], qB[target], (hfvrA[source], hfvrB[target], vwA[source], vwB[target] if `self.use_atom_props`), and rbf.
+        With ``use_atom_props`` enabled, append both volume ratios and then
+        both valence widths. Radial basis channels come last in either case.
         """
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
@@ -434,6 +418,7 @@ class APNet3_AtomType_MPNN(nn.Module):
             return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -445,6 +430,7 @@ class APNet3_AtomType_MPNN(nn.Module):
 
     # @torch.compile
     def readouts(self, H):
+        """Concatenate electrostatics, exchange, induction and dispersion predictions columnwise."""
         return torch.cat(
             [
                 self.readout_layer_elst(H),
@@ -1190,6 +1176,7 @@ class APNet3_AtomType_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored batches through the network in evaluation mode without collecting predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1197,6 +1184,7 @@ class APNet3_AtomType_Model:
         return
 
     def compile_model(self):
+        """Move the model to the harness device and compile it with dynamic shapes enabled."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1206,9 +1194,7 @@ class APNet3_AtomType_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Sets the weights of the model to a constant value for debugging.
-        """
+        """Run an example to initialize lazy layers, then fill model parameters in place."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -1316,31 +1302,16 @@ class APNet3_AtomType_Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint to
-        metadata : dict, optional
-            Additional metadata to include
-        """
+        """Write the harness checkpoint with optional metadata and print the destination path."""
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
 
     def load_ap2_pretrained_weights(self, ap2_model_path):
-        """
-        Load matching parameter tensors from an AP2 checkpoint into the current AP3 model instance.
+        """Copy matching shared layers from a trusted AP-Net2 checkpoint and return self.
 
-        This method opens the checkpoint at `ap2_model_path`, strips any `_orig_mod.` prefix from AP2 state-dict keys, and copies parameter tensors whose names match keys in the AP3 model's state dictionary for a predefined set of shared layer name prefixes (embed_layer, distance_layer, distance_layer_im, readout_layer_*, update_layers, directional_layers). After copying, the updated AP3 state is loaded into `self.model`. Matching parameter names that were loaded are printed.
-
-        Parameters:
-            ap2_model_path (str): Filesystem path to the AP2 model checkpoint containing a `model_state_dict`.
-
-        Returns:
-            self: The same model wrapper instance with AP2 parameters merged into the AP3 model where names matched.
+        Keys are matched after removing compile prefixes. Matching names must
+        have compatible shapes. Unmatched destination parameters are retained.
         """
         print(f"Loading AP2 pretrained weights from {ap2_model_path}")
         checkpoint = torch.load(
@@ -1399,6 +1370,7 @@ class APNet3_AtomType_Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -1787,6 +1759,7 @@ class APNet3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -2736,11 +2709,7 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """
-        Freeze all model parameters except readout-layer parameters for elst, exch, indu, and disp.
-
-        Keeps trainable only parameters whose name contains "readout" and whose top-level module name ends with one of: "elst", "exch", "indu", "disp". Sets requires_grad=False for all other parameters.
-        """
+        """Enable gradients only for readouts in top-level elst, exch, indu and disp blocks."""
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
             if "readout" in name and term[-4:] in ["elst", "exch", "indu", "disp"]:
@@ -2750,11 +2719,7 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """
-        Unfreeze all parameters of the wrapped AP3 model so they can be trained.
-
-        Sets requires_grad = True for every parameter in self.model.
-        """
+        """Enable gradients on every model parameter, including previously frozen submodules."""
         for name, param in self.model.named_parameters():
             param.requires_grad = True
         return

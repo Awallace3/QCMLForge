@@ -32,22 +32,24 @@ AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
+    """Test whether this specification uses distinct raw files for training and evaluation."""
     return spec_type in AP2_FUSED_SPLIT_SPEC_TYPES
 
 
 def reads_raw_file(raw_path, split, spec_type):
-    """Whether a split dataset reads `raw_path`; "all" reads every QCA file."""
+    """Accept any raw file for a combined QCA split, otherwise match the split in the filename stem."""
     if spec_type == "qca" and split == "all":
         return True
     return split in Path(raw_path).stem
 
 
 def remaining_rows(max_size, n_loaded):
-    """Rows still to load so that several raw files share one `max_size`."""
+    """Return the nonnegative difference from the row cap, or None for unlimited loading."""
     return None if max_size is None else max(0, max_size - n_loaded)
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
+    """Recognize a two-item molecule collection whose first item is a list as presplit input."""
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -56,6 +58,12 @@ def qcel_inputs_are_split_db(qcel_molecules):
 
 
 def qcel_dimer_to_fused_data(dimer, r_cut=5.0, r_cut_im=8.0, **kwargs):
+    """Convert the first two QCElemental fragments to a fused graph.
+
+    Coordinates are converted to ångströms before calling
+    ``dimer_fused_data``. Pass ``dimer_ind`` as a keyword. Failed
+    element or connectivity validation returns None.
+    """
     return dimer_fused_data(
         RA=dimer.get_fragment(0).geometry * constants.au2ang,
         ZA=dimer.get_fragment(0).atomic_numbers,
@@ -70,6 +78,11 @@ def qcel_dimer_to_fused_data(dimer, r_cut=5.0, r_cut_im=8.0, **kwargs):
 
 
 def assert_molecule_featurization_is_valid(atomic_props, dimer_ind):
+    """Accept isolated single atoms but require incident edges for every atom otherwise.
+
+    A failed check saves the graph to ``invalid_molecule_{dimer_ind}.pt``
+    in the current directory and returns False rather than raising.
+    """
     if len(atomic_props.molecule_ind) == 1:
         return True
 
@@ -180,15 +193,7 @@ def dimer_fused_data(
 
 
 def natural_key(text):
-    """
-    Create a sort key that splits a string into alternating non-numeric and numeric parts, converting numeric parts to integers for natural ordering.
-
-    Parameters:
-        text (str): Input string to be split into components.
-
-    Returns:
-        list: A list of parts where contiguous digit sequences are converted to `int` and all other segments remain `str`, suitable for natural/alphanumeric sorting.
-    """
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
@@ -198,6 +203,12 @@ def natural_key(text):
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -219,6 +230,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -983,6 +1015,7 @@ class ap2_fused_module_dataset(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular inputs."""
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1137,6 +1170,7 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     @property
@@ -1237,17 +1271,7 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """The shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs a directory holding 206k entries and
-        natural-sorts the 93,750 that match: 4.7 s per call against the
-        project NFS mount.  PyG reads this property on every
-        ``processed_paths`` access and ``len()`` read it twice, which put ~14 s
-        into a single length query and ran once per dataset construction --
-        and the model constructs each split twice.  The listing only changes
-        when ``process()`` writes a shard or ``force_reprocess`` flips; the
-        first invalidates the cache explicitly and the second is in the key.
-        """
+        """Cache the shard filename list until the store key changes or processing invalidates it."""
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -1293,12 +1317,7 @@ class ap2_fused_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:
@@ -1607,7 +1626,7 @@ class ap2_fused_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Method for retrieving data when in_memory=True"""
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
 
@@ -1616,6 +1635,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular inputs."""
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1759,6 +1779,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
@@ -1967,6 +1988,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._store_to_lmdb([], stored_idx, processed_raw_cursor)
 
     def len(self):
+        """Read the stored length once from LMDB metadata, returning zero if unavailable."""
         if self._length is not None:
             return self._length
         if self.lmdb_env is None:
