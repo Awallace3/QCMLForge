@@ -1,3 +1,5 @@
+"""Incomplete dictionary-input prototype; the working AP-Net2 implementation is in ``AtomModels.ap2_atom_model``."""
+
 import os
 import torch
 import torch.nn as nn
@@ -13,20 +15,7 @@ max_Z = 118  # largest atomic number
 
 
 def get_distances(RA, RB, e_source, e_target):
-    """
-    Compute pairwise displacement vectors and their Euclidean norms for specified edges.
-    
-    Parameters:
-        RA (torch.Tensor): Source node coordinates with shape (..., 3) or (n_nodes, 3).
-        RB (torch.Tensor): Target node coordinates with shape compatible with RA.
-        e_source (Tensor or LongTensor): Index tensor selecting source positions from RA (shape (n_edges,)).
-        e_target (Tensor or LongTensor): Index tensor selecting target positions from RB (shape (n_edges,)).
-    
-    Returns:
-        tuple:
-            dR (torch.Tensor): 1D tensor of Euclidean distances for each edge (shape (n_edges,)).
-            dR_xyz (torch.Tensor): 2D tensor of displacement vectors RB_target - RA_source for each edge (shape (n_edges, 3)).
-    """
+    """Gather indexed atom pairs and return distances and B-minus-A displacements."""
     RA_source = RA[e_source]
     RB_target = RB[e_target]
 
@@ -36,6 +25,7 @@ def get_distances(RA, RB, e_source, e_target):
     return dR, dR_xyz
 
 def get_messages(h0, h, rbf, e_source, e_target):
+    """Concatenate endpoint features, their flattened radial products and the radial features."""
     nedge = e_source.shape[0]
 
     h0_source = h0[e_source]
@@ -51,6 +41,7 @@ def get_messages(h0, h, rbf, e_source, e_target):
 
 class PyTorchAtomModel(nn.Module):
 
+    """Prototype atomic network with an unfinished message reduction and no fitted readout path."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
         super(PyTorchAtomModel, self).__init__()
 
@@ -88,7 +79,7 @@ class PyTorchAtomModel(nn.Module):
             self.qpole_readout_layers.append(nn.Linear(layer_nodes_readout[-2], 1))
 
     def forward(self, inputs):
-        # Unpack the inputs (assuming inputs is a dictionary as in the TensorFlow code)
+        """Build edge messages from a tensor dictionary; the message loop calls an unavailable reduction."""
         Z = inputs['Z']
         R = inputs['R']
         e_source = inputs['e_source']
@@ -125,7 +116,7 @@ class PyTorchAtomModel(nn.Module):
         return charge, dipole, qpole  # Adjust return values as needed
 
     def get_config(self):
-        # This method is specific to TensorFlow's Keras. In PyTorch, you might manually implement configuration saving/loading.
+        """Unimplemented in this prototype; returns None."""
         pass
 
 if __name__ == "__main__":

@@ -1,3 +1,5 @@
+"""Predict one or more learned scalar parameters per atom from its local environment."""
+
 import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.nn as nn
@@ -35,6 +37,12 @@ max_Z = 118
 
 
 class NoisyConstantEmbedding(nn.Embedding):
+    """Initialize embedding rows with Gaussian noise around a specified mean.
+
+    The mean can be scalar, a one-item sequence or a value per embedding
+    row. Other sequence lengths raise ValueError. The defaults are mean
+    3 and standard deviation 0.01.
+    """
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
@@ -58,6 +66,7 @@ class NoisyConstantEmbedding(nn.Embedding):
 
 
 class AtomTypeParamMPNN(nn.Module):
+    """Refine element-specific parameter guesses using separate message updates for each property."""
     def __init__(
         self,
         n_message=3,
@@ -189,9 +198,12 @@ class AtomTypeParamMPNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Use each h_list to predict a correction to the initial guess, might be
-        overkill for some properties...
+        """Return predicted parameters in the input graph's atom order.
+
+        ``batch`` supplies atomic numbers, molecule indices, Cartesian positions
+        in ångströms and directed edges. Returns shape ``(N,)`` for one
+        parameter and ``(N, n_params)`` otherwise. Isolated atoms retain the
+        embedding guess. The internally stacked hidden states are not returned.
         """
         x = batch.x
         edge_index = batch.edge_index
@@ -250,6 +262,7 @@ class AtomTypeParamMPNN(nn.Module):
 
 
 class AtomTypeParamModel:
+    """Harness for fitting atom-type parameters from monomer graph data."""
     def __init__(
         self,
         dataset=None,
@@ -1115,6 +1128,12 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
+        """Legacy six-output prediction path, not a scalar-parameter adapter.
+
+        This method unpacks multipoles, two scalar properties and embeddings.
+        The local ``AtomTypeParamMPNN`` instead returns a single parameter
+        tensor; call it directly on a collated graph for that output.
+        """
         output = []
         mol_data = []
         cnt = 0

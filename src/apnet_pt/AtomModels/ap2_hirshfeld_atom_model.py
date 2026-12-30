@@ -1,3 +1,5 @@
+"""Joint prediction of atomic multipoles, Hirshfeld volume ratios and valence widths."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -39,6 +41,7 @@ from .ap2_atom_model import (
 
 # HIRSHFELD MODEL
 class AtomHirshfeldMPNN(MessagePassing):
+    """Update multipoles and two scalar properties on an atomic graph."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
         super().__init__(aggr="add")
         self.n_message = n_message
@@ -207,25 +210,13 @@ class AtomHirshfeldMPNN(MessagePassing):
         batch,
     ):
         # Extract variables from batch
-        """
-        Compute per-atom multipole predictions and updated atom embeddings for a batch of molecular graphs.
+        """Predict six outputs from one collated atomic graph.
 
-        Parameters:
-            batch: A batch object containing graph and atom data with attributes:
-                - x: tensor of atomic numbers (Z) shaped [n_atoms, ...]
-                - edge_index: tensor of edge indices shaped [2, n_edges]
-                - R: tensor of atomic positions shaped [n_atoms, 3]
-                - molecule_ind: tensor mapping each atom to its molecule index shaped [n_atoms]
-                - total_charge: tensor of total molecular charges shaped [n_molecules] or [n_molecules, 1]
-                - natom_per_mol: tensor of atom counts per molecule shaped [n_molecules]
-
-        Returns:
-            charge (torch.Tensor): Per-atom partial charges shaped [n_atoms]. Values adjusted to conserve total molecular charge.
-            dipole (torch.Tensor): Per-atom dipole vectors shaped [n_atoms, 3].
-            qpole (torch.Tensor): Per-atom quadrupole tensors shaped [n_atoms, 3, 3]; enforced to be traceless.
-            volume_ratio (torch.Tensor): Per-atom Hirshfeld volume ratios shaped [n_atoms].
-            valence_width (torch.Tensor): Per-atom valence width scalars shaped [n_atoms].
-            h_list (torch.Tensor): Stacked hidden states for each atom across message steps shaped [n_atoms, n_message+1, hidden_dim].
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states in that order. With edges, scalar properties are
+        squeezed and the last two scalar predictions for connected atoms are
+        rectified and shifted by ``1e-4``. An entirely edgeless graph takes
+        an early return with unit volume ratios and unrefined widths.
         """
         x = batch.x
         edge_index = batch.edge_index
@@ -410,6 +401,7 @@ def unwrap_model(model):
 
 
 def isolate_atomic_property_predictions(batch, output):
+    """Split the six network outputs into lists by contiguous per-molecule atom counts."""
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -436,6 +428,7 @@ def isolate_atomic_property_predictions(batch, output):
 
 
 class AtomHirshfeldModel:
+    """Train or apply a six-output atomic model with multipole and Hirshfeld targets."""
     def __init__(
         self,
         dataset=None,
@@ -1500,6 +1493,12 @@ class AtomHirshfeldModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
+        """Return one prediction tuple per QCElemental molecule in input order.
+
+        Each tuple holds charges, dipoles, quadrupoles, volume ratios,
+        valence widths and hidden states. ``batch_size`` counts molecules,
+        not atoms, and defaults to two.
+        """
         output = []
         mol_data = []
         cnt = 0

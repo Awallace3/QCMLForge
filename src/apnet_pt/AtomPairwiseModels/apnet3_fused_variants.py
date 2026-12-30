@@ -1,3 +1,5 @@
+"""AP-Net3 variant with a steeper distance dependence for the exchange readout."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -536,45 +538,13 @@ class APNet3_AtomType_MPNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute per-dimer SAPT-like energy components and optional hidden-state tensors from a fused dimer batch.
+        """Scale short-range exchange by inverse sixth power and other terms by inverse cube.
 
-        Parameters:
-            batch: fused batch object containing atom and edge data for a set of dimers. Required attributes used:
-                ZA, ZB (LongTensor): atomic numbers for monomer A and B (concatenated across batch).
-                RA, RB (FloatTensor): atomic coordinates for monomer A and B.
-                e_ABsr_source, e_ABsr_target (LongTensor): short-range intermolecular edge source/target indices.
-                e_ABlr_source, e_ABlr_target (LongTensor): long-range intermolecular edge source/target indices.
-                e_AA_source, e_AA_target (LongTensor): intramonomer A edge source/target indices.
-                e_BB_source, e_BB_target (LongTensor): intramonomer B edge source/target indices.
-                dimer_ind (LongTensor): mapping from short-range intermolecular edges to dimer indices.
-                dimer_ind_full (LongTensor): mapping from classical per-atom contributions to dimer indices.
-                total_charge_A (Tensor): used to infer number of dimers (only its length is used).
-
-        Returns:
-            If self.use_precomputed_classical is True:
-                (E_output, E_sr, 0, 0, hAB, hBA)
-                  - E_output (FloatTensor [ndimer, ?]): final per-dimer energy (model short-range sum; classical terms not provided).
-                  - E_sr (FloatTensor [n_pairs, 4]): per-pair short-range predicted components prior to dimer aggregation and component padding.
-                  - 0, 0: placeholders for electrostatic and induction classical components.
-                  - hAB, hBA (FloatTensor): per-pair learned pair-feature tensors (A->B and B->A).
-
-            If self.use_precomputed_classical is False and self.return_hidden_states is False:
-                (E_output, E_sr, E_elst, E_ind, hAB, hBA)
-                  - E_output (FloatTensor [ndimer, ?]): final per-dimer energy (short-range + classical electrostatic + classical induction).
-                  - E_sr (FloatTensor [n_pairs, 4]): per-pair short-range predicted components.
-                  - E_elst (FloatTensor [n_atoms?] or per-atom electrostatic contributions): classical electrostatic contributions (before dimer aggregation/padding).
-                  - E_ind (FloatTensor [n_atoms?] or per-atom induction contributions): classical induction contributions (before dimer aggregation/padding).
-                  - hAB, hBA: per-pair learned pair-feature tensors.
-
-            If self.use_precomputed_classical is False and self.return_hidden_states is True:
-                (E_output, E_sr_dimer, E_elst, E_ind, hAB, hBA, cutoff_3)
-                  - E_sr_dimer (FloatTensor [ndimer, ?]): short-range components after summation into dimers.
-                  - cutoff_3 (FloatTensor [n_pairs, 1] or [n_pairs]): 1 / (r^3) factor used to scale certain components (returned for inspection).
-
-        Notes:
-            - The exact shapes of returned tensors depend on model configuration (number of readout outputs, batching, and padding).
-            - The method requires that the batch provides the listed attributes; behaviour is undefined if attributes are missing.
+        Returns dimer energies, learned edge terms, electrostatics, induction
+        and directional AB and BA features. Hidden-state mode reports learned
+        dimer sums instead of edge terms and appends inverse-cubed distances.
+        Precomputed classical mode returns early with learned energies and
+        two zero placeholders, without the extra distance vector.
         """
         ZA = batch.ZA
         RA = batch.RA

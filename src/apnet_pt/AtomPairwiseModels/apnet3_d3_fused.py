@@ -1,3 +1,5 @@
+"""Fused AP-Net3 with D3 dispersion and an optional neural dispersion residual."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -64,7 +66,7 @@ from .mtp_mtp import (
 
 
 def _omitted_metrics(harness) -> tuple[str, ...]:
-    """Names in the standard metric set that this model does not predict."""
+    """Omit the dispersion metric only when the network has no dispersion readout."""
 
     model = model_io.unwrap_model(harness.model)
     return ("dispersion",) if getattr(model, "no_disp_nn", False) else ()
@@ -130,6 +132,7 @@ def _validate_exponential_decay_args(
     end_lr: float,
     n_epochs: int,
 ) -> None:
+    """Reject nonpositive endpoint rates and schedules shorter than one epoch."""
     if start_lr <= 0 or end_lr <= 0:
         raise ValueError("start_lr and end_lr must both be > 0.")
     if n_epochs < 1:
@@ -142,12 +145,12 @@ def exponential_decay_lr(
     n_epochs: int,
     epoch: int | torch.Tensor,
 ) -> float | torch.Tensor:
-    """
-    Exponentially decay learning rate from start_lr to end_lr over n_epochs.
+    """Interpolate geometrically from ``start_lr`` to ``end_lr``.
 
-    Assumes:
-      - epoch 0 -> start_lr
-      - epoch n_epochs - 1 -> end_lr
+    Epochs are zero-based; the final endpoint occurs at ``n_epochs - 1``.
+    Indices are not clipped. A one-epoch schedule returns the initial rate
+    (float32 with the epoch shape for tensor input). Nonpositive rates or
+    fewer than one epoch raise ValueError.
     """
     _validate_exponential_decay_args(start_lr, end_lr, n_epochs)
 
@@ -166,9 +169,11 @@ def build_exponential_decay_scheduler(
     end_lr: float,
     n_epochs: int,
 ) -> torch.optim.lr_scheduler.LRScheduler:
-    """
-    Build an epoch-wise exponential scheduler that reaches end_lr on the last
-    training epoch.
+    """Construct a PyTorch scheduler from the ratio of endpoint rates.
+
+    Initialize the optimizer at ``start_lr`` separately. The returned
+    ExponentialLR applies the ratio over ``n_epochs - 1`` steps. One
+    epoch instead uses a constant LambdaLR.
     """
     _validate_exponential_decay_args(start_lr, end_lr, n_epochs)
 
@@ -239,6 +244,7 @@ def unwrap_model(model):
 
 # Need to pass in dimer_prop_model that has dispersion packed into it.
 class APNet3D3_AtomType_MPNN(nn.Module):
+    """Combine short-range learned energies with classical electrostatics, induction and D3."""
     def __init__(
         self,
         dimer_prop_model: DimerProp,
@@ -495,6 +501,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
 
     # @torch.compile
     def readouts(self, H):
+        """Stack electrostatic, exchange and induction predictions, then dispersion unless disabled."""
         parts = [
             self.readout_layer_elst(H),
             self.readout_layer_exch(H),
@@ -508,6 +515,16 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         self,
         batch,
     ):
+        """Evaluate a collated batch of dimer graphs, retaining AB and BA pair features.
+
+        Returns dimer components, short-range terms, classical electrostatic,
+        induction and dispersion contributions, and the two directional feature
+        tensors. Hidden-state mode appends the distance factor and, for online
+        classical evaluation, reduces short-range terms to dimer sums.
+        Precomputed mode returns zeros for the three classical entries.
+        ``no_disp_nn`` leaves only three learned channels; the prediction
+        harness restores the fourth energy column.
+        """
         ZA = batch.ZA
         RA = batch.RA
         ZB = batch.ZB
@@ -864,6 +881,7 @@ def _build_shard_block_sampler(
 
 
 class APNet3D3_AtomType_Model:
+    """Train a D3-backed dimer network or assemble component and atom-pair predictions."""
     def __init__(
         self,
         dataset=None,
@@ -1834,6 +1852,33 @@ class APNet3D3_AtomType_Model:
         return_pairs=False,
         return_classical_pairs=False,
     ):
+        """Evaluate AP-Net3-D3 on QCElemental dimers.
+
+        Parameters
+        ----------
+        mols : sequence of Molecule
+            Two-fragment inputs in prediction order.
+        batch_size : int, optional
+            Dimers per batch, default 1.
+        r_cut, r_cut_im : float or None, optional
+            Intra- and intermolecular cutoffs in ångströms. None uses model settings.
+        verbose : bool, optional
+            Report progress and rejected graphs.
+        return_pairs : bool, optional
+            Append combined pair energies for each component.
+        return_classical_pairs : bool, optional
+            Append separate classical contributions instead of combined pairs.
+
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` energy array in kcal/mol: electrostatics, exchange,
+            induction, dispersion. Combined pairs add one list of ``(4, nA, nB)``
+            arrays. Classical pairs add three lists of ``(nA, nB)`` matrices
+            for electrostatics, induction and dispersion. Hidden-state mode
+            instead adds lists of AB and BA features, distance factors, dimer
+            indices and counts. An entirely rejected batch gets NaN energies.
+        """
         assert not (return_classical_pairs and return_pairs), (
             "return_classical_pairs and return_pairs are not compatible"
         )

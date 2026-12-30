@@ -1,3 +1,5 @@
+"""Share LMDB environments by absolute path within one process."""
+
 import os.path as osp
 from threading import Lock
 
@@ -7,7 +9,7 @@ _LMDB_ENV_LOCK = Lock()
 
 
 def open_lmdb_paths() -> set[str]:
-    """Absolute paths of the LMDB environments open in this process."""
+    """Return a snapshot of the absolute paths currently registered in this process."""
     with _LMDB_ENV_LOCK:
         return set(_LMDB_ENV_REGISTRY)
 
@@ -22,6 +24,12 @@ def acquire_lmdb_env(
     lock,
     max_readers=256,
 ):
+    """Open an LMDB environment or acquire another reference to the existing one.
+
+    The first open for an absolute path determines map size, locking and
+    reader limits. A writable request for a read-only environment raises
+    RuntimeError. Pair each acquisition with :func:`release_lmdb_env`.
+    """
     env_path = osp.abspath(path)
 
     with _LMDB_ENV_LOCK:
@@ -52,6 +60,11 @@ def acquire_lmdb_env(
 
 
 def release_lmdb_env(path, env):
+    """Drop one reference and close the registered environment at zero.
+
+    None is ignored. An unregistered or mismatched environment is closed
+    directly without decrementing another environment's reference count.
+    """
     if env is None:
         return
 

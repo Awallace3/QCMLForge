@@ -1,3 +1,5 @@
+"""Pairwise AP-Net3 using externally computed monomer multipoles and Hirshfeld properties."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -139,6 +141,7 @@ def unwrap_model(model):
 # Maybe MessagePassing inheritance is not necessary and slowing down...
 # class APNet2_MPNN(MessagePassing):
 class APNet3_MPNN(nn.Module):
+    """Evaluate intermolecular energy components from monomer properties and directed edges."""
     def __init__(
         self,
         # atom_model,
@@ -463,18 +466,11 @@ class APNet3_MPNN(nn.Module):
         # natomA = ZA.size(0)
         # natomB = ZB.size(0)
         # ndimer = total_charge_A.size(0)
-        """
-        Compute SAPT-like energy components for a batch of dimers from atomic inputs and graph edges.
-        
-        Generates short-range pairwise predictions via intramonomer message passing, applies directional projections and classical corrections (exchange, induction placeholder), computes multipole electrostatics for short- and long-range edges, aggregates per-dimer energies, pads/aligns electrostatic terms, and returns combined and intermediate outputs.
-        
-        Returns:
-            E_output (Tensor): Per-dimer total energy array with shape [ndimer, C_total] combining short-range and electrostatic contributions.
-            E_sr (Tensor): Per-edge short-range SAPT component predictions with shape [n_edges_sr, 4] (elst, exch, indu, disp) after distance scaling and classical exchange correction.
-            E_elst_sr (Tensor): Per-edge short-range multipole electrostatic interactions with shape [n_edges_sr, ...].
-            E_elst_lr (Tensor): Per-edge long-range multipole electrostatic interactions with shape [n_edges_lr, ...].
-            hAB (Tensor): Learned atom-pair feature matrix for A->B edges used by short-range readouts.
-            hBA (Tensor): Learned atom-pair feature matrix for B->A edges used by short-range readouts.
+        """Return dimer components, edge energies and directional pair features.
+
+        The six outputs are dimer energies, short-range learned contributions,
+        short- and long-range multipole electrostatics, and AB and BA features.
+        Electrostatics enters the first of the four dimer columns.
         """
         natomA = ZA.size(0)
         natomB = ZB.size(0)
@@ -747,6 +743,7 @@ class APNet3_MPNN(nn.Module):
 
 
 class APNet3Model:
+    """Couple the six-output monomer model to an AP-Net3 pair network."""
     def __init__(
         self,
         dataset=None,
@@ -1156,6 +1153,12 @@ class APNet3Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Return a float64 ``(N, 4)`` interaction array for N QCElemental dimers.
+
+        Columns are electrostatics, exchange, induction and dispersion in
+        kcal/mol. ``batch_size`` defaults to one dimer. Intra- and intermolecular
+        graph cutoffs default to 5 and 8 Å respectively.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         predictions = np.zeros((len(mol_data), 4))
         for i in range(0, len(mol_data), batch_size):

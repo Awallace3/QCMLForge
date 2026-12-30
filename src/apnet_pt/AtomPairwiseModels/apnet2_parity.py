@@ -15,7 +15,7 @@ _CHECKPOINT_METRICS = {"component_mse", "total_mae"}
 
 
 def validate_parameter_initialization(value: str) -> ParameterInitialization:
-    """Validate and return an APNet2 parameter-initialization policy."""
+    """Accept ``pytorch`` or ``tensorflow`` and raise ValueError for any other initialization mode."""
     if value not in _PARAMETER_INITIALIZATIONS:
         raise ValueError(
             "parameter initialization must be one of "
@@ -38,6 +38,7 @@ class APNetLazyLinear(nn.LazyLinear):
         super().__init__(out_features)
 
     def reset_parameters(self) -> None:
+        """Apply PyTorch initialization, then Xavier uniform and zero bias for materialized TensorFlow-mode weights."""
         super().reset_parameters()
         if (
             getattr(self, "parameter_initialization", "pytorch") == "tensorflow"
@@ -49,7 +50,7 @@ class APNetLazyLinear(nn.LazyLinear):
 
 
 def initialize_tensorflow_defaults(module: nn.Module) -> None:
-    """Apply TensorFlow/Keras 2.x defaults to initialized dense/embedding layers."""
+    """Set a non-lazy linear layer to Xavier uniform or an embedding to uniform values between ±0.05."""
     if isinstance(module, nn.LazyLinear):
         return
     if isinstance(module, nn.Linear):
@@ -121,7 +122,7 @@ def checkpoint_score(
     component_mse: torch.Tensor,
     total_mae: torch.Tensor,
 ) -> torch.Tensor:
-    """Return the configured validation quantity used to select a checkpoint."""
+    """Select component MSE or total MAE by metric name, raising ValueError for any other key."""
     if metric not in _CHECKPOINT_METRICS:
         raise ValueError(
             f"checkpoint metric must be one of {sorted(_CHECKPOINT_METRICS)}, "

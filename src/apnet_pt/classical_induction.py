@@ -1,8 +1,11 @@
+"""Core–shell electrostatic and spring energies for a Drude oscillator model."""
+
 import torch
 from torchmin import minimize  # use torchmin for minimization
 
 
 def set_constants():
+    """Return the Coulomb prefactor for elementary charges, nanometers and kJ/mol."""
     M_PI = 3.14159265358979323846
     E_CHARGE = 1.602176634e-19
     AVOGADRO = 6.02214076e23
@@ -14,10 +17,7 @@ ONE_4PI_EPS0 = set_constants()
 
 
 def get_displacements(r_core, r_shell):
-    """
-    Given initial positions of a crystal structure or trajectory file,
-    initialize shell charge site positions and charges.
-    """
+    """Return core minus shell positions, zeroing sites whose shell position is the zero vector."""
     # Compute norm along last dimension and create a boolean mask for nonzero shells
     shell_mask = torch.norm(r_shell, dim=-1) > 0.0
     d = r_core - r_shell
@@ -35,17 +35,19 @@ def get_displacements(r_core, r_shell):
 
 
 def Upol(Dij, k):
-    """
-    Calculates polarization energy,
-        U_pol = 1/2 Σ k_i * ||d_i||^2.
-    """
+    """Sum half the spring constant times squared displacement over molecules and sites."""
     d_mag = torch.norm(Dij, dim=2)
     return 0.5 * torch.sum(k * d_mag**2)
 
 
 def Ucoul(Rij, Dij, Qi_shell, Qj_shell, Qi_core, Qj_core, u_scale):
-    """
-    Computes the Coulomb (electrostatic) contribution to the induction energy.
+    """Sum inter- and intramolecular Coulomb energies for core and shell charges.
+
+    ``Rij`` indexes molecule pairs, site pairs and Cartesian components.
+    ``Dij`` holds one displacement per molecule and site. Intermolecular
+    terms use all four charge combinations; intramolecular terms exclude
+    self pairs and use exponential screening controlled by ``u_scale``.
+    The scalar sum includes a half factor for double counting.
     """
     # Expand Dij to allow broadcasting:
     # Di: (nmol, 1, natoms, 1, 3) and Dj: (1, nmol, 1, natoms, 3)
@@ -146,10 +148,7 @@ def Ucoul(Rij, Dij, Qi_shell, Qj_shell, Qi_core, Qj_core, u_scale):
 
 
 def Uind(Rij, Dij, Qi_shell, Qj_shell, Qi_core, Qj_core, u_scale, k, reshape=None):
-    """
-    Calculates the total induction energy:
-        U_ind = U_pol + U_coul.
-    """
+    """Reshape displacements if requested, print both energy terms and return their sum."""
     if reshape is not None:
         Dij = Dij.view(reshape)
     U_pol = Upol(Dij, k)
@@ -171,8 +170,11 @@ def drudeOpt(
     d_ref=None,
     reshape=None,
 ):
-    """
-    Optimizes the Drude (core/shell) displacements by minimizing the induction energy U_ind.
+    """Minimize spring plus Coulomb energy and return the optimized displacements.
+
+    Uses BFGS regardless of ``methods``. ``reshape`` restores the site
+    dimensions of flattened inputs; the optional reference difference
+    is computed but not returned.
     """
 
     def Uind_min(Dij):
@@ -197,8 +199,7 @@ def compute_drude_oscillator_U_ind(
     u_scale,
     k,
 ):
-    # Get inputs (all arrays are now PyTorch tensors)
-    # Flatten Dij to a 1D tensor for minimization and later reshape it back.
+    """Optimize flattened shell displacements with BFGS and return the final scalar energy."""
     Dij_flat = Dij.view(-1)
     Dij_opt = drudeOpt(
         Rij,

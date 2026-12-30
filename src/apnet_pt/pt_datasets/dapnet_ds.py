@@ -1,3 +1,5 @@
+"""Cache AP-Net2 pair features and signed level differences for dAPNet2."""
+
 import torch
 import os
 from .. import util
@@ -32,12 +34,11 @@ pretrained_pairwise_model_path = None
 
 
 def clean_str_for_filename(string):
-    """
-    Remove all non-alphanumeric characters from a string and replace spaces with underscores.
+    """Encode a method label as a checkpoint filename component.
 
-    "(", ")" and "+" are encoded first ("_LP_", "_RP_", "plus") so that
-    levels of theory differing only in them (SAPT2 vs SAPT2+) keep distinct
-    model and target-cache file names.
+    Parentheses become ``_LP_`` and ``_RP_``, plus becomes ``plus`` and
+    spaces become underscores. Slashes and most punctuation are dropped;
+    different source labels can therefore produce the same name.
     """
     # Remove all non-alphanumeric characters
     string = string.replace("(", "_LP_").replace(")", "_RP_").replace("+", "plus")
@@ -48,6 +49,11 @@ def clean_str_for_filename(string):
 
 
 def dapnet2_collate_update_no_target(batch):
+    """Concatenate AB and BA features, distance factors and dimer indices.
+
+    No offsets are added to ``dimer_ind``. The result stores ``ndimer``
+    as an int64 vector with one count per input record.
+    """
     batched_data = Data(
         # ZA=torch.cat([data.ZA for data in batch], dim=0),
         h_AB=torch.cat([data.h_AB for data in batch], dim=0),
@@ -60,6 +66,7 @@ def dapnet2_collate_update_no_target(batch):
 
 
 def dapnet2_collate_update(batch):
+    """Pack the same pair fields as :func:`dapnet2_collate_update_no_target` and stack ``y`` on a new leading axis."""
     y = torch.stack([data.y for data in batch], dim=0)
     batched_data = Data(
         y=y,
@@ -73,6 +80,7 @@ def dapnet2_collate_update(batch):
 
 
 class dapnet2_module_dataset(Dataset):
+    """Prepare delta records from supplied labels or differences of the m1 and m2 table columns."""
     def __init__(
         self,
         root,
@@ -533,6 +541,7 @@ class dapnet2_module_dataset(Dataset):
 
 
 class dapnet2_module_dataset_apnetStored(Dataset):
+    """Reuse stored AP-Net2 features with separate source-minus-target labels."""
     def __init__(
         self,
         root,
