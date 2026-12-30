@@ -50,6 +50,16 @@ do not affect forces. Use `group=` in `pack` for one group or a list per batch:
 Missing absolute references raise an error; do not substitute another
 group's baseline. Groups also select learned total-energy corrections.
 
+## Comparison with the paper gallery
+
+The figure compares CPU inference with the archived V100 predictions for
+the full E49 checkpoint on the gallery's seven interaction-energy benchmarks.
+Direct totals sum the four components (`I,SA`). Three-pass totals use
+the OMol25 energy group (`S,T`). Each column uses the same dimers and
+reference energies as its gallery counterpart.
+
+![Interaction-energy MAEs and per-dimer differences for both FF6-DH protocols](ff6-dh-gallery.png)
+
 ## Co-training
 
 The Double-Helix trunk updates atom and bond features within 4.5 Å.
