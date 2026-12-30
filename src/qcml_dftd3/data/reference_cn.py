@@ -16,10 +16,13 @@
 # limitations under the License.h
 
 
+"""Reference coordination environments used to interpolate D3 C6 coefficients."""
+
 import torch
 
 #Not really used anywhere but weights module
 def reference_cn() -> torch.tensor:
+    """Return seven coordination slots per atomic number; negative entries mark absent references."""
     return torch.tensor(
         [
             [-1.0000, -1.0000, -1.0000, -1.0000, -1.0000, -1.0000, -1.0000],  # None

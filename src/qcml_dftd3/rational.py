@@ -38,25 +38,12 @@ def rational_damping(
     qq: torch.tensor,
     param: dict[str, torch.tensor],
 ) -> torch.tensor:
-    """
-    Rational damped dispersion interaction between pairs.
+    """Return the reciprocal damped distance power for each pair.
 
-    Parameters
-    ----------
-    order : int
-        Order of the dispersion interaction, e.g.
-        6 for dipole-dipole, 8 for dipole-quadrupole and so on.
-    distances : torch.tensor
-        Pairwise distances between atoms in the system.
-    qq : torch.tensor
-        Quotient of C8 and C6 dispersion coefficients.
-    param : dict[str, torch.tensor]
-        DFT-D3 damping parameters.
-
-    Returns
-    -------
-    torch.tensor
-        Values of the damping function.
+    For order n (6 or 8), the denominator is the sum of the nth powers
+    of the distance in bohr and ``a1 * sqrt(qq) + a2``. ``qq`` is the
+    C8/C6 ratio. Missing coefficients use the module defaults. The
+    result is a factor, not an energy.
     """
     dd = {"device": distances.device, "dtype": distances.dtype}
 

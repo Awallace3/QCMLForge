@@ -13,26 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Weight reference coordination environments for D3 coefficient interpolation."""
+
 import torch
 
 from .data.reference_cn import reference_cn
 
 def gaussian_weight(dcn: torch.tensor, factor: float = 4.0) -> torch.tensor:
-    """
-    Calculate weight of indivdual reference system.
-
-    Parameters
-    ----------
-    dcn : torch.tensor
-        Difference of coordination numbers.
-    factor : float
-        Factor to calculate weight.
-
-    Returns
-    -------
-    torch.tensor
-        Weight of individual reference system.
-    """
+    """Evaluate ``exp(-factor * dcn**2)`` elementwise without normalization."""
 
     return torch.exp(-factor * dcn.pow(2))
 
@@ -43,20 +31,22 @@ def weight_references(
     numbers: torch.tensor,
     cn: torch.tensor,
 ) -> torch.tensor:
-    """
-    Calculate the weights of the reference system.
+    """Interpolate between reference environments by coordination number.
 
     Parameters
     ----------
-    numbers : torch.tensor
-        The atomic numbers of the atoms in the system.
-    cn : torch.tensor
-        Coordination numbers for all atoms in the system.
+    numbers : torch.Tensor
+        Integer atomic numbers of shape ``(N,)``.
+    cn : torch.Tensor
+        Floating coordination numbers of shape ``(N,)`` on the same device.
 
     Returns
     -------
-    torch.tensor
-        Weights of all reference systems
+    torch.Tensor
+        Shape ``(N, 7)`` in the dtype of ``cn``. Missing references get
+        zero. Valid Gaussian weights are normalized in double precision
+        and floored at ``1e-10``. If their sum underflows, the largest
+        reference coordination number receives unit weight.
     """
     refcn_table = reference_cn().to(device=numbers.device, dtype=cn.dtype)
     refcn = refcn_table[numbers]
