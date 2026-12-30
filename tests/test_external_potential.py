@@ -1,4 +1,6 @@
-"""Point charges around a dimer: apnet_pt.external_potential in the fused AP-Net2."""
+"""Point charges around a dimer in fused AP-Net2 and AP-Net3."""
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,6 +10,7 @@ import torch
 from apnet_pt import constants
 from apnet_pt.AtomModels.ap2_atom_model import AtomModel
 from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
+from apnet_pt.AtomPairwiseModels.apnet3_fused import APNet3_AtomType_Model
 from apnet_pt.external_potential import (
     field_energies,
     parse_external_potential,
@@ -55,6 +58,12 @@ def model():
     model = APNet2_AM_Model(atom_model=AtomModel(use_GPU=False).model, use_GPU=False)
     model.model(model.example_input())  # sets the lazy layers' sizes
     return model
+
+
+@pytest.fixture(scope="module")
+def ap3():
+    checkpoint = Path(__file__).parent / "test_models" / "ap3d3_1_saptpbe0.pt"
+    return APNet3_AtomType_Model(pre_trained_model_path=str(checkpoint), use_GPU=False)
 
 
 def _multipoles(model, mol, side):
@@ -138,6 +147,71 @@ def test_field_adds_the_energy_of_the_other_monomer_only(model, text):
     expected = [on_a, on_b, on_a + on_b + between]
     assert abs(on_a) > 1e-3 and abs(between) > 1e-3
     np.testing.assert_allclose([c[0] for c in changes], expected, atol=1e-4)
+
+
+def test_ap3_field_uses_its_own_multipoles(ap3):
+    mol = _molecule(WATER)
+    batch = ap3._qcel_example_input([mol])
+    with torch.no_grad():
+        q, mu, quad = ap3.dimer_prop_model.AtomTypeParam(batch.batch_atomic_A)[:3]
+    expected = _energy_in_field(
+        q.reshape(-1).numpy(),
+        mu.numpy(),
+        quad.numpy(),
+        mol.geometry[mol.fragments[0]],
+        CONTACT,
+    )
+    bare = ap3.predict_qcel_mols([mol])[0]
+    field = ap3.predict_qcel_mols([mol], external_potentials=[{"B": CONTACT}])[0]
+    assert abs(expected) > 0.1
+    np.testing.assert_allclose(field - bare, [expected, 0, 0, 0], atol=1e-5)
+
+
+def test_ap3_fields_follow_valid_dimers_across_batches(ap3):
+    water = _molecule(WATER)
+    invalid = _molecule(DIMER.format(b="0 1\nHe 3 0 0"))
+    both = {"A": _water_at(-4.5), "B": _water_at(5)}
+    bare = ap3.predict_qcel_mols([water])[0]
+    charged = ap3.predict_qcel_mols([water], external_potentials=[both])[0]
+    assert abs(charged[0] - bare[0]) > 1e-3
+    mols = [invalid, water, water, invalid, invalid, invalid, water]
+    baseline = ap3.predict_qcel_mols(mols, batch_size=3)
+    actual = ap3.predict_qcel_mols(
+        mols,
+        batch_size=3,
+        external_potentials=[{"B": CONTACT}, None, both, None, None, None, both],
+    )
+    assert np.isnan(actual[[0, 3, 4, 5]]).all()
+    np.testing.assert_array_equal(actual[1], baseline[1])
+    # Compare corrections at matching batch sizes. Even the bare AP-Net3
+    # electrostatics vary slightly with batch size in single precision.
+    for row in (2, 6):
+        np.testing.assert_allclose(
+            actual[row] - baseline[row], charged - bare, atol=2e-5
+        )
+
+
+def test_ap3_rejects_unsupported_external_outputs(ap3):
+    mol = _molecule(WATER)
+    fields = [{"B": CONTACT}]
+    for options in ({"return_pairs": True}, {"return_classical_pairs": True}):
+        with pytest.raises(ValueError, match="dimer energies"):
+            ap3.predict_qcel_mols([mol], external_potentials=fields, **options)
+    with pytest.raises(ValueError, match="field"):
+        ap3.predict_qcel_mols([mol], external_potentials=fields, external_mode="atoms")
+    with pytest.raises(ValueError, match="one external potential"):
+        ap3.predict_qcel_mols([mol, mol], external_potentials=fields)
+
+
+def test_ap3_fields_require_full_dimer_energies():
+    checkpoint = Path(__file__).parent / "test_models" / "ap3d3_1_saptpbe0.pt"
+    ap3 = APNet3_AtomType_Model(
+        pre_trained_model_path=str(checkpoint),
+        use_precomputed_classical=True,
+        use_GPU=False,
+    )
+    with pytest.raises(ValueError, match="use_precomputed_classical=False"):
+        ap3.predict_qcel_mols([_molecule(WATER)], external_potentials=[{"B": CONTACT}])
 
 
 def test_far_atoms_act_like_point_charges(model):

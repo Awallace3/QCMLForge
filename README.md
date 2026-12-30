@@ -278,8 +278,9 @@ print(df_fragments.to_string(index=False))
 ```
 
 ### External point charges (QM/MM)
-The fused AP-Net2 takes point charges the way psi4 does: rows of `[q, x, y, z]` in
-bohr under the monomer that they belong to.
+Fused AP-Net2 and AP-Net3 accept Psi4-style point charges. Group the
+`[q, x, y, z]` rows by monomer, with charges in e and coordinates in bohr
+in the same frame as the dimer.
 
 ```py
 from apnet_pt import pretrained_models
@@ -299,7 +300,23 @@ model.predict_qcel_mols(
 | `external_mode` | What the charges do | Use it when |
 |---|---|---|
 | `"field"` (default) | add their electrostatics with the multipoles of the other monomer | they are far from the other monomer, or you do not know the elements |
-| `"atoms"` | join their monomer as atoms, which adds exchange, induction, dispersion and charge penetration; they keep the given charge | they touch the other monomer |
+| `"atoms"` (AP-Net2 only) | join their monomer as atoms, which adds exchange, induction, dispersion and charge penetration; they keep the given charge | they touch the other monomer |
+
+For a loaded fused `APNet3_AtomType_Model`, the same field call uses AP-Net3's
+own permanent multipoles. Pass one entry per dimer. Use `None` to include
+a bare dimer in the same batch.
+
+```py
+bare, charged = ap3.predict_qcel_mols(
+    [mol_dimer, mol_dimer], batch_size=2,
+    external_potentials=[None, {"B": water}],
+)
+print(charged - bare)  # [change in electrostatics, 0, 0, 0] in kcal/mol
+```
+
+AP-Net3 supports fixed fields for dimer energies with
+`use_precomputed_classical=False`. The field adds an undamped electrostatic
+term. It leaves the model's induction, exchange and dispersion unchanged.
 
 [SPARCLE-QC](https://github.com/Awallace3/sparcleqc) writes its psi4 inputs as
 QCSchema files too, with the elements in `extras`. psi4 ignores them. To run the

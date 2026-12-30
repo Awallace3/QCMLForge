@@ -10,11 +10,15 @@ interaction between the charges of A and those of B counts as electrostatics.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
 from . import constants
+
+if TYPE_CHECKING:
+    from torch_geometric.data import Data
 
 MODES = ("field", "atoms")
 
@@ -252,3 +256,28 @@ def field_energies(
                 dimer, points, quadrupole_scale=quadrupole_scale
             )
     return energies
+
+
+@torch.inference_mode()
+def predict_fused_with_field(
+    model: torch.nn.Module,
+    batch: "Data",
+    points: Sequence[Mapping[str, ExternalCharges]],
+    *,
+    quadrupole_scale: float = 1.0,
+) -> np.ndarray:
+    """Predict dimer components and add the field to electrostatics only.
+
+    Fused models return energies and site tensors from the same forward pass
+    when asked for multipoles. The batch maps atoms to dimers via indA/indB.
+    """
+    energies, sites = model(batch, return_multipoles=True)
+    correction = field_energies(
+        sites,
+        {"A": batch.indA, "B": batch.indB},
+        points,
+        quadrupole_scale=quadrupole_scale,
+    )
+    result = energies.to(dtype=torch.float64, copy=True)
+    result[:, 0] += correction
+    return result.cpu().numpy()

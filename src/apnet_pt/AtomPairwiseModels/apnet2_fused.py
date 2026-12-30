@@ -24,7 +24,7 @@ from .. import constants
 from .. import model_io
 from ..external_potential import (
     add_external_atoms,
-    field_energies,
+    predict_fused_with_field,
     prepare_external_potentials,
 )
 from ..training_tracking import (
@@ -1374,16 +1374,13 @@ class APNet2_AM_Model:
                 dimer_batch = ap2_fused_collate_update_no_target(data)
             dimer_batch.to(device=self.device)
             if external_potentials is not None:
-                energies, sites = self.model(dimer_batch, return_multipoles=True)
-                correction = field_energies(
-                    sites,
-                    {"A": dimer_batch.indA, "B": dimer_batch.indB},
+                predictions[i:upper_bound] = np.nan
+                predictions[rows] = predict_fused_with_field(
+                    self.model,
+                    dimer_batch,
                     points,
                     quadrupole_scale=self.model.quadrupole_scale,
                 )
-                predictions[i:upper_bound] = np.nan
-                predictions[rows] = energies.cpu().numpy()
-                predictions[rows, 0] += correction.cpu().numpy()
                 continue
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:

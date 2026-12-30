@@ -6,6 +6,7 @@ import warnings
 import time
 from ..AtomModels.ap2_atom_model import AtomMPNN
 from ..atomic_datasets import selection_split
+from ..external_potential import predict_fused_with_field, prepare_external_potentials
 from ..pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     APNet2_fused_DataLoader,
@@ -453,15 +454,14 @@ class APNet3_AtomType_MPNN(nn.Module):
             dim=1,
         )
 
-    def forward(
-        self,
-        batch,
-    ):
+    def forward(self, batch, *, return_multipoles: bool = False):
         """
         Compute pairwise SAPT-like energy components for a fused batch using intramonomer message passing and distance-based pair features.
 
         Parameters:
             batch: A fused-batch object containing atom indices, coordinates, and edge lists required by the model (expected attributes include ZA, RA, ZB, RB, e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target, e_AA_source, e_AA_target, e_BB_source, e_BB_target, dimer_ind, dimer_ind_full, total_charge_A, ...).
+            return_multipoles: Return dimer energies and the permanent multipoles
+                of both monomers for external field evaluation.
 
         Returns:
             Tuple whose contents depend on model configuration:
@@ -525,6 +525,8 @@ class APNet3_AtomType_MPNN(nn.Module):
         ##########################################################
 
         if self.use_precomputed_classical:
+            if return_multipoles:
+                raise ValueError("Field evaluation requires use_precomputed_classical=False")
             mA, mB = self.dimer_prop_model(batch)
         else:
             E_classical, mA, mB = self.dimer_prop_model(batch)
@@ -668,6 +670,11 @@ class APNet3_AtomType_MPNN(nn.Module):
             E_ind_dimer = padded
 
             E_output = E_sr_dimer + E_elst_dimer + E_ind_dimer
+        if return_multipoles:
+            return E_output, {
+                "A": (qA, mA[1], mA[2], RA),
+                "B": (qB, mB[1], mB[2], RB),
+            }
         if self.return_hidden_states:
             return (
                 E_output,
@@ -1655,6 +1662,8 @@ class APNet3_AtomType_Model:
         verbose=False,
         return_pairs=False,
         return_classical_pairs=False,
+        external_potentials: list[dict | None] | None = None,
+        external_mode: str = "field",
     ):
         """
         Predict energies for a list of QCEngine dimer molecules in batches using the model's current weights.
@@ -1668,6 +1677,12 @@ class APNet3_AtomType_Model:
             return_pairs (bool): If True, also return per-dimer pairwise short-range energy lists.
             return_classical_pairs (bool): If True, also return per-dimer classical pairwise energies
                 as two lists (electrostatics, induction). Mutually exclusive with `return_pairs`.
+            external_potentials: One Psi4-style mapping per dimer, or None for
+                a bare dimer. Keys A/B assign [q, x, y, z] rows (e, bohr) to
+                monomers. Only dimer energies support external potentials.
+            external_mode: Only "field" is supported. Fixed charges interact
+                with the opposite monomer's permanent multipoles without
+                damping or polarization. Only electrostatics changes.
 
         Returns:
             If `model.return_hidden_states` is True:
@@ -1684,7 +1699,7 @@ class APNet3_AtomType_Model:
                 Tuple (predictions, pairwise_elst_energies, pairwise_ind_energies)
                 - pairwise_elst_energies, pairwise_ind_energies (lists): per-dimer classical pair energy lists (empty for invalid dimers).
             Else:
-                ndarray[N,4]: per-dimer aggregated energies [sr, elst, ind, disp], with NaNs for invalid dimers.
+                ndarray[N,4]: [elst, exch, ind, disp] in kcal/mol, with NaNs for invalid dimers.
 
         Notes:
             - Invalid dimers are skipped and represented as NaNs in the predictions array; corresponding pair lists are empty.
@@ -1699,7 +1714,13 @@ class APNet3_AtomType_Model:
             r_cut_im = self.model.r_cut_im
 
         N = len(mols)
-        predictions = np.zeros((N, 4))
+        if external_potentials is not None:
+            if external_mode != "field":
+                raise ValueError("AP-Net3 supports only external_mode='field'")
+            if return_pairs or return_classical_pairs or self.model.return_hidden_states:
+                raise ValueError("external_potentials only support dimer energies")
+            external = prepare_external_potentials(N, external_potentials)
+        predictions = np.full((N, 4), np.nan)
         if return_pairs:
             pairwise_energies = []
         if return_classical_pairs:
@@ -1733,9 +1754,22 @@ class APNet3_AtomType_Model:
                     )
                 # create a new data list with only valid data
                 data = [data[j] for j in valid_indices]
+            if not data:
+                if return_pairs:
+                    pairwise_energies.extend([] for _ in all_indices)
+                if return_classical_pairs:
+                    pairwise_elst_energies.extend([] for _ in all_indices)
+                    pairwise_ind_energies.extend([] for _ in all_indices)
+                continue
             dimer_batch = ap3_fused_collate_update_no_target(data)
-            # print(dimer_batch)
             dimer_batch.to(device=self.device)
+            rows = [i + j for j in valid_indices]
+            if external_potentials is not None:
+                points = [external[row][1] for row in rows]
+                predictions[rows] = predict_fused_with_field(
+                    self.model, dimer_batch, points
+                )
+                continue
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
                 E_sr_dimer, E_sr, E_elst, E_ind, hAB, hBA, cutoff = preds
@@ -1792,13 +1826,7 @@ class APNet3_AtomType_Model:
                         pairwise_elst_energies.append([])
                         pairwise_ind_energies.append([])
             else:
-                for cnt, idx in enumerate(all_indices):
-                    if idx in valid_indices:
-                        predictions[i + idx] = preds[0][cnt].cpu().numpy()
-                    else:
-                        predictions[i + idx] = np.array(
-                            [np.nan, np.nan, np.nan, np.nan]
-                        )
+                predictions[rows] = preds[0].cpu().numpy()
         if verbose:
             print(f"Predictions for {i} to {i + batch_size} out of {N}")
         if self.model.return_hidden_states:
