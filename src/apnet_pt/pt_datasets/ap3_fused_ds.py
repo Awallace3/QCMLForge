@@ -843,7 +843,7 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
 
 
 def save_hdf5_data_objects(data_objects, filepath):
-    """Save list of data objects to HDF5 format"""
+    """Overwrite the destination with numbered graph groups containing selected tensor datasets and scalar attributes."""
     with h5py.File(filepath, "w") as f:
         for i, data_obj in enumerate(data_objects):
             group = f.create_group(f"data_{i}")
@@ -887,7 +887,7 @@ def save_hdf5_data_objects(data_objects, filepath):
 
 
 def load_hdf5_data_objects(filepath):  # type: ignore
-    """Load list of data objects from HDF5 format"""
+    """Read graph datasets and scalar attributes in lexicographic group order, so ``data_10`` precedes ``data_2``."""
     data_objects = []
     with h5py.File(filepath, "r") as f:
         for key in sorted(f.keys()):
@@ -952,15 +952,11 @@ class ap3_fused_module_dataset(Dataset):
         device=None,
         shard_cache_size=1,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-            "qca": train/val/test files written by qcmlforge.qca_training
-            None: assumes that data is passed as qcel_molecules and energy labels
+        """Set up fused dimer shards using the requested split and storage format.
+
+        Use ``spec_type='qca'`` for local QCArchive training files or
+        ``spec_type=None`` with explicit molecules and labels. ``r_cut``
+        and ``r_cut_im`` are in ångströms.
         """
         self.print_level = print_level
         try:
@@ -1088,7 +1084,7 @@ class ap3_fused_module_dataset(Dataset):
 
     @property
     def file_extension(self):
-        """Return the file extension based on storage type"""
+        """Use ``.h5`` for HDF5 storage and ``.pt`` otherwise."""
         return ".h5" if self.storage_type == "h5" else ".pt"
 
     @property
@@ -1508,11 +1504,7 @@ class ap3_fused_module_dataset(Dataset):
         return
 
     def len(self):
-        """Dimer count, memoised alongside the shard listing.
-
-        The stock version re-globbed the store and deserialised the tail
-        shard on every call just to learn how short that shard was.
-        """
+        """Count stored records, not necessarily dimers, caching disk length from the shard listing and final shard size."""
         if self.in_memory:
             return len(self.data)
 
@@ -1535,24 +1527,7 @@ class ap3_fused_module_dataset(Dataset):
         return length
 
     def _load_shard(self, datapath: str):
-        """Deserialise one shard from disk.
-
-        Parameters
-        ----------
-        datapath : str
-            Absolute path to the shard file.
-
-        Returns
-        -------
-        list
-            The shard's data objects, in store order.
-
-        Notes
-        -----
-        The one seam between the cache bookkeeping in ``get`` and the actual
-        read, so a subclass can count or redirect reads without restating the
-        storage-type branch or reaching into the module.
-        """
+        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its graph objects."""
         if self.storage_type == "h5":
             return load_hdf5_data_objects(datapath)
         return torch.load(datapath, weights_only=False)
@@ -1814,7 +1789,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
             self._init_lmdb()
 
     def _init_lmdb_path(self, root):
-        """Initialize LMDB path before parent class init"""
+        """Choose the processed LMDB path using the dataset split and specification."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_ap3_fused{self.split_name}_spec_{self.spec_type}"
         )
@@ -1826,7 +1801,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
-        """Initialize LMDB environment"""
+        """Open the graph store and recover the stored length and processing cursor from metadata."""
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1871,13 +1846,13 @@ class ap3_fused_module_dataset_lmdb(Dataset):
                 return
 
     def _close_lmdb(self):
-        """Close LMDB environment"""
+        """Release the dataset's open LMDB environment reference if present."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release database resources on collection of the dataset."""
         try:
             self._close_lmdb()
         except:
@@ -1885,7 +1860,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """Same as original implementation"""
+        """Select spec and split inputs, including local QCArchive dimers or the explicit-input placeholder."""
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1932,7 +1907,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """Check if LMDB database exists and has data"""
+        """Report an existing store with positive metadata length or a placeholder requesting graph processing."""
         if self.force_reprocess:
             return ["file"]
 
@@ -1976,7 +1951,11 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """Download data - same as original or from fileserver"""
+        """Fetch SPLINTER archives when no explicit labeled inputs are available.
+
+        Missing QCArchive files raise FileNotFoundError. A configured
+        ``fileserver_url`` is printed but does not initiate a transfer.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         if self.spec_type == "qca":
@@ -2016,7 +1995,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
                     tar.extractall(self.raw_dir)
 
     def _process_dimer_batch(self, batch_data_list):
-        """Process dimer batch with classical energies - same as original"""
+        """Attach electrostatic, induction and dispersion predictions to the input graphs on CPU."""
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_collate_update(batch_data_list)
@@ -2091,7 +2070,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
                 data.E_classical_disp = E_disp_dimer[j].cpu()
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Store data objects to LMDB"""
+        """Commit pickled graphs and the raw input cursor together, keeping the cursor distinct from the retained record count."""
         import pickle
 
         if self.lmdb_env is None:
@@ -2117,7 +2096,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
-        """Process dataset and store in LMDB"""
+        """Build fused graphs with optional classical predictions and save the raw cursor even when the last inputs are filtered out."""
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
             self._raw_cursor if self.skip_processed and self._raw_cursor else 0
@@ -2290,7 +2269,7 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear the record cache when the loader worker ID changes."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

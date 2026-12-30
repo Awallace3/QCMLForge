@@ -737,15 +737,7 @@ class apnet2_module_dataset(Dataset):
         energy_labels: Optional[List[float]] = None,
         random_seed=42,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-            None: assumes that data is passed as qcel_molecules and energy labels
-        """
+        """Configure AP-Net2 shard storage, optional prebatching and the atomic prediction source for each dimer."""
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 5, 6, 7, 8, 9, None]
@@ -1344,14 +1336,7 @@ class apnet3_module_dataset(Dataset):
         split="all",  # train, test
         print_level=1,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-        """
+        """Configure AP-Net3 shards, including atomic property prediction and separate intra- and intermolecular cutoffs."""
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 5, 6, 7, 8]

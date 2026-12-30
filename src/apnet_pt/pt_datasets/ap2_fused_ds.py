@@ -1005,15 +1005,11 @@ class ap2_fused_module_dataset(Dataset):
         storage_type="pt",  # "pt" or "h5" for storage format
         shard_cache_size=1,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-            "qca": train/test files written by qcmlforge.qca_training
-            None: assumes that data is passed as qcel_molecules and energy labels
+        """Set up fused dimer shards using the requested split and storage format.
+
+        Use ``spec_type='qca'`` for local QCArchive training files or
+        ``spec_type=None`` with explicit molecules and labels. ``r_cut``
+        and ``r_cut_im`` are in ångströms.
         """
         self.print_level = print_level
         try:
@@ -1120,7 +1116,7 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def file_extension(self):
-        """Return the file extension based on storage type"""
+        """Use ``.h5`` for HDF5 storage and ``.pt`` otherwise."""
         return ".h5" if self.storage_type == "h5" else ".pt"
 
     @property
@@ -1451,13 +1447,7 @@ class ap2_fused_module_dataset(Dataset):
         return
 
     def len(self):
-        """Dimer count, memoised alongside the shard listing.
-
-        Every call used to re-glob the store and deserialise the tail shard to
-        find out how short it was -- 9.2 s on the 93,750-shard store.  The
-        answer cannot change unless the listing does, so it is cached in the
-        same slot and dropped by the same invalidation.
-        """
+        """Count stored records, not necessarily dimers, caching disk length from the shard listing and final shard size."""
         if self.in_memory:
             return len(self.data)
 
@@ -1480,24 +1470,7 @@ class ap2_fused_module_dataset(Dataset):
         return length
 
     def _load_shard(self, datapath: str):
-        """Deserialise one shard from disk.
-
-        Parameters
-        ----------
-        datapath : str
-            Absolute path to the shard file.
-
-        Returns
-        -------
-        list
-            The shard's data objects, in store order.
-
-        Notes
-        -----
-        The one seam between the cache bookkeeping in ``get`` and the actual
-        read, so a subclass can count or redirect reads without restating the
-        storage-type branch or reaching into the module.
-        """
+        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its graph objects."""
         if self.storage_type == "h5":
             return load_hdf5_data_objects(datapath)
         return torch.load(datapath, weights_only=False)

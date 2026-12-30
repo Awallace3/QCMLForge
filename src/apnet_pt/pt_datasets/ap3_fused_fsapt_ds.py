@@ -713,10 +713,10 @@ AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8, "qca"})
 
 
 def mask_fragment_induction(targets, frag1_inds, frag2_inds, ZA, ZB):
-    """Set F-Induction to NaN in rows that are not the whole dimer.
+    """Return a float64 target copy with partial-fragment induction set to NaN.
 
-    The fragment rows of the 90K file hold only the A<-B half of the induction
-    energy; its All/All rows are complete. Training skips NaN labels.
+    Column two is masked when either fragment has fewer indices than
+    atoms on its side. This compares lengths, not atom identities.
     """
     targets = np.array(targets, dtype=np.float64)
     partial = [
@@ -919,14 +919,14 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             self._init_lmdb()
 
     def _init_lmdb_path(self, root):
-        """Initialize LMDB path before parent class init"""
+        """Choose the processed LMDB path using the dataset split and specification."""
         split_name = f"_{self.split}" if self.split != "all" else ""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_ap3_fused_fsapt{split_name}_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """Initialize LMDB environment"""
+        """Open the graph store and recover the stored length and processing cursor from metadata."""
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -998,13 +998,13 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             )
 
     def _close_lmdb(self):
-        """Close LMDB environment"""
+        """Release the dataset's open LMDB environment reference if present."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release database resources on collection of the dataset."""
         try:
             self._close_lmdb()
         except:
@@ -1098,7 +1098,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         )
 
     def _process_dimer_batch(self, batch_data_list):
-        """Process dimer batch with classical energies - same as original"""
+        """Attach classical electrostatic and induction predictions to the input graphs on CPU."""
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_fsapt_collate_update(batch_data_list)
@@ -1152,7 +1152,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 data.E_classical_ind = E_ind_dimer[j].cpu()
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Store data objects to LMDB"""
+        """Commit pickled graphs and the raw input cursor together, keeping the cursor distinct from the retained record count."""
         import pickle
 
         if self.lmdb_env is None:
@@ -1381,7 +1381,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear the record cache when the loader worker ID changes."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

@@ -675,7 +675,7 @@ class atomic_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """File-name part of a train or test split that has files of its own."""
+        """Return an underscore-prefixed split for spec 7 or ``'qca'`` unless reading all records; otherwise return an empty string."""
         has_split_files = self.spec_type in [7, "qca"] and self.split != "all"
         return f"_{self.split}" if has_split_files else ""
 
@@ -1124,15 +1124,7 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
 
 class atomic_induced_dipole_precomputed_dataset(Dataset):
-    """
-    Dataset that pre-computes hirshfeld volume ratios and valence widths
-    using an AtomTypeParamMPNN model during processing, storing them
-    alongside multipole moments for efficient induced dipole training.
-
-    This avoids the need to run atomtype_hfvr_model forward pass during training,
-    significantly speeding up training by computing these values once during
-    dataset processing.
-    """
+    """Precompute volume ratios and widths once per graph so the induced-dipole model can train without a live atom-type network."""
 
     def __init__(
         self,
@@ -1364,13 +1356,7 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
 
 class atomic_module_dataset_lmdb(Dataset):
-    """
-    LMDB-based dataset for atomic induced dipole training with efficient storage.
-
-    This dataset uses LMDB (Lightning Memory-Mapped Database) for efficient
-    storage and retrieval of processed atomic data, with worker-safe initialization
-    and LRU caching for performance.
-    """
+    """Store full and cutoff monomer graphs with multipoles and either predicted or file-backed volume ratios and widths."""
 
     def __init__(
         self,
@@ -1548,12 +1534,7 @@ class atomic_module_dataset_lmdb(Dataset):
         return state
 
     def __setstate__(self, state):
-        """
-        Restore the object's state after unpickling and reinitialize its LMDB environment.
-
-        The object's dictionary is updated from the given `state`, and any LMDB resources
-        are reopened so the instance is ready for use in the current process.
-        """
+        """Restore the pickled dataset attributes and reopen the environment in the receiving process."""
         self.__dict__.update(state)
         # Reinitialize LMDB in the new process
         self._init_lmdb()
@@ -1915,13 +1896,13 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             self.get = self.get_in_memory
 
     def _init_lmdb_path(self, root):
-        """Initialize LMDB path before parent class init"""
+        """Set the spec-specific AP-Net3 monomer LMDB path under ``processed``."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_monomer_ap3_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """Initialize LMDB environment"""
+        """Open the monomer environment and recover the number of stored records from metadata."""
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1963,13 +1944,13 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
                 return
 
     def _close_lmdb(self):
-        """Close LMDB environment"""
+        """Release the dataset's open LMDB environment reference if present."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release database resources on collection of the dataset."""
         try:
             self._close_lmdb()
         except:
@@ -1996,7 +1977,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Check if LMDB database exists and has data"""
+        """Report an existing store with positive metadata length or a placeholder requesting graph processing."""
         if self.force_reprocess:
             return ["file"]
 
@@ -2036,7 +2017,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """Store data objects to LMDB"""
+        """Write consecutive graph records and their updated length, cutoff and spec in one transaction."""
         import pickle
 
         if self.lmdb_env is None:
@@ -2059,7 +2040,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         self._length = start_idx + len(data_objects)
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """Process dataset and store in LMDB"""
+        """Store filtered monomers with float32 volume ratios and valence widths, skipping NaN ratios; the cutoff defaults to 5 Å."""
         idx = 0
         data_objects = []
         batch_size = 256  # Store in batches for efficiency
@@ -2121,7 +2102,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return
 
     def len(self):
-        """Return dataset length from LMDB metadata"""
+        """Return the cached or stored record count, falling back to zero if the store is unavailable."""
         if self._length is not None:
             return self._length
 
@@ -2139,7 +2120,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear the record cache when the loader worker ID changes."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

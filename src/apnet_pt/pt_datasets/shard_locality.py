@@ -212,7 +212,7 @@ class ShardBlockSampler(Sampler):
             self.num_samples = self.n_items
 
     def set_epoch(self, epoch: int) -> None:
-        """Re-draw the shard permutation for ``epoch``."""
+        """Select the integer epoch used to seed the next iteration; this does not consume any indices."""
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
@@ -259,7 +259,7 @@ class ShardBlockSampler(Sampler):
         return parts
 
     def _epoch_indices(self) -> List[int]:
-        """Sampler positions for the current epoch, in emission order."""
+        """Construct this rank's epoch order, accounting for worker blocks and the incomplete tail."""
         if not self.n_shards:
             return []
         rng = np.random.default_rng([self.seed, self.epoch])

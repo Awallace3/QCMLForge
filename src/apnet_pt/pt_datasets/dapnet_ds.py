@@ -109,10 +109,7 @@ class dapnet2_module_dataset(Dataset):
         qcel_molecules: Optional[List[qcel.models.Molecule]] = None,
         energy_labels: Optional[List[float]] = None,
     ):
-        """
-        spec_type definitions:
-            1. dapnet dataset for bfdb interaction energies
-        """
+        """Configure delta-labeled graphs under ``processed_delta``; spec 1 selects the BFDBext train/test files."""
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 8]
@@ -588,10 +585,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         qcel_molecules: Optional[List[qcel.models.Molecule]] = None,
         energy_labels: Optional[List[float]] = None,
     ):
-        """
-        spec_type definitions:
-            1. dapnet dataset for bfdb interaction energies
-        """
+        """Configure cached AP-Net2 features and the two target columns used to form signed differences."""
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 8, None]
@@ -964,7 +958,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Method for retrieving data when in_memory=True"""
+        """Index a stored block and offset in prebatched mode, otherwise index the in-memory records directly."""
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects

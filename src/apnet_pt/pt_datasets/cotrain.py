@@ -20,10 +20,11 @@ def shard_size_paired(
     rank: int,
     rng: np.random.Generator,
 ) -> list[np.ndarray]:
-    """Randomize steps and rank assignment while keeping adjacent sizes together.
+    """Assign one chunk per rank at each step while keeping neighboring sizes together.
 
-    Pass the same size-sorted chunks and RNG state on every rank. Pad the last
-    group by repeating batches from the tail, so all ranks take equal steps.
+    Supply the same size-sorted chunks and RNG state on every rank.
+    An incomplete group is padded by repeating chunks from the tail.
+    Returns the rank's shuffled list; a rank outside the world raises ValueError.
     """
     if not 0 <= rank < world_size:
         raise ValueError("rank must be in [0, world_size)")
@@ -46,10 +47,12 @@ def plan_joint_epoch(
     *,
     start_idx: int = 0,
 ) -> Iterator[tuple[np.ndarray, Sequence[np.ndarray]]]:
-    """Yield one TE batch and zero or more SAPT batches per optimizer step.
+    """Distribute SAPT batches across total-energy steps using integer boundaries.
 
-    Each input batch is used once per epoch. For a mid-epoch restart pass
-    the original sequences and the number of already consumed TE batches.
+    Yields a total-energy batch and its consecutive slice of SAPT batches,
+    possibly empty. ``start_idx`` resumes at a zero-based total-energy step
+    without redistributing earlier batches. An invalid start index or SAPT
+    data without total-energy steps raises ValueError.
     """
     if not 0 <= start_idx <= len(te) or (not len(te) and len(sapt)):
         raise ValueError("invalid start index or SAPT batches without TE steps")
@@ -60,7 +63,7 @@ def plan_joint_epoch(
 
 
 def _layout(group: torch.Tensor, counts: torch.Tensor) -> dict:
-    """Enumerate i < j in each contiguous group and index its padded slots."""
+    """Construct local and global atom indices for unordered pairs grouped by structure."""
     n = len(counts)
     offsets = counts.cumsum(0) - counts
     local = torch.arange(len(group)) - offsets[group]
@@ -90,7 +93,7 @@ def _digest(path: Path) -> str:
 def _read_arrays(
     root: Path, manifest: dict, schema: dict, verify: bool
 ) -> dict[str, np.ndarray]:
-    """Check dimensions and numeric kinds even when file hashing is disabled."""
+    """Load arrays with required shapes and dtype kinds, optionally verifying byte counts and SHA-256 digests."""
     arrays = {}
     for name, (shape, kinds) in schema.items():
         path = root / f"{name}.npy"
@@ -109,7 +112,7 @@ def _read_arrays(
 
 
 class _Split:
-    """Common storage and graph operations for contiguous atom arrays."""
+    """Shared manifest reader, row packer and continuous-coordinate graph builder for the two training stores."""
 
     def _load(
         self,
@@ -252,11 +255,7 @@ class _Split:
 
 
 class MinimalDimerStore(_Split):
-    """Read the six geometry and label arrays of a mastiff-classical-store-v1 split.
-
-    Atoms within each dimer must be ordered A then B. Coordinates are in
-    angstrom, charges in elementary charges and SAPT components in kcal/mol.
-    """
+    """Read two-fragment structures and targets from a split manifest and construct dimer and monomer layouts on demand."""
 
     def __init__(
         self,
@@ -292,7 +291,7 @@ class MinimalDimerStore(_Split):
         size_jitter: float = 0.15,
         shuffle_batches: bool = True,
     ) -> list[np.ndarray]:
-        """Pack by total dimer size, keeping oversized records as singletons."""
+        """Pack row indices under atom, unordered-pair and dimer budgets, preserving input order unless bucketing is enabled."""
         return self._pack(
             ids,
             max_atoms,
@@ -311,7 +310,14 @@ class MinimalDimerStore(_Split):
         r_cut: float = 4.5,
         include_mon_layout: bool = True,
     ) -> tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, dict | None]:
-        """Return graph, atom-is-B mask, fragment A charge, targets and monomer layout."""
+        """Build one CPU graph for a nonempty vector of dimer row indices.
+
+        The return tuple contains the graph dictionary, a Boolean B-fragment
+        mask per atom, fragment A charges, targets in row order and an
+        optional monomer layout. With ``include_mon_layout=False`` the last
+        item is None. Graph coordinates and targets are float64. An invalid
+        index or nonpositive or nonfinite cutoff raises ValueError.
+        """
         ids = self._ids(ids)
         charges = torch.from_numpy(self.charges[ids])
         batch, _ = self._graph(ids, charges.sum(1), r_cut)
@@ -328,11 +334,7 @@ class MinimalDimerStore(_Split):
 
 
 class CompactTEStore(_Split):
-    """Read ff4-compact-te-v1 energies (eV), forces (eV/angstrom) and dipoles.
-
-    ``groups`` specifies a shared ordering across splits. ``ref_eps`` maps
-    group to atomic number to reference energy in eV; absent entries use zero.
-    """
+    """Read total energies, forces and dipoles with group-specific atomic reference energies for joint training."""
 
     def __init__(
         self,
@@ -405,7 +407,7 @@ class CompactTEStore(_Split):
         size_jitter: float = 0.15,
         shuffle_batches: bool = True,
     ) -> list[np.ndarray]:
-        """Pack by structure size, keeping oversized records as singletons."""
+        """Pack total-energy rows by size within atom, unordered-pair and structure budgets, bucketing by default."""
         return self._pack(
             ids,
             max_atoms,
@@ -424,7 +426,14 @@ class CompactTEStore(_Split):
         r_cut: float = 4.5,
         include_strings: bool = False,
     ) -> dict:
-        """Return continuous graphs, original labels, their masks and reference sums."""
+        """Build a CPU graph dictionary with float64 coordinates, energies and forces.
+
+        Reference energies are summed by structure using its group and atomic
+        numbers. Energy validity is per structure, force validity per atom,
+        and dipoles are marked available only for neutral structures with a
+        dipole label. ``include_strings=True`` adds subset names. Out-of-range
+        atomic numbers raise ValueError.
+        """
         ids = self._ids(ids)
         charge = torch.from_numpy(self.charge[ids])
         batch, atoms = self._graph(ids, charge, r_cut)
