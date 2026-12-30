@@ -74,7 +74,13 @@ def default_element_init() -> dict:
 
 
 def phi_tau(u: Tensor, tau: float = TAU_AUF) -> Tensor:
-    return 0.5 * (u + torch.sqrt(u * u + tau * tau))
+    """Smooth positive filling without cancellation for depleted sites."""
+    root = torch.sqrt(u * u + tau * tau)
+    # For u < 0, root + u can round to zero and make the downstream
+    # polarizability square root singular. Rationalize that branch; abs keeps
+    # the unused denominator safe on positive inputs during backward.
+    tail = (0.5 * tau * tau) / (root + u.abs())
+    return torch.where(u < 0, tail, 0.5 * (u + root))
 
 
 def psi(x: Tensor, gamma: Tensor, eps: float = EPS_N) -> Tensor:

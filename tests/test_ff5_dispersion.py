@@ -6,6 +6,7 @@ from itertools import combinations
 import pytest
 import torch
 
+from apnet_pt.ff1.model import phi_tau
 from apnet_pt.ff1.trunk import ANG2BOHR
 from apnet_pt.ff2.batching import dimer_layout
 from apnet_pt.total_energy import FF5FullEnergy, compile_ff4, continuous_dimer_batch
@@ -191,6 +192,23 @@ def triangle(linear=False):
     alpha = torch.tensor([4, 6, 8], dtype=torch.double)
     eta = torch.tensor([0.3, 0.4, 0.5], dtype=torch.double)
     return xyz, alpha, eta
+
+
+@pytest.mark.parametrize("selected", [0, 1])
+def test_atm_depleted_site_backward(selected):
+    """A depleted site must not poison either its own or another system's loss."""
+    xyz, alpha, eta = triangle()
+    xyz = xyz.float().repeat(2, 1).requires_grad_()
+    u = torch.tensor([-8.0], dtype=torch.float32, requires_grad=True)
+    polar = torch.cat([alpha.float(), phi_tau(u, 1e-3), alpha[1:].float()])
+    energy = AtomicATM(beta=1.5, cutoff=10)(
+        xyz, polar, eta.float().repeat(2), layout([3, 3])
+    )[selected]
+    du, dr = torch.autograd.grad(energy, (u, xyz), create_graph=True)
+    (mixed,) = torch.autograd.grad(dr[3, 0], u)
+    assert torch.isfinite(du).all() and torch.isfinite(mixed).all()
+    assert (du.item() != 0) == (selected == 1)
+    assert (mixed.item() != 0) == (selected == 1)
 
 
 def test_atm_exact_sign_damping_and_padding():

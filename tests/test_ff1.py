@@ -8,6 +8,7 @@ import torch
 from apnet_pt.ff1 import FF1Model, ff1_loss
 from apnet_pt.ff1 import gordon1, physics
 from apnet_pt.ff1.batching import batch_from_dimers, with_coordinates
+from apnet_pt.ff1.model import phi_tau
 from apnet_pt.mastiff_classical import undamped_multipole_elst
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -60,6 +61,29 @@ def energy_and_forces(model, batch, column=None):
     e = pred.sum() if column is None else pred[:, column].sum()
     (grad,) = torch.autograd.grad(e, R)
     return pred.detach(), -grad, extra
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("tau", [1e-3, 1e-2])
+def test_phi_tau_depleted_population(device, tau):
+    """Small negative-tail fillings and their force derivatives must survive fp32."""
+    u = torch.tensor(
+        [-8., -3.7113, -1., -tau, 0., tau, 8.],
+        dtype=torch.float32, device=device, requires_grad=True,
+    )
+    y = phi_tau(u, tau)
+    (dy,) = torch.autograd.grad(y.sum(), u, create_graph=True)
+    (ddy,) = torch.autograd.grad(dy.sum(), u)
+    x = u.detach().double()
+    r = torch.sqrt(x.square() + tau**2)
+    ref = 0.5 * (r + x)
+    assert (y > 0).all()
+    torch.testing.assert_close(y, ref.float(), rtol=2e-6, atol=0)
+    torch.testing.assert_close(dy, (ref / r).float(), rtol=2e-6, atol=0)
+    tail = x <= tau
+    torch.testing.assert_close(
+        ddy[tail], (0.5 * tau**2 / r[tail]**3).float(), rtol=2e-6, atol=0
+    )
 
 
 # --- Gordon1 kernels -------------------------------------------------------
