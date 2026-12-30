@@ -39,6 +39,10 @@ CONTACT = [
     [0.417000, -8.166588, 0.739453, 1.433473],
     [0.417000, -8.166588, 0.739453, -1.433473],
 ]
+# The damped nuclear and electronic terms of AP-Net3 cancel from thousands of
+# kcal/mol, so in float32 the same dimer varies by about 1e-3 with its place in
+# the batch and the CPU.
+AP3_ATOL = 5e-3
 
 
 def _molecule(text):
@@ -213,7 +217,7 @@ def test_ap3_atoms_change_all_components_and_follow_valid_dimers(ap3):
     assert np.isnan(actual[0]).all()
     assert np.isfinite(actual[1:]).all()
     assert (abs(single - bare) > 1e-4).all()
-    np.testing.assert_allclose(actual[1:], [single, bare, single, field], atol=1e-3)
+    np.testing.assert_allclose(actual[1:], [single, bare, single, field], atol=AP3_ATOL)
 
 
 def test_ap3_isolated_external_atom_uses_supplied_charge(ap3):
@@ -232,8 +236,8 @@ def test_ap3_isolated_external_atom_uses_supplied_charge(ap3):
         external_atomic_numbers=[{"B": [1]}, {"B": [1]}],
     )
     assert np.isfinite(atoms).all()
-    assert abs(field[1, 0] - field[0, 0]) > 0.01
-    np.testing.assert_allclose(atoms[:, 0], field[:, 0], atol=1e-3)
+    assert abs(field[1, 0] - field[0, 0]) > 20 * AP3_ATOL
+    np.testing.assert_allclose(atoms[:, 0], field[:, 0], atol=AP3_ATOL)
 
 
 def test_ap3_atoms_keep_fixed_charges_and_isolated_qm_multipoles(ap3):
@@ -243,9 +247,10 @@ def test_ap3_atoms_keep_fixed_charges_and_isolated_qm_multipoles(ap3):
     water = _water_at(-3, 2)
     water[0][0] = -0.64
     probe = [[0.37, -3.5, 8.0, 1.0]]
+    # One dimer per batch: both have the same graph, so its rounding cancels.
     atoms, mixed = ap3.predict_qcel_mols(
         [mol, mol],
-        batch_size=2,
+        batch_size=1,
         external_potentials=[{"A": water}, {"A": water, "B": probe}],
         external_mode="atoms",
         external_atomic_numbers=[{"A": OHH}, {"A": OHH, "B": [0]}],
