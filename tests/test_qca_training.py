@@ -6,6 +6,7 @@ needed. tests/test_qca_examples_snowflake.py covers real records.
 
 import json
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_module_dataset_lmdb,
 )
 from apnet_pt.pt_datasets.cotrain import CompactTEStore, MinimalDimerStore
+from apnet_pt.pt_datasets.dapnet_ds import _feature_key
 from qcmlforge import qca_training as qt
 from qcmlforge import splits
 
@@ -979,6 +981,13 @@ def test_combine_levels_needs_the_same_geometry():
         qt.combine_levels({HF: levels[0]})
 
 
+def test_combine_levels_names_a_level_without_rows():
+    done = qt.interaction_energies(_manybody({"dimer0": -1.0}), SPEC)
+    for levels in ({HF: done, MP2: done.iloc[:0]}, {MP2: pd.DataFrame(), HF: done}):
+        with pytest.raises(ValueError, match=f"{re.escape(MP2)}.* has no rows"):
+            qt.combine_levels(levels)
+
+
 def test_write_levels_rejects_missing_energies(tmp_path):
     df = _levels()
     df.loc[2, MP2] = np.nan
@@ -1050,3 +1059,17 @@ def test_dapnet2_qca_files_need_a_backbone(tmp_path):
             ds_root=str(tmp_path), ds_spec_type="qca", ds_m1=HF, ds_m2=MP2,
             ignore_database_null=False, use_GPU=False,
         )
+
+
+def test_dapnet2_feature_key_needs_weights_and_follows_the_cutoffs():
+    atom_model = AtomModel(use_GPU=False).model
+    keys = set()
+    for r_cut in (5.0, 4.0):
+        torch.manual_seed(0)
+        backbone = APNet2Model(atom_model=atom_model, r_cut=r_cut, use_GPU=False)
+        with pytest.raises(ValueError, match="no weights yet"):
+            _feature_key(backbone)
+        backbone.model(**backbone.example_input())
+        keys.add(_feature_key(backbone))
+        assert _feature_key(backbone) in keys
+    assert len(keys) == 2

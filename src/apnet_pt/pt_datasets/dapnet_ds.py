@@ -537,11 +537,18 @@ class dapnet2_module_dataset(Dataset):
 
 
 def _feature_key(ap_model, *settings):
-    """Short hash of what the stored pair features depend on: the weights of the
-    APNet2 backbone and its atomic model, and `settings`."""
+    """Short hash of what the stored pair features depend on: the weights and
+    settings (such as cutoffs) of the APNet2 backbone and its atomic model, and
+    `settings`."""
     digest = hashlib.sha256(repr(settings).encode())
     for model in (ap_model.atom_model, ap_model.model):
+        digest.update(repr(sorted(model.get_config().items())).encode())
         for name, value in sorted(model.state_dict().items()):
+            if torch.nn.parameter.is_lazy(value):
+                raise ValueError(
+                    "the APNet2 backbone has no weights yet; load a checkpoint "
+                    "or train it before dAPNet2 learns from its features"
+                )
             digest.update(name.replace("_orig_mod.", "").encode())
             digest.update(value.detach().cpu().numpy().tobytes())
     return digest.hexdigest()[:12]

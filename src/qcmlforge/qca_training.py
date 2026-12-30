@@ -294,6 +294,8 @@ def combine_levels(levels: dict[str, pd.DataFrame]) -> pd.DataFrame:
         raise ValueError("give at least two levels of theory")
     tables = {}
     for name, df in levels.items():
+        if df.empty:
+            raise ValueError(f"{name!r} has no rows; are its records complete?")
         energy = "IE" if "IE" in df else "Total_aug"
         if df["entry_name"].duplicated().any():
             raise ValueError(f"{name!r} has more than one row for some entries")
