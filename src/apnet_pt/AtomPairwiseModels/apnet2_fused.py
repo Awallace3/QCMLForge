@@ -908,6 +908,7 @@ class APNet2_AM_Model:
         if not ignore_database_null and self.dataset is None and not ds_split_db:
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one fused graph dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return dataset_class(
                     root=ds_root,
                     r_cut=r_cut,
@@ -939,6 +940,7 @@ class APNet2_AM_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the fused graph training and selection datasets in that order, applying ``fp`` to both."""
                 return [
                     dataset_class(
                         root=ds_root,

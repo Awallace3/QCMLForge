@@ -169,6 +169,7 @@ class DimerProp(nn.Module):
         """
 
         def _infer_nested_r_cut(model):
+            """Follow nested atom models to the first cutoff or return None if none is exposed."""
             current = model
             while current is not None:
                 if hasattr(current, "r_cut"):
@@ -1839,31 +1840,7 @@ def monomer_induced_dipole_torch(
         thole_param,
         thole_type="direct",
     ):
-        """
-        Compute Thole-damped interaction tensors and distance measures between two sets of atoms for a list of pair indices.
-
-        Parameters:
-            Ri (Tensor): Coordinates of source atoms (units: atomic units).
-            Rj (Tensor): Coordinates of target atoms (units: atomic units).
-            e_source (LongTensor): 1D indices selecting source atoms for each pair.
-            e_target (LongTensor): 1D indices selecting target atoms for each pair.
-            alpha_i (Tensor): Per-atom polarizabilities for source atoms.
-            alpha_j (Tensor): Per-atom polarizabilities for target atoms.
-            thole_param (float or Tensor): Thole damping parameter (scalar or per-pair).
-            thole_type (str): Either "direct" or "mutual", selects the Thole damping variant.
-
-        Returns:
-            dR (Tensor): Pairwise scalar distances (Angstrom).
-            dR_xyz (Tensor): Pairwise displacement vectors (Angstrom) from source to target.
-            oodR (Tensor): 1.0 / dR (inverse distances).
-            T1 (Tensor): Rank-1 interaction tensor (field) for each pair, Thole-damped.
-            T2 (Tensor): Rank-2 interaction tensor (field gradient) for each pair, Thole-damped.
-
-        Notes:
-            - Distances and displacement vectors are converted from atomic units to Angstrom.
-            - Short-range pairs below the configured screening distance are replaced with safe values and their damping factors set to zero to avoid singularities.
-            - `thole_type="mutual"` applies mutual Thole damping; otherwise direct Thole damping is used.
-        """
+        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -2774,6 +2751,7 @@ class AM_DimerParam_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one fused dimer dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return ap2_fused_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -2810,6 +2788,7 @@ class AM_DimerParam_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the fused dimer training and selection datasets in that order, applying ``fp`` to both."""
                 return [
                     ap2_fused_module_dataset(
                         root=ds_root,

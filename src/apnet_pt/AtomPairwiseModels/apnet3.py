@@ -870,6 +870,7 @@ class APNet3Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one AP-Net3 dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return apnet3_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -898,6 +899,7 @@ class APNet3Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the AP-Net3 training and test datasets in that order, applying ``fp`` to both."""
                 return [
                     apnet3_module_dataset(
                         root=ds_root,

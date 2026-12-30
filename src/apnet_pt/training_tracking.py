@@ -1248,6 +1248,7 @@ def _resolved_training_config(
     parameters = list(model.parameters()) if model is not None else []
 
     def count_parameters(*, trainable_only: bool) -> int | None:
+        """Count elements, optionally only trainable ones, returning None for uninitialized lazy parameters."""
         total = 0
         try:
             for parameter in parameters:

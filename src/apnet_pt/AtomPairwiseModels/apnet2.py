@@ -927,6 +927,7 @@ class APNet2Model:
         if not ignore_database_null and self.dataset is None and not ds_split_db:
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one AP-Net2 dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return apnet2_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -959,6 +960,7 @@ class APNet2Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the AP-Net2 training and test datasets in that order, applying ``fp`` to both."""
                 return [
                     apnet2_module_dataset(
                         root=ds_root,

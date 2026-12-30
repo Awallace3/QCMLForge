@@ -1199,6 +1199,7 @@ class APNet3D3_AtomType_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one AP-Net3-D3 dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 if use_precomputed_classical:
                     return self.dataset_class(
                         root=ds_root,
@@ -1264,6 +1265,7 @@ class APNet3D3_AtomType_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the AP-Net3-D3 training and selection datasets in that order, applying ``fp`` to both."""
                 if use_precomputed_classical or ds_type == "fsapt_energies":
                     return [
                         self.dataset_class(
@@ -1403,6 +1405,7 @@ class APNet3D3_AtomType_Model:
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         def _mark_dual_monomer_calls(info):
+            """Annotate the shared model as called twice without duplicating its parameter count."""
             info.n_calls = 2
             info.call_note = (
                 "run separately for monomer A and monomer B (shared weights)"
@@ -1410,6 +1413,7 @@ class APNet3D3_AtomType_Model:
             return info
 
         def _subtract_counts(info, child_info):
+            """Deduct child parameters from both parent counts in place, clamping each count at zero."""
             info.n_params = max(0, info.n_params - child_info.n_params)
             info.n_params_total = max(
                 0, info.n_params_total - child_info.n_params_total

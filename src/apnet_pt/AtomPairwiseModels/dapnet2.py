@@ -449,6 +449,7 @@ class APNet2_dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one delta graph dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return dapnet2_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -479,6 +480,7 @@ class APNet2_dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the delta graph training and test datasets in that order, applying ``fp`` to both."""
                 return [
                     dapnet2_module_dataset(
                         root=ds_root,
@@ -1675,6 +1677,7 @@ class dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one cached feature dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return dapnet2_module_dataset_apnetStored(
                     root=ds_root,
                     r_cut=r_cut,
@@ -1705,6 +1708,7 @@ class dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the cached feature training and test datasets in that order, applying ``fp`` to both."""
                 return [
                     dapnet2_module_dataset_apnetStored(
                         root=ds_root,

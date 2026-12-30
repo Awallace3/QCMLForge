@@ -880,17 +880,7 @@ class APNet3_AtomType_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Create and return a configured dataset instance for this model.
-
-                When `use_precomputed_classical` is true, returns an instance of `self.dataset_class` configured with the model's dimer property model and dataset options; otherwise returns an `ap2_fused_module_dataset` instance configured with equivalent dataset options.
-
-                Parameters:
-                        fp (bool): If true, force reprocessing of on-disk dataset artifacts; defaults to `ds_force_reprocess`.
-
-                Returns:
-                        Dataset: A dataset object ready for training or evaluation (type depends on `use_precomputed_classical`).
-                """
+                """Open one AP-Net3 fused dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 if use_precomputed_classical:
                     return self.dataset_class(
                         root=ds_root,
@@ -947,17 +937,7 @@ class APNet3_AtomType_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Create and return paired train and test dataset instances configured for the current model and dataset settings.
-
-                When `use_precomputed_classical` is true or `ds_type` equals "fsapt_energies", this returns instances of `self.dataset_class`; otherwise it returns instances of `ap2_fused_module_dataset`. Both datasets are constructed with the same configuration but with `split` set to "train" and "test", respectively.
-
-                Parameters:
-                    fp (bool): Override for the `force_reprocess` flag passed to the dataset constructors.
-
-                Returns:
-                    list: A two-element list [train_dataset, test_dataset] containing the constructed dataset objects.
-                """
+                """Return the AP-Net3 fused training and selection datasets in that order, applying ``fp`` to both."""
                 if use_precomputed_classical or ds_type == "fsapt_energies":
                     return [
                         self.dataset_class(
@@ -1068,6 +1048,7 @@ class APNet3_AtomType_Model:
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         def _mark_dual_monomer_calls(info):
+            """Annotate the shared model as called twice without duplicating its parameter count."""
             info.n_calls = 2
             info.call_note = (
                 "run separately for monomer A and monomer B (shared weights)"
@@ -1075,6 +1056,7 @@ class APNet3_AtomType_Model:
             return info
 
         def _subtract_counts(info, child_info):
+            """Deduct child parameters from both parent counts in place, clamping each count at zero."""
             info.n_params = max(0, info.n_params - child_info.n_params)
             info.n_params_total = max(
                 0, info.n_params_total - child_info.n_params_total

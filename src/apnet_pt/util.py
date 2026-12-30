@@ -356,6 +356,7 @@ def load_dimer_dataset(
 
         def extract_mol_data(mol):
             # Slicing is ~100x faster than get_fragment, which revalidates.
+            """Slice the first two fragments into float32 ångström arrays, int64 atomic numbers and total fragment charges."""
             geometry = np.asarray(mol.geometry, dtype=np.float32).reshape(-1, 3)
             geometry = geometry * np.float32(constants.au2ang)
             numbers = np.asarray(mol.atomic_numbers, dtype=np.int64)
@@ -444,6 +445,7 @@ def load_atomic_module_graph_dataset(
     """
 
     def distance_matrix(r):
+        """Return the square matrix of Euclidean distances in the input coordinate units."""
         v = np.sqrt(
             np.sum(np.square(r[:, np.newaxis, :] - r[np.newaxis, :, :]), axis=-1)
         )
@@ -452,6 +454,7 @@ def load_atomic_module_graph_dataset(
     if edge_function == "Bessel":
         # @jit(nopython=True, parallel=True)
         def vec_func(R_ij):
+            """Return a dense Bessel feature matrix and both orientations for every ordered nonself pair below the cutoff."""
             edge_feature_vector = np.zeros((len(R_ij), len(R_ij)), dtype=np.float64)
             edge_index = []
             for i in range(R_ij.shape[0]):
@@ -466,6 +469,7 @@ def load_atomic_module_graph_dataset(
             return edge_feature_vector, edge_index
 
         def edge_function_system(R, r_c):
+            """Print the distances and return edge indices before features, using the enclosing cutoff rather than ``r_c``."""
             edge_index = []
             dis_matrix = distance_matrix(R)
             print("dis_matrix:", dis_matrix)
@@ -475,6 +479,7 @@ def load_atomic_module_graph_dataset(
 
         def edge_function_R(Rs, Zs, r_c):
             # edge_indices = []
+            """Build one graph per geometry, retaining the dense feature matrix as ``edge_attr``."""
             edge_feature_vectors = []
             dataset = []
             for i in range(len(Rs)):

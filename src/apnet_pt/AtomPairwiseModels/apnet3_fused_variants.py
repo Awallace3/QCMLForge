@@ -805,20 +805,7 @@ class APNet3_AtomType_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Construct and return a dataset instance configured for the model.
-
-                Chooses between the configured dataset_class (when precomputed classical terms are used)
-                and the legacy ap2_fused_module_dataset otherwise, passing through dataset configuration
-                options (cuts, sizes, batching, seed, storage and device/memory flags).
-
-                Parameters:
-                    fp: Override for the dataset `force_reprocess` flag; passed through to the dataset constructor.
-
-                Returns:
-                    A dataset object instance created by either `self.dataset_class(...)` or `ap2_fused_module_dataset(...)`,
-                    configured with the model's dataset-related parameters.
-                """
+                """Open one AP-Net3 variant dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 if use_precomputed_classical:
                     return self.dataset_class(
                         root=ds_root,
@@ -875,15 +862,7 @@ class APNet3_AtomType_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Constructs and returns train/test dataset instances based on current configuration and whether precomputed classical terms or FSAPT data are used.
-
-                Parameters:
-                        fp (bool): Whether to force reprocessing of raw data when creating the datasets.
-
-                Returns:
-                        list: A two-element list [train_dataset, test_dataset] of dataset objects configured with the model's dataset parameters, ready for training and evaluation.
-                """
+                """Return the AP-Net3 variant training and selection datasets in that order, applying ``fp`` to both."""
                 if use_precomputed_classical or ds_type == "fsapt_energies":
                     return [
                         self.dataset_class(

@@ -368,26 +368,7 @@ class InducedDipoleMPNN(torch.nn.Module):
             thole_param,
             apply_screening=False,
         ):
-            """
-            Compute interatomic distance quantities and Thole-damped interaction tensors for pairs of atoms.
-
-            Parameters:
-                Ri (torch.Tensor): Positions of source atoms (shape [N_source, 3], atomic units or consistent units).
-                Rj (torch.Tensor): Positions of target atoms (shape [N_target, 3], same units as Ri).
-                e_source (torch.Tensor): Edge source indices mapping each edge to a source atom (shape [E], long).
-                e_target (torch.Tensor): Edge target indices mapping each edge to a target atom (shape [E], long).
-                alpha_i (torch.Tensor): Per-atom polarizabilities for source atoms (shape [N_source]).
-                alpha_j (torch.Tensor): Per-atom polarizabilities for target atoms (shape [N_target]).
-                thole_param (float or torch.Tensor): Thole damping parameter (scalar or per-edge tensor) controlling short-range damping.
-                apply_screening (bool): If True, compute tensors using the "direct" (screened) Thole damping; otherwise use mutual damping.
-
-            Returns:
-                dR (torch.Tensor): Interatomic distances for each edge (shape [E], in atomic units after internal conversion).
-                dR_xyz (torch.Tensor): Vector from source to target for each edge (shape [E, 3], in atomic units after internal conversion).
-                oodR (torch.Tensor): Inverse distance (1 / dR) for each edge (shape [E]).
-                T1 (torch.Tensor): Thole-damped rank-1 field tensor for each edge (shape [E, 3]); gives the field at target due to a unit dipole at source.
-                T2 (torch.Tensor): Thole-damped rank-2 interaction tensor for each edge (shape [E, 3, 3]); gives the field gradient (dipole–dipole coupling) between atoms.
-            """
+            """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
             dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
             dR_xyz = dR_xyz_ang / constants.au2ang
             dR = dR_ang / constants.au2ang
@@ -690,27 +671,7 @@ class InducedDipoleMPNN(torch.nn.Module):
             apply_screening=False,
             screening_factors=None,
         ):
-            """
-            Compute per-edge distance and interaction tensors (Thole-damped) for pairs of atoms, optionally modulated by NN-derived screening factors.
-
-            Parameters:
-                Ri (torch.Tensor): Atomic positions [N, 3] in Angstrom.
-                Rj (torch.Tensor): Atomic positions [N, 3] in Angstrom (same as Ri for intra-molecular use).
-                e_source (torch.LongTensor): Edge source indices [E].
-                e_target (torch.LongTensor): Edge target indices [E].
-                alpha_i (torch.Tensor): Per-atom polarizabilities [N] (in atomic units).
-                alpha_j (torch.Tensor): Per-atom polarizabilities [N] (in atomic units).
-                thole_param (float): Thole damping parameter controlling short-range damping.
-                apply_screening (bool, optional): If True, compute direct (screened) Thole damping; if False, compute mutual (unscreened) damping. Default False.
-                screening_factors (torch.Tensor, optional): Per-edge screening factors [E] in [0, 1] that scale the direct-damping factors when apply_screening is True. 0 = fully screened, 1 = no screening.
-
-            Returns:
-                dR (torch.Tensor): Scalar interatomic distances per edge [E] in atomic units (Bohr).
-                dR_xyz (torch.Tensor): Vector displacement per edge [E, 3] in atomic units (Bohr).
-                oodR (torch.Tensor): Elementwise reciprocal of distances [E] (1 / dR).
-                T1 (torch.Tensor): Rank-1 Thole-damped field tensor per edge [E, 3].
-                T2 (torch.Tensor): Rank-2 Thole-damped field-gradient tensor per edge [E, 3, 3].
-            """
+            """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2. Apply learned screening only to the direct field."""
             dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
             dR_xyz = dR_xyz_ang / constants.au2ang
             dR = dR_ang / constants.au2ang
@@ -1324,18 +1285,7 @@ class InducedDipoleModel:
             print("Setting up dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Create and return the dataset instance selected by the surrounding configuration flags.
-
-                Parameters:
-                        fp (bool): If True, force reprocessing of dataset files when constructing the dataset.
-
-                Returns:
-                        A dataset object chosen based on configuration:
-                        - LMDB-backed dataset when `ds_use_lmdb` is True.
-                        - Precomputed induced-dipole dataset when `precompute_hfvr` is True and LMDB is not used.
-                        - Standard `atomic_module_dataset` otherwise.
-                """
+                """Select the LMDB, precomputed-property or ordinary monomer dataset, passing ``fp`` as the reprocessing flag."""
                 if ds_use_lmdb:
                     # Use LMDB-based dataset
                     from apnet_pt.atomic_datasets import (
@@ -1389,15 +1339,7 @@ class InducedDipoleModel:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """
-                Builds and returns paired training and test atomic_module_dataset instances.
-
-                Parameters:
-                        fp (bool): If True, forces dataset reprocessing when creating each dataset split. Defaults to the outer-scope ds_force_reprocess.
-
-                Returns:
-                        list: [train_dataset, test_dataset] where each element is an atomic_module_dataset for the corresponding split.
-                """
+                """Return the monomer training and test datasets in that order, applying ``fp`` to both."""
                 return [
                     atomic_module_dataset(
                         root=ds_root,

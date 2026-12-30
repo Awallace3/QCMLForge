@@ -605,6 +605,7 @@ class AtomModel:
             print("Setting up dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one multipole dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
                 return atomic_module_dataset(
                     root=ds_root,
                     testing=ds_testing,
@@ -624,6 +625,7 @@ class AtomModel:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the multipole training and selection datasets in that order, applying ``fp`` to both."""
                 return [
                     atomic_module_dataset(
                         root=ds_root,

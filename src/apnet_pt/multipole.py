@@ -1545,6 +1545,7 @@ def dimer_induced_dipole_torch(
 
     # Note: need to include Thole damping here...
     def distance_tensors(Ri, Rj, e_source, e_target, alpha_A=None, alpha_B=None):
+        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -2065,7 +2066,7 @@ def monomer_induced_dipole_torch(
     def distance_tensors(
         Ri, Rj, e_source, e_target, alpha_i, alpha_j, thole_param, apply_screening=False
     ):
-        """Calculate interaction tensors between atoms with optional screening"""
+        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang

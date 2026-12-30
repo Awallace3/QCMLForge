@@ -646,6 +646,7 @@ class AtomHirshfeldModel:
         total_loss = 0.0
 
         def _concat_or_empty(error_tensors):
+            """Concatenate residuals along the first axis or return an empty vector if no batches contributed."""
             if error_tensors:
                 return torch.cat(error_tensors)
             return torch.empty(0)
@@ -716,6 +717,7 @@ class AtomHirshfeldModel:
         t1 = time.time()
 
         def _mean_abs(error_tensor):
+            """Return the scalar MAE, using zero for an empty residual tensor."""
             if error_tensor.numel() == 0:
                 return 0.0
             return torch.mean(torch.abs(error_tensor)).item()

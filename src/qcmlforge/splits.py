@@ -164,6 +164,7 @@ def by_group(group: Group) -> Splitter:
     """
 
     def splitter(df, fractions, existing, seed):
+        """Assign whole groups to test then validation, respecting existing assignments and leaving the remaining rows for training."""
         keys, entries = group_keys(df, group), _entries(df)
         held_out = [name for name in ("test", "val") if name in fractions]
         sizes = _target_sizes(len(np.unique(entries)), fractions, held_out, not existing)
@@ -183,15 +184,17 @@ def by_group(group: Group) -> Splitter:
         n_free = {key: len(rows) for key, rows in rows_of.items()}
 
         def free_rows(key: str) -> tuple[list[int], int]:
+            """Return the group's unassigned rows and the number of distinct entries they represent."""
             rows = [row for row in rows_of[key] if labels[row] == "train"]
             return rows, len(np.unique(entries[rows]))
 
         def emptied_by(rows: list[int]) -> list[str]:
-            """Groups that have no free rows left once `rows` are taken."""
+            """Identify groups that would lose all remaining candidates if these rows were selected."""
             taken = Counter(key for row in rows for key in keys[row] if key in n_free)
             return [key for key, count in taken.items() if n_free[key] == count]
 
         def take(rows: list[int], name: str) -> None:
+            """Label the selected rows and decrement the remaining counts of every group they touch."""
             labels[rows] = name
             for row in rows:
                 for key in keys[row]:

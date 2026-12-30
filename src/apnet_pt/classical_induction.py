@@ -178,6 +178,7 @@ def drudeOpt(
     """
 
     def Uind_min(Dij):
+        """Evaluate the induction objective at trial shell displacements with all other pair inputs fixed."""
         return Uind(Rij, Dij, Qi_shell, Qj_shell, Qi_core, Qj_core, u_scale, k, reshape)
 
     # Use torchmin for minimization (here, method is assumed to be 'BFGS')

@@ -92,7 +92,7 @@ def predict_timing(method, input_values):
 
     # Evaluate the polynomial combination
     def evaluate_polynomial_combination(coeffs_list, X_values, degrees, operators):
-        """Evaluate the polynomial model for a single data point"""
+        """Evaluate coefficients in ascending powers, then combine variable polynomials from left to right in log-time space."""
         prediction = 0.0
 
         for i, (X_val, degree, poly_coeffs) in enumerate(
