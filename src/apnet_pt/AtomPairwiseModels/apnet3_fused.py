@@ -6,7 +6,11 @@ import warnings
 import time
 from ..AtomModels.ap2_atom_model import AtomMPNN
 from ..atomic_datasets import selection_split
-from ..external_potential import predict_fused_with_field, prepare_external_potentials
+from ..external_potential import (
+    collate_with_external_atoms,
+    predict_fused_with_field,
+    prepare_external_potentials,
+)
 from ..pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     APNet2_fused_DataLoader,
@@ -526,7 +530,9 @@ class APNet3_AtomType_MPNN(nn.Module):
 
         if self.use_precomputed_classical:
             if return_multipoles:
-                raise ValueError("Field evaluation requires use_precomputed_classical=False")
+                raise ValueError(
+                    "External potentials require use_precomputed_classical=False"
+                )
             mA, mB = self.dimer_prop_model(batch)
         else:
             E_classical, mA, mB = self.dimer_prop_model(batch)
@@ -1664,6 +1670,7 @@ class APNet3_AtomType_Model:
         return_classical_pairs=False,
         external_potentials: list[dict | None] | None = None,
         external_mode: str = "field",
+        external_atomic_numbers: list[dict | None] | None = None,
     ):
         """
         Predict energies for a list of QCEngine dimer molecules in batches using the model's current weights.
@@ -1680,9 +1687,11 @@ class APNet3_AtomType_Model:
             external_potentials: One Psi4-style mapping per dimer, or None for
                 a bare dimer. Keys A/B assign [q, x, y, z] rows (e, bohr) to
                 monomers. Only dimer energies support external potentials.
-            external_mode: Only "field" is supported. Fixed charges interact
-                with the opposite monomer's permanent multipoles without
-                damping or polarization. Only electrostatics changes.
+            external_mode: "field" adds undamped electrostatics only. "atoms"
+                includes selected sites in the pair graph and induction with
+                fixed charges and zero permanent dipoles and quadrupoles.
+            external_atomic_numbers: Per-dimer A/B element numbers for "atoms".
+                Use zero to leave a site in the field.
 
         Returns:
             If `model.return_hidden_states` is True:
@@ -1715,11 +1724,11 @@ class APNet3_AtomType_Model:
 
         N = len(mols)
         if external_potentials is not None:
-            if external_mode != "field":
-                raise ValueError("AP-Net3 supports only external_mode='field'")
             if return_pairs or return_classical_pairs or self.model.return_hidden_states:
                 raise ValueError("external_potentials only support dimer energies")
-            external = prepare_external_potentials(N, external_potentials)
+            external = prepare_external_potentials(
+                N, external_potentials, external_mode, external_atomic_numbers
+            )
         predictions = np.full((N, 4), np.nan)
         if return_pairs:
             pairwise_energies = []
@@ -1761,15 +1770,22 @@ class APNet3_AtomType_Model:
                     pairwise_elst_energies.extend([] for _ in all_indices)
                     pairwise_ind_energies.extend([] for _ in all_indices)
                 continue
-            dimer_batch = ap3_fused_collate_update_no_target(data)
-            dimer_batch.to(device=self.device)
             rows = [i + j for j in valid_indices]
             if external_potentials is not None:
-                points = [external[row][1] for row in rows]
+                atoms, points = zip(*(external[row] for row in rows))
+                dimer_batch = collate_with_external_atoms(
+                    data,
+                    atoms,
+                    r_cut,
+                    r_cut_im,
+                    ap3_fused_collate_update_no_target,
+                    predict_external_parameters=True,
+                ).to(self.device)
                 predictions[rows] = predict_fused_with_field(
                     self.model, dimer_batch, points
                 )
                 continue
+            dimer_batch = ap3_fused_collate_update_no_target(data).to(self.device)
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
                 E_sr_dimer, E_sr, E_elst, E_ind, hAB, hBA, cutoff = preds

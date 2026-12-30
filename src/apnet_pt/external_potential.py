@@ -8,7 +8,7 @@ As in psi4's F-SAPT, charges interact with everything on the other side, and the
 interaction between the charges of A and those of B counts as electrostatics.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -120,20 +120,114 @@ def prepare_external_potentials(
     ]
 
 
-def add_external_atoms(q, mu, quad, atom_index, external_index, external_charge):
-    """Multipoles of all atoms in the graph, in its order.
+def _isolate_external_atoms(
+    graph: "Data", is_external: torch.Tensor, charge: torch.Tensor
+) -> None:
+    """Separate QM and external sites for atomic message passing and charge sums.
 
-    External atoms keep the charge they were given and have no dipole or
-    quadrupole; the others keep what the atomic model predicts for the isolated
-    QM monomer.
+    Keep the full pair graph intact. Its atomic submodel can then predict
+    parameters for the external sites without changing QM multipoles.
     """
-    n = atom_index.numel() + external_index.numel()
-    q, mu, quad = (
-        x.new_zeros((n, *x.shape[1:])).index_copy(0, atom_index, x)
-        for x in (q, mu, quad)
+    src, dst = graph.edge_index
+    graph.edge_index = graph.edge_index[:, is_external[src] == is_external[dst]]
+
+    # Each dimer contributes its QM group followed by any external group.
+    groups = 2 * graph.molecule_ind + is_external.long()
+    active, graph.molecule_ind, graph.natom_per_mol = torch.unique_consecutive(
+        groups, return_inverse=True, return_counts=True
     )
-    q = q.index_copy(0, external_index, external_charge.to(q.dtype).reshape(-1, 1))
-    return q, mu, quad
+    totals = charge.new_zeros(2 * graph.total_charge.numel())
+    totals[::2] = graph.total_charge.reshape(-1)
+    totals.index_add_(0, groups[is_external], charge)
+    graph.total_charge = totals[active]
+
+
+def collate_with_external_atoms(
+    data: Sequence["Data"],
+    external_atoms: Sequence[Mapping[str, ExternalCharges]],
+    r_cut: float,
+    r_cut_im: float,
+    collate: Callable[[Sequence["Data"]], "Data"],
+    *,
+    predict_external_parameters: bool = False,
+) -> "Data":
+    """Append external atoms to each fused pair graph before batching.
+
+    Pass the model's usual inference collator. By default the atomic model
+    sees only QM sites. Enable predicted external parameters for models that
+    also need atomic features such as damping widths on the added sites.
+    """
+    from .pt_datasets.ap2_fused_ds import dimer_fused_data
+
+    if len(data) != len(external_atoms):
+        raise ValueError("give one set of external atoms per dimer")
+    if not any(len(sites[side]) for sites in external_atoms for side in "AB"):
+        return collate(data)
+    extended = [
+        dimer_fused_data(
+            RA=np.concatenate([dimer.RA.numpy(), atoms["A"].R]),
+            ZA=np.concatenate([dimer.ZA.numpy(), atoms["A"].Z]),
+            TQA=dimer.total_charge_A,
+            RB=np.concatenate([dimer.RB.numpy(), atoms["B"].R]),
+            ZB=np.concatenate([dimer.ZB.numpy(), atoms["B"].Z]),
+            TQB=dimer.total_charge_B,
+            dimer_ind=n,
+            r_cut=r_cut,
+            r_cut_im=r_cut_im,
+            check_validity=False,  # a lone external atom has no edges
+        )
+        for n, (dimer, atoms) in enumerate(zip(data, external_atoms))
+    ]
+    batch = collate(extended)
+    if not predict_external_parameters:
+        qm = collate(data)
+        batch.batch_atomic_A = qm.batch_atomic_A
+        batch.batch_atomic_B = qm.batch_atomic_B
+    for side in "AB":
+        # The collator keeps each monomer's QM sites followed by its MM sites.
+        key = f"Z{side}"
+        mask = torch.cat([
+            torch.arange(len(full[key])) >= len(original[key])
+            for original, full in zip(data, extended)
+        ])
+        charges = torch.as_tensor(
+            np.concatenate([atoms[side].q for atoms in external_atoms]),
+            dtype=torch.float32,
+        )
+        batch[f"external_index_{side}"] = torch.where(mask)[0]
+        batch[f"external_charge_{side}"] = charges
+        if predict_external_parameters:
+            _isolate_external_atoms(batch[f"batch_atomic_{side}"], mask, charges)
+        else:
+            batch[f"atom_index_{side}"] = torch.where(~mask)[0]
+    return batch
+
+
+def add_external_atoms(
+    q: torch.Tensor,
+    mu: torch.Tensor,
+    quad: torch.Tensor,
+    atom_index: torch.Tensor | None,
+    external_index: torch.Tensor,
+    external_charge: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Combine isolated QM multipoles with fixed external charges in graph order.
+
+    Pass the QM indices for predictions covering only QM sites, or None if
+    predictions already span the full graph. External sites have no permanent
+    dipoles or quadrupoles.
+    """
+    if atom_index is None:
+        mu = mu.index_fill(0, external_index, 0)
+        quad = quad.index_fill(0, external_index, 0)
+    else:
+        n = atom_index.numel() + external_index.numel()
+        q, mu, quad = (
+            x.new_zeros((n, *x.shape[1:])).index_copy(0, atom_index, x)
+            for x in (q, mu, quad)
+        )
+    fixed = external_charge.to(q.dtype).reshape(-1, *q.shape[1:])
+    return q.index_copy(0, external_index, fixed), mu, quad
 
 
 def point_charge_energy(

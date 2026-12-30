@@ -18,6 +18,7 @@ from qcml_dftd3.d3 import d3, resolve_d3_damping_parameters
 
 from .. import constants
 from .. import model_io
+from ..external_potential import add_external_atoms
 from ..training_tracking import (
     TrackerBackend,
     WandbConfig,
@@ -523,12 +524,25 @@ class DimerProp(nn.Module):
         #     raise ValueError("Electrostatic energy is NaN")
         return torch.vstack((Elst, Indu)).T, v_A, v_B
 
+    def _ap3_properties(self, batch: Data, side: str) -> tuple:
+        """Keep learned site parameters and fix MM multipoles before induction."""
+        props = self.AtomTypeParam(batch[f"batch_atomic_{side}"])
+        if f"external_index_{side}" not in batch:
+            return props
+        multipoles = add_external_atoms(
+            *props[:3],
+            atom_index=None,
+            external_index=batch[f"external_index_{side}"],
+            external_charge=batch[f"external_charge_{side}"],
+        )
+        return (*multipoles, *props[3:])
+
     def _ap3_elst_damping_indu_induced_dipole_forward(
         self,
         batch,
     ):
-        v_A = self.AtomTypeParam(batch.batch_atomic_A)
-        v_B = self.AtomTypeParam(batch.batch_atomic_B)
+        v_A = self._ap3_properties(batch, "A")
+        v_B = self._ap3_properties(batch, "B")
         Kas = torch.abs(v_A[-1])
         Kbs = torch.abs(v_B[-1])
         # print(f"{Kas =}")

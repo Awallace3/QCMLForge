@@ -191,13 +191,84 @@ def test_ap3_fields_follow_valid_dimers_across_batches(ap3):
         )
 
 
+def test_ap3_atoms_change_all_components_and_follow_valid_dimers(ap3):
+    mol = _molecule(WATER)
+    invalid = _molecule(DIMER.format(b="0 1\nHe 3 0 0"))
+    both = {"A": _water_at(3, 3), "B": CONTACT}
+    numbers = {"A": OHH, "B": OHH}
+    actual = ap3.predict_qcel_mols(
+        [invalid, mol, mol, mol, mol],
+        batch_size=3,
+        external_potentials=[None, both, None, both, {"B": CONTACT}],
+        external_mode="atoms",
+        external_atomic_numbers=[None, numbers, None, numbers, {"B": [0, 0, 0]}],
+    )
+    bare, field = ap3.predict_qcel_mols(
+        [mol, mol], batch_size=2, external_potentials=[None, {"B": CONTACT}]
+    )
+    single = ap3.predict_qcel_mols(
+        [mol], external_potentials=[both], external_mode="atoms",
+        external_atomic_numbers=[numbers],
+    )[0]
+    assert np.isnan(actual[0]).all()
+    assert np.isfinite(actual[1:]).all()
+    assert (abs(single - bare) > 1e-4).all()
+    np.testing.assert_allclose(actual[1:], [single, bare, single, field], atol=1e-3)
+
+
+def test_ap3_isolated_external_atom_uses_supplied_charge(ap3):
+    # Beyond the short-range and damping regions the electrostatic response
+    # to reversing an isolated atom's charge must match the point charge.
+    mol = _molecule(WATER)
+    potentials = [{"B": [[q, -40.0, 0.0, 0.0]]} for q in (-0.7, 0.7)]
+    field = ap3.predict_qcel_mols(
+        [mol, mol], batch_size=2, external_potentials=potentials
+    )
+    atoms = ap3.predict_qcel_mols(
+        [mol, mol],
+        batch_size=2,
+        external_potentials=potentials,
+        external_mode="atoms",
+        external_atomic_numbers=[{"B": [1]}, {"B": [1]}],
+    )
+    assert np.isfinite(atoms).all()
+    assert abs(field[1, 0] - field[0, 0]) > 0.01
+    np.testing.assert_allclose(atoms[:, 0], field[:, 0], atol=1e-3)
+
+
+def test_ap3_atoms_keep_fixed_charges_and_isolated_qm_multipoles(ap3):
+    # A residual point on B must see the original QM multipoles plus exactly
+    # the supplied charges, even when the external water is close to QM atoms.
+    mol = _molecule(WATER)
+    water = _water_at(-3, 2)
+    water[0][0] = -0.64
+    probe = [[0.37, -3.5, 8.0, 1.0]]
+    atoms, mixed = ap3.predict_qcel_mols(
+        [mol, mol],
+        batch_size=2,
+        external_potentials=[{"A": water}, {"A": water, "B": probe}],
+        external_mode="atoms",
+        external_atomic_numbers=[{"A": OHH}, {"A": OHH, "B": [0]}],
+    )
+    batch = ap3._qcel_example_input([mol])
+    with torch.no_grad():
+        q, mu, quad = ap3.dimer_prop_model.AtomTypeParam(batch.batch_atomic_A)[:3]
+    qm = _energy_in_field(
+        q.reshape(-1).numpy(), mu.numpy(), quad.numpy(),
+        mol.geometry[mol.fragments[0]], probe,
+    )
+    distances = np.linalg.norm(np.array(water)[:, 1:] - probe[0][1:], axis=1)
+    mm = 627.509 * probe[0][0] * np.sum(np.array(water)[:, 0] / distances)
+    np.testing.assert_allclose(mixed - atoms, [qm + mm, 0, 0, 0], atol=2e-5)
+
+
 def test_ap3_rejects_unsupported_external_outputs(ap3):
     mol = _molecule(WATER)
     fields = [{"B": CONTACT}]
     for options in ({"return_pairs": True}, {"return_classical_pairs": True}):
         with pytest.raises(ValueError, match="dimer energies"):
             ap3.predict_qcel_mols([mol], external_potentials=fields, **options)
-    with pytest.raises(ValueError, match="field"):
+    with pytest.raises(ValueError, match="needs external_atomic_numbers"):
         ap3.predict_qcel_mols([mol], external_potentials=fields, external_mode="atoms")
     with pytest.raises(ValueError, match="one external potential"):
         ap3.predict_qcel_mols([mol, mol], external_potentials=fields)

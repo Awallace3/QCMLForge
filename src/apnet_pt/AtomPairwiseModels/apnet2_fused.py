@@ -13,7 +13,6 @@ from ..pt_datasets.ap2_fused_ds import (
     APNet2_fused_DataLoader,
     ap2_fused_collate_update,
     ap2_fused_collate_update_no_target,
-    dimer_fused_data,
     qcel_dimer_to_fused_data,
 )
 from ..pt_datasets.ap3_fused_fsapt_ds import (
@@ -24,6 +23,7 @@ from .. import constants
 from .. import model_io
 from ..external_potential import (
     add_external_atoms,
+    collate_with_external_atoms,
     predict_fused_with_field,
     prepare_external_potentials,
 )
@@ -1237,54 +1237,6 @@ class APNet2_AM_Model:
             pair_energies_batch[i][atomA, atomB] += e_elst_lr
         return pair_energies_batch
 
-    def _batch_with_external_atoms(self, data, external_atoms, r_cut, r_cut_im):
-        """Batch `data` with the external atoms of each dimer appended to it.
-
-        The atomic model still sees the isolated QM monomers; see
-        `add_external_atoms` for the multipoles.
-        """
-        extended = []
-        index = {f"{kind}_{side}": [] for kind in ("atom", "external") for side in "AB"}
-        charge = {"A": [], "B": []}
-        offset = {"A": 0, "B": 0}
-        for n, (dimer, atoms) in enumerate(zip(data, external_atoms)):
-            Z, R = {}, {}
-            for side in "AB":
-                n_atoms, n_external = len(dimer[f"Z{side}"]), len(atoms[side])
-                Z[side] = np.concatenate([dimer[f"Z{side}"].numpy(), atoms[side].Z])
-                R[side] = np.concatenate([dimer[f"R{side}"].numpy(), atoms[side].R])
-                start = offset[side]
-                index[f"atom_{side}"].append(torch.arange(n_atoms) + start)
-                index[f"external_{side}"].append(
-                    torch.arange(n_external) + start + n_atoms
-                )
-                charge[side].append(torch.tensor(atoms[side].q, dtype=torch.float32))
-                offset[side] += n_atoms + n_external
-            extended.append(
-                dimer_fused_data(
-                    RA=R["A"],
-                    ZA=Z["A"],
-                    TQA=dimer.total_charge_A,
-                    RB=R["B"],
-                    ZB=Z["B"],
-                    TQB=dimer.total_charge_B,
-                    dimer_ind=n,
-                    r_cut=r_cut,
-                    r_cut_im=r_cut_im,
-                    check_validity=False,  # a lone external atom has no edges
-                )
-            )
-        qm = ap2_fused_collate_update_no_target(data)
-        batch = ap2_fused_collate_update_no_target(extended)
-        batch.batch_atomic_A = qm.batch_atomic_A
-        batch.batch_atomic_B = qm.batch_atomic_B
-        for name, parts in index.items():
-            kind, side = name.split("_")
-            batch[f"{kind}_index_{side}"] = torch.cat(parts)
-        for side in "AB":
-            batch[f"external_charge_{side}"] = torch.cat(charge[side])
-        return batch
-
     @torch.inference_mode()
     def predict_qcel_mols(
         self,
@@ -1366,14 +1318,9 @@ class APNet2_AM_Model:
             if external_potentials is not None:
                 rows = [i + j for j in valid_indices]
                 atoms, points = zip(*(external[row] for row in rows))
-            if external_potentials is not None and external_mode == "atoms":
-                dimer_batch = self._batch_with_external_atoms(
-                    data, atoms, r_cut, r_cut_im
-                )
-            else:
-                dimer_batch = ap2_fused_collate_update_no_target(data)
-            dimer_batch.to(device=self.device)
-            if external_potentials is not None:
+                dimer_batch = collate_with_external_atoms(
+                    data, atoms, r_cut, r_cut_im, ap2_fused_collate_update_no_target
+                ).to(self.device)
                 predictions[i:upper_bound] = np.nan
                 predictions[rows] = predict_fused_with_field(
                     self.model,
@@ -1382,6 +1329,7 @@ class APNet2_AM_Model:
                     quadrupole_scale=self.model.quadrupole_scale,
                 )
                 continue
+            dimer_batch = ap2_fused_collate_update_no_target(data).to(self.device)
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
                 E_sr_dimer, E_sr, E_elst_sr, E_elst_lr, hAB, hBA, cutoff = preds
