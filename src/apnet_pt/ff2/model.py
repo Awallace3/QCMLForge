@@ -474,6 +474,10 @@ class FF2Model(FF1Model):
             raise ValueError("FF-2 never forms a differentiable polarization "
                              "matrix; use FF-1 for return_matrix")
         R_b, at = self._forward_atoms(batch)
+        return self._interaction(batch, R_b, at)
+
+    def _interaction(self, batch, R_b, at):
+        """Evaluate the dimer terms from precomputed monomer properties."""
         n = batch["n_dimer"].shape[0]
         pr = self._pairs(batch, R_b, at)
         e_pol, induced = physics.polarization(R_b, at["sqrt_alpha"], at["beta_pol"],
