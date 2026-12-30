@@ -235,16 +235,10 @@ class APNet2_dAPNet2_MPNN(nn.Module):
 
         delta_E = EAB_sr + EBA_sr
         delta_E *= cutoff
-        E = scatter_sum_compile(
-            delta_E, dimer_ind, dim_size=int(dimer_ind.max()) + 1, reduce="sum"
+        # Dimers without short-range pairs get zero.
+        E_output = scatter_sum_compile(
+            delta_E, dimer_ind, dim_size=total_charge_A.size(0)
         )
-
-        # Need to ensure that the output is the same size as input dimers
-        ndimer = total_charge_A.size(0)
-        N_sr, num_cols = E.shape
-        E_expanded = E.new_zeros((ndimer, num_cols))
-        E_expanded[:N_sr] = E
-        E_output = E_expanded
         return E_output, E_sr, E_elst_sr, E_elst_lr, hAB, hBA
 
 
@@ -341,15 +335,8 @@ class dAPNet2_MPNN(nn.Module):
 
         delta_E = EAB_sr + EBA_sr
         delta_E *= cutoff
-        E = scatter_sum_compile(
-            delta_E, dimer_ind, dim_size=int(dimer_ind.max()) + 1, reduce="sum"
-        )
-        # Need to ensure that the output is the same size as input dimers
-        N_sr, num_cols = E.shape
-        E_expanded = E.new_zeros((ndimer, num_cols))
-        E_expanded[:N_sr] = E
-        E_output = E_expanded
-        return E_output
+        # Dimers without short-range pairs get zero.
+        return scatter_sum_compile(delta_E, dimer_ind, dim_size=int(ndimer))
 
 
 class APNet2_dAPNet2Model:

@@ -931,15 +931,15 @@ def _manybody(energies, shift=0.0):
     )
 
 
-def _levels(n=6):
+def _levels(n=6, shift=0.0):
     """HF - MP2 is 0.5 + i for dimer i."""
     return qt.combine_levels(
         {
             HF: qt.interaction_energies(
-                _manybody({f"dimer{i}": -1.0 for i in range(n)}), SPEC
+                _manybody({f"dimer{i}": -1.0 for i in range(n)}, shift), SPEC
             ),
             MP2: qt.interaction_energies(
-                _manybody({f"dimer{i}": -1.5 - i for i in range(n)}), SPEC
+                _manybody({f"dimer{i}": -1.5 - i for i in range(n)}, shift), SPEC
             ),
         }
     )
@@ -1035,6 +1035,20 @@ def test_dapnet2_trains_on_the_difference_of_two_levels(tmp_path):
         apnet2_model=model.apnet2_model, pre_trained_model_path=str(path), use_GPU=False
     )
     assert np.isfinite(loaded.predict_qcel_mols(molecules, batch_size=2)).all()
+
+
+def test_dapnet2_accepts_batches_without_short_range_pairs(tmp_path):
+    far = _levels(shift=30.0)
+    qt.write_levels(far.iloc[:4], far.iloc[4:], tmp_path)
+    model = _dapnet2(tmp_path)
+    assert model.dataset[0][0].h_AB.shape[0] == 0
+    model.train(
+        n_epochs=1, lr=1e-3, skip_compile=True, dataloader_num_workers=0
+    )  # fmt: skip
+    molecules, _ = util.load_dimer_dataset(
+        tmp_path / "raw" / "levels_qca_test.pkl", columns=[HF, MP2]
+    )
+    np.testing.assert_array_equal(model.predict_qcel_mols(molecules, batch_size=2), 0)
 
 
 def test_dapnet2_features_follow_the_files_and_the_backbone(tmp_path):

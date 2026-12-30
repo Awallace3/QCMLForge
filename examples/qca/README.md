@@ -123,7 +123,8 @@ for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_upd
 
 `train_models.py` reads the same files with `--spec_type_am qca` or
 `--spec_type_ap qca`. Add `--ds_type fsapt_energies` to finetune
-`APNet2-fused` on fragments.
+`APNet2-fused` on fragments. The script cannot train dAPNet2 on these files,
+because it has no option for the backbone. Use `dAPNet2Model` in Python.
 
 - **dAPNet2 needs two calculations of each dimer**, one per level of theory. It
   learns `ds_m1 - ds_m2`, the error of the first level, so subtract its prediction
