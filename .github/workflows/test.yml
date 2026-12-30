@@ -103,6 +103,13 @@ jobs:
     - name: Install package
       run: pip install -e .
 
+    - name: Show what was installed
+      run: |
+        df -h /
+        conda list
+        ls -l "$CONDA_PREFIX"/lib/libint2*
+        ldd "$CONDA_PREFIX"/lib/python3.12/site-packages/psi4/core*.so | grep "not found" || true
+
     - name: Check that nothing is missing  # the tests would be skipped
       run: |
         python -c "import psi4, qcfractal, qcfractalcompute, qcmanybody, torch"
