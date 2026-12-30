@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from ..ff1.trunk import ANG2BOHR, EPS_R, f_cut, mlp
-from ..total_energy.ff4 import GlobalQEqLayer, TopologyHead
+from ..total_energy.ff4 import DEFAULT_MSG_WEIGHTS, GlobalQEqLayer, TopologyHead
 from .double_helix_trunk import DoubleHelixTrunk
 from .model import FF2Model
 from .so3lr_backbone import SO3LRFeatureTrunk, ev_cartesian
@@ -13,7 +13,7 @@ from .so3lr_backbone import SO3LRFeatureTrunk, ev_cartesian
 class DHMonomers(nn.Module):
     """The local and charge blocks only; equilibrate each fragment separately."""
 
-    def __init__(self, state):
+    def __init__(self, state=None):
         super().__init__()
         self.helix = DoubleHelixTrunk()
         self.topo_head = TopologyHead()
@@ -23,6 +23,11 @@ class DHMonomers(nn.Module):
         self.qeq = GlobalQEqLayer(
             prior="topo_bond_flow", eta_log_cap=4.6, signed_eta=True
         )
+        if state is None:
+            self.w_msg_logits = nn.Parameter(
+                torch.tensor(DEFAULT_MSG_WEIGHTS, dtype=torch.float64).logit()
+            )
+            return
         self.register_buffer(
             "w_msg_logits", torch.empty(3, dtype=state["w_msg_logits"].dtype)
         )
@@ -41,14 +46,19 @@ class DHMonomers(nn.Module):
     def forward(self, z, R, edges, mon, charge):
         a, b = edges
         keep = (a < b) & (mon[a] == mon[b]) & ((R[b] - R[a]).square().sum(1) < 4.5**2)
-        i, j = a[keep], b[keep]
+        return self.features(z, R, a[keep], b[keep], mon, charge)[:3]
+
+    def features(self, z, R, i, j, mon, charge):
+        """Return topology logits in the order of the supplied local pairs."""
         x, ev, _ = self.helix.forward_undirected(z, R, i, j)
         U, T = ev_cartesian(ev, self.helix.degrees)
         delta = R[j] - R[i]
         r2 = delta.square().sum(-1)
         length = (r2 + EPS_R**2).sqrt()
         direction = delta / length[:, None]
-        _, p = self.topo_head(x, ev, R, i, j, U=U, T=T, rt_len=length, rt=direction)
+        logits, p = self.topo_head(
+            x, ev, R, i, j, U=U, T=T, rt_len=length, rt=direction
+        )
         fc = f_cut((r2 + 1e-30).sqrt(), 4.5)
         weight = fc * (p[:, :3] * self.w_msg_logits.to(x).sigmoid()).sum(1)
         rbf = self.adapter.rbf(length)
@@ -65,7 +75,7 @@ class DHMonomers(nn.Module):
             edge_rbf=rbf,
             edge_gate=fc * p[:, 0].square(),
         )
-        return x, ev, q
+        return x, ev, q, logits
 
 
 def _switch(t):
@@ -144,7 +154,7 @@ class PairResidual(nn.Module):
 class FF3DH(FF2Model):
     """Native DH initialization, new FF3 adapter/readouts, frozen-base AP3 fit."""
 
-    def __init__(self, dh_state):
+    def __init__(self, dh_state=None):
         # These legacy flags select the 128-channel feature adapter shape and
         # conservative external-QEq flux, never a pretrained SO3LR network.
         super().__init__(
@@ -162,6 +172,7 @@ class FF3DH(FF2Model):
         )
         nn.init.zeros_(self.edge_head[-1].weight)
         nn.init.zeros_(self.edge_head[-1].bias)
+        self.tune_native = dh_state is None
         self.native = DHMonomers(dh_state)
         self.residual = PairResidual()
         self.set_stage("physics")
@@ -171,12 +182,27 @@ class FF3DH(FF2Model):
             raise ValueError(stage)
         self.stage = stage
         self.requires_grad_(stage == "physics")
-        self.native.requires_grad_(False)
+        self.native.requires_grad_(self.tune_native and stage == "physics")
         self.residual.requires_grad_(stage == "ap3")
 
     def _encode(self, batch):
         z, R, edges = batch["z"].long(), batch["R"].float(), batch["edges"]
         x, ev, q = self.native(z, R, edges, batch["monomer"], batch["monomer_charge"])
+        return self._read_atoms(batch, z, R, edges, x, ev, q)
+
+    def atomic_properties(self, batch, i, j):
+        """Predict moments and topology without evaluating interaction energies.
+
+        For separated synthetic pairs, group both partners under a single
+        charge constraint but supply only intra-partner edges and local pairs.
+        """
+        z, R = batch["z"].long(), batch["R"].float()
+        x, ev, q, logits = self.native.features(
+            z, R, i, j, batch["monomer"], batch["monomer_charge"]
+        )
+        return self._read_atoms(batch, z, R, batch["edges"], x, ev, q)[1], logits
+
+    def _read_atoms(self, batch, z, R, edges, x, ev, q):
         h, u, Q, geo = self.trunk(z, R, edges, x, ev)
         at = self._charges(batch, z, h, geo, so3lr_q=q)
         at.update(self._properties(z, h, u, Q, at, geo))

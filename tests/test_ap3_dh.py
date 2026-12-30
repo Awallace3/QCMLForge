@@ -6,6 +6,47 @@ from apnet_pt.ff2.double_helix_trunk import DoubleHelixTrunk
 from apnet_pt.total_energy.ff4 import FF4FullEnergy
 
 
+def test_scratch_dh_supervision_and_stage_gradients():
+    torch.manual_seed(42)
+    model = FF3DH()
+    b = batch_from_dimers(
+        [
+            dict(
+                zA=[8, 1],
+                RA=[[0, 0, 0], [0, 0, 1]],
+                qA=-1,
+                zB=[7, 1],
+                RB=[[3, 0, 0], [3, 0, 1]],
+                qB=1,
+            )
+        ]
+    )
+    i, j = b["edges"]
+    keep = i < j
+    pair = dict(
+        b,
+        monomer=torch.zeros_like(b["monomer"]),
+        monomer_charge=b["monomer_charge"].sum().reshape(1),
+    )
+    at, logits = model.atomic_properties(pair, i[keep], j[keep])
+    torch.testing.assert_close(at["q"].sum(), pair["monomer_charge"][0])
+    assert logits.shape == (int(keep.sum()), 4)
+    (at["q"][:2].sum() + at["mu"].square().sum() + logits.square().sum()).backward()
+    weight = model.native.helix.layers[0].qkv.weight
+    assert weight.grad[:128].norm() > 0
+    assert any(
+        p.grad is not None and p.grad.norm() > 0 for p in model.native.qeq.parameters()
+    )
+    model.zero_grad(set_to_none=True)
+    model(b)[0].sum().backward()
+    assert weight.grad[:128].norm() > 0
+    model.set_stage("ap3")
+    assert all(
+        p.requires_grad == k.startswith("residual.")
+        for k, p in model.named_parameters()
+    )
+
+
 def test_native_dh_isolation_and_frozen_base():
     torch.manual_seed(42)
     parent = FF4FullEnergy(
