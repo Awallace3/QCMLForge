@@ -63,10 +63,7 @@ COMPONENT_COLUMNS = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]
 
 
 def _complete_records(ds, specification_name, n_fragments, entry_names):
-    """Yield ``(entry_name, record)`` for complete records whose molecule has
-    `n_fragments` fragments (None for any number) and no ghost atoms; report how
-    many were skipped.
-    """
+    """Yield complete records without ghost atoms, reporting skipped fragment counts and ghost centers."""
     if specification_name not in ds.specification_names:
         raise ValueError(
             f"{ds.name!r} has no specification {specification_name!r}; "
@@ -90,13 +87,12 @@ def _complete_records(ds, specification_name, n_fragments, entry_names):
 
 
 def _table(rows: list[dict]) -> pd.DataFrame:
-    """Rows sorted by entry name. The server returns records in any order, and a
-    split of the same rows in another order would differ."""
+    """Build an entry-name-sorted table, preserving fragment row order within each entry."""
     return pd.DataFrame(sorted(rows, key=lambda row: row["entry_name"]))
 
 
 def _monomers(molecule) -> dict:
-    """RA/RB (angstrom), ZA/ZB and TQA/TQB of a two-fragment molecule."""
+    """Split coordinates in ångströms, int64 atomic numbers and rounded total charges by fragment."""
     geometry = np.asarray(molecule.geometry).reshape(-1, 3) * BOHR_TO_ANGSTROM
     numbers = np.asarray(molecule.atomic_numbers, dtype=np.int64)
     row = {}
@@ -112,15 +108,30 @@ def _monomers(molecule) -> dict:
 def mbis_monomers(
     ds, specification_name: str, entry_names: list[str] | None = None
 ) -> pd.DataFrame:
-    """One row per monomer with its MBIS multipoles, for atomic models.
+    """Collect single-fragment MBIS training data from completed records.
 
-    The specification must request ``scf_properties: ["mbis_charges"]``, which
-    also computes the dipoles and quadrupoles. Multi-fragment molecules are
-    skipped, because the atomic model describes isolated monomers.
+    Parameters
+    ----------
+    ds : dataset or QCSchemaFolder
+        Single-point source. Ghost atoms and nonmonomers are skipped.
+    specification_name : str
+        Exact name of a specification producing MBIS multipoles.
+    entry_names : list of str or None, optional
+        Restrict the records to these names.
 
-    ``cartesian_multipoles`` has shape ``(natom, 10)``, ordered q, x, y, z, xx,
-    xy, xz, yy, yz, zz. Quadrupoles keep psi4's trace, which the loader removes.
-    Volume ratios and valence widths are added when the record has them.
+    Returns
+    -------
+    pandas.DataFrame
+        Rows sorted by entry name. ``R`` contains ångström coordinates,
+        ``Z`` int64 numbers and ``TQ`` the rounded molecular charge.
+        ``cartesian_multipoles`` holds atomic-unit ``(n, 10)`` arrays:
+        charge, three dipoles, then xx, xy, xz, yy, yz, zz quadrupoles.
+        Volume ratios and valence widths, if recorded, have shape ``(n, 1)``.
+
+    Raises
+    ------
+    ValueError
+        For an unknown specification or absent MBIS quadrupoles.
     """
     rows = []
     for entry_name, record in _complete_records(
@@ -159,11 +170,13 @@ def mbis_monomers(
 def total_energies(
     ds, specification_name: str, entry_names: list[str] | None = None
 ) -> pd.DataFrame:
-    """One row per structure with its total energy (eV) and forces (eV/angstrom).
+    """Collect energy and force targets from complete, ghost-free gradient records.
 
-    The specification must have ``driver="gradient"``. Any structure will do,
-    from single molecules to clusters; fragments are ignored. The dipole
-    (e angstrom) is NaN when the method does not give one.
+    ``entry_names`` optionally limits the named specification. The returned
+    DataFrame is sorted by entry name. Positions are in ångströms, energies
+    in eV, forces in eV/Å (negative gradients), and dipoles in e·Å. A
+    missing dipole gives three NaNs. A missing gradient raises ValueError.
+    Any fragment count is accepted.
     """
     rows = []
     for entry_name, record in _complete_records(
@@ -196,10 +209,18 @@ def total_energies(
 def sapt_dimers(
     ds, specification_name: str, entry_names: list[str] | None = None
 ) -> pd.DataFrame:
-    """One row per dimer with its SAPT components, for pairwise models.
+    """Convert completed two-fragment SAPT results to the AP-Net training layout.
 
-    Works for any psi4 SAPT method, including SAPT(DFT). The ``_aug`` suffix of
-    the label columns is the loaders' naming, not a statement about the basis.
+    Select ``specification_name`` and optionally ``entry_names`` from a
+    QCArchive dataset or QCSchema folder. Ghost atoms are excluded.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Rows sorted by entry name, with coordinates in ångströms, int64
+        atomic numbers and total charges for A and B. The five ``_aug``
+        columns are total, electrostatics, exchange, induction and dispersion
+        in kcal/mol. The total comes from the record, not a component sum.
     """
     labels = {
         "Total_aug": "total",
@@ -228,22 +249,16 @@ def sapt_dimers(
 
 
 class PartitionError(ValueError):
-    """psi4 could not partition any of the requested F-SAPT records."""
+    """Psi4 failed to partition at least one record and no fragment rows survived."""
 
 
 def functional_group_fragments(molecule) -> dict:
-    """Partition a dimer into functional groups for :func:`fsapt_fragments`.
+    """Partition the two monomers using connectivity inferred from their geometries.
 
-    Each monomer is cut at its acyclic C-C single bonds, the bonds psi4
-    recommends for F-SAPT. Neighbouring saturated hydrocarbon carbons stay
-    together, so ethylbenzene gives C2H5 and C6H5. Every atom belongs to exactly
-    one fragment, and therefore the fragment pairs add up to the dimer.
-
-    Returns
-    -------
-    dict
-        ``{"fragments_a": {name: atoms}, "fragments_b": {name: atoms}}``, with
-        atoms counted from 1 over the dimer and names such as ``"A1_C6H5"``.
+    Cut non-ring C–C bonds longer than 1.42 Å unless both ends are
+    four-coordinate carbons bonded only to C or H. Returns ``fragments_a``
+    and ``fragments_b`` mappings from numbered formula labels to sorted
+    one-based atom indices across the whole dimer.
     """
     symbols = [str(symbol) for symbol in molecule.symbols]
     xyz = np.asarray(molecule.geometry, dtype=float).reshape(-1, 3)
@@ -292,7 +307,7 @@ def functional_group_fragments(molecule) -> dict:
 
 
 def _connected(start: int, bonded: dict, without: int | None = None) -> set:
-    """Atoms reachable from `start`, ignoring the start-`without` bond."""
+    """Find reachable atoms, optionally omitting one outgoing edge from the starting atom."""
     seen, stack = {start}, [start]
     while stack:
         atom = stack.pop()
@@ -310,30 +325,36 @@ def fsapt_fragments(
     include_total: bool = True,
     entry_names: list[str] | None = None,
 ) -> pd.DataFrame:
-    """One row per F-SAPT fragment pair, for finetuning pairwise models.
-
-    The specification must be an F-SAPT method such as ``fisapt0`` with
-    ``FISAPT_FSAPT_FILEPATH: "none"``, which stores the localized-orbital
-    energies in the record. The partition is applied here, so the same record
-    can be split into different fragments without recomputing it.
-
-    Records whose fragment energies do not add up to their SAPT components are
-    skipped and counted. psi4's SAPT(DFT) stores such records when it cannot
-    scale the F-SAPT induction to the dimer value, and some development versions
-    stored them for every dimer. So are records that psi4 cannot partition
-    because an orbital spreads over more than two fragments.
+    """Run Psi4 fragment analysis on completed F-SAPT records.
 
     Parameters
     ----------
-    fragments
-        Partition of each entry: ``{entry_name: {"fragments_a": {name: atoms},
-        "fragments_b": {name: atoms}}}``. Atoms count from 1 over the whole
-        dimer, and every atom must belong to a fragment. Defaults to these two
-        keys in each entry's ``attributes``. Or a function that makes them from
-        a molecule, such as :func:`functional_group_fragments`.
-    include_total
-        Add an ``All``/``All`` row with the whole-dimer energies whenever there
-        is more than one fragment pair.
+    ds : dataset or QCSchemaFolder
+        Source of two-fragment records and optional entry attributes.
+    specification_name : str
+        Specification with stored F-SAPT arrays.
+    fragments : dict, callable or None, optional
+        Partitions keyed by entry name, a function of the molecule, or
+        entry attributes by default. Each side must cover its monomer
+        exactly once with one-based dimer indices. ``All`` is reserved.
+    include_total : bool, optional
+        Include the All/All row for entries with more than one pair.
+    entry_names : list of str or None, optional
+        Restrict analysis to these entries.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Pair labels in kcal/mol. Induction combines both directions;
+        dispersion includes exchange-dispersion. Records failing the SAPT
+        component consistency check are skipped.
+
+    Raises
+    ------
+    ValueError
+        For missing F-SAPT data or an invalid partition.
+    PartitionError
+        If Psi4 partitioning fails and no rows survive.
     """
     from psi4.driver.procrouting.sapt.fsapt import run_fsapt_analysis
 
@@ -426,7 +447,7 @@ def fsapt_fragments(
 
 
 def _sums_to_sapt(total, properties: dict) -> bool:
-    """Whether psi4's All/All row reproduces the record's SAPT components."""
+    """Check each available component against the All/All value within 0.01 kcal/mol."""
     sums = {
         "elst": total["Elst"],
         "exch": total["Exch"],
@@ -444,12 +465,7 @@ def _sums_to_sapt(total, properties: dict) -> bool:
 def split_by_entry(
     df: pd.DataFrame, test_fraction: float = 0.1, seed: int = 42
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split into train and test, keeping all rows of an entry on one side.
-
-    Each side gets at least one entry. Entries that are conformers or
-    separations of one system still count as different entries; use
-    ``qcmlforge.splits.split(df, "system")`` to keep them together.
-    """
+    """Return train and test frames grouped by entry name, targeting 10% test by default."""
     parts = splits.split(
         df, "entry", {"train": 1 - test_fraction, "test": test_fraction}, seed
     )
@@ -457,12 +473,7 @@ def split_by_entry(
 
 
 def _check_not_open(caches: list[Path]) -> None:
-    """Raise if a dataset in this process still has one of `caches` open.
-
-    Deleting an open LMDB directory would leave new datasets reading the old
-    rows. The registry is looked up, not imported, to stay free of PyTorch: if
-    its module was never loaded, nothing is open.
-    """
+    """Refuse to replace processed LMDB caches registered as open in this process."""
     lmdb_utils = sys.modules.get("apnet_pt.lmdb_utils")
     if lmdb_utils is None:
         return
@@ -476,7 +487,7 @@ def _check_not_open(caches: list[Path]) -> None:
 
 
 def _write(frames, names, processed, root) -> list[Path]:
-    """Write `frames`, dropping the loaders' stale `processed` glob matches."""
+    """Stage nonempty frames in raw, replace their pickles and delete matching processed caches."""
     # Do every check first, so a rejected write leaves the old files alone.
     for frame, name in zip(frames, names):
         if frame.empty:
@@ -509,7 +520,7 @@ def _write(frames, names, processed, root) -> list[Path]:
 
 
 def _write_splits(kind, parts, processed, root) -> list[Path]:
-    """Write ``<kind>_qca_<split>.pkl`` for each split that is not None."""
+    """Write supplied splits, rejecting omission of a split already on disk."""
     parts = {name: part for name, part in parts.items() if part is not None}
     dropped = [
         name
@@ -526,14 +537,12 @@ def _write_splits(kind, parts, processed, root) -> list[Path]:
 
 
 def _split_path(root: str | Path, kind: str, split: str) -> Path:
+    """Construct the raw pickle path for a dataset kind and split name."""
     return Path(root) / "raw" / f"{kind}_qca_{split}.pkl"
 
 
 def read_split(root: str | Path, kind: str = "dimers") -> splits.Splits:
-    """Read back the splits that a ``write_*`` function put under `root`.
-
-    `kind` is ``"dimers"``, ``"fsapt"`` or ``"monomers"``.
-    """
+    """Load existing split pickles into a name-to-frame mapping or raise FileNotFoundError if none exist."""
     paths = {name: _split_path(root, kind, name) for name in splits.SPLITS}
     parts = {name: pd.read_pickle(p) for name, p in paths.items() if p.exists()}
     if not parts:
@@ -547,10 +556,11 @@ def write_monomers(
     test: pd.DataFrame | None = None,
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write `mbis_monomers` rows: all of them, or one table per split.
+    """Write one unsplit monomer pickle or a train/test set with optional validation.
 
-    With only one table, ``AtomModel.train`` splits the rows itself, and splits
-    them anew whenever rows are added. Pass `test` when the data will grow.
+    Returns the written paths under ``root/raw`` and invalidates matching
+    processed graphs. Validation requires test. An existing split training
+    file prevents switching to the unsplit layout in place.
     """
     if test is None and val is None:
         if _split_path(root, "monomers", "train").exists():
@@ -568,7 +578,7 @@ def write_dimers(
     root: str | Path,
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write `sapt_dimers` rows, one table per split."""
+    """Write nonempty SAPT splits, remove matching fused AP-Net2/3 caches and return the raw paths."""
     # "lmdb_ap3_fused*_spec_qca" would also match the F-SAPT caches.
     ap3_lmdb = [
         f"lmdb_ap3_fused{split}_spec_qca" for split in ("", "_train", "_val", "_test")
@@ -592,7 +602,7 @@ def write_fsapt_fragments(
     root: str | Path,
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write `fsapt_fragments` rows, one table per split."""
+    """Write fragment split pickles and invalidate matching AP-Net3 F-SAPT LMDB stores."""
     return _write_splits(
         "fsapt",
         {"train": train, "val": val, "test": test},
@@ -604,8 +614,7 @@ def write_fsapt_fragments(
 def _write_store(
     folder: Path, format_name: str, arrays: dict[str, np.ndarray], **extra
 ) -> Path:
-    """Write one co-training split. Its manifest, which also holds `extra`, is
-    absent until every array is in place."""
+    """Replace NumPy arrays and publish their sizes and SHA-256 digests in the manifest last."""
     folder.mkdir(parents=True, exist_ok=True)
     manifest_path = folder / "manifest.json"
     manifest_path.unlink(missing_ok=True)
@@ -634,7 +643,7 @@ def _write_store(
 
 
 def _cotrain_parts(train, test, val, root) -> dict[str, pd.DataFrame]:
-    """The splits to write, after checking that none is empty or left out."""
+    """Validate nonempty train and test frames and prevent dropping an existing validation split."""
     parts = {"train": train, "test": test}
     if val is not None:
         parts["val"] = val
@@ -655,12 +664,11 @@ def write_cotrain_dimers(
     root: str | Path,
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write `sapt_dimers` rows for co-training, one folder per split.
+    """Write compact dimer stores and return the split directories.
 
-    Creates ``<root>/train``, ``<root>/test`` and, if given, ``<root>/val``, which
-    ``apnet_pt.pt_datasets.cotrain.MinimalDimerStore(root, split)`` reads. Row
-    ``i`` of a split is row ``i`` of its DataFrame. The format has no column for
-    the total energy, only its four components.
+    Each record packs atoms of A before B. Float64 targets contain only
+    electrostatics, exchange, induction and dispersion in that order, not
+    the total. Coordinates and targets are copied without unit conversion.
     """
     folders = []
     for name, df in _cotrain_parts(train, test, val, root).items():
@@ -683,11 +691,12 @@ def write_cotrain_dimers(
 
 
 def fit_reference(df: pd.DataFrame) -> dict[str, dict[int, float]]:
-    """Energy per atom of each element (eV) that best adds up to the total energies.
+    """Fit additive elemental energy baselines separately by specification.
 
-    One least-squares fit per ``spec_name``, because levels of theory have
-    different zeros of energy. A model then learns the small rest,
-    ``energy - energy_ref``, instead of thousands of eV.
+    Rows with missing energies are excluded. Return a nested dictionary
+    keyed by specification then atomic number, in the input energy units.
+    Rank-deficient compositions issue a warning but still return the
+    least-squares solution. Fit on training rows only.
     """
     eps = {}
     for name, rows in df[df["energy"].notna()].groupby("spec_name"):
@@ -715,19 +724,13 @@ def write_cotrain_energies(
     val: pd.DataFrame | None = None,
     eps: dict[str, dict[int, float]] | None = None,
 ) -> list[Path]:
-    """Write `total_energies` rows for co-training, one folder per split.
+    """Write compact total-energy stores and a shared ``reference.json``.
 
-    ``apnet_pt.pt_datasets.cotrain.CompactTEStore(root, split, eps, groups)`` reads
-    them. Row ``i`` of a split is row ``i`` of its DataFrame, and its group is its
-    ``spec_name``, so rows of several levels of theory can be concatenated.
-
-    Parameters
-    ----------
-    eps
-        Reference energy of each element, by ``spec_name``. Fitted to `train` by
-        default, and written to ``<root>/reference.json``. After adding data, pass
-        the old ones to continue training a model, since a new fit would shift the
-        energies that it has learned.
+    ``eps`` maps specification names to elemental reference energies.
+    When omitted, only training data are fitted. Missing element coverage
+    raises ValueError before writing. Raw energies are stored unchanged;
+    dipoles are marked usable only for neutral records without NaNs.
+    Returns the split directories, not the reference path.
     """
     parts = _cotrain_parts(train, test, val, root)
     eps = fit_reference(train) if eps is None else eps

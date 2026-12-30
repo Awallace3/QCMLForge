@@ -1,43 +1,14 @@
-"""Worked QCArchive dataset examples on small S22 dimers.
+"""Submit QCArchive examples and collect records already marked complete.
 
-Each ``*_example`` function runs the whole lifecycle against a QCFractal
-server: create the dataset, add entries and specifications, submit, print
-``ds.status_table()``, then collect finished records into a DataFrame.
-Re-running a function is safe: existing entries, specifications and records
-are reused, so call it again once the compute managers finish to fill the
-DataFrame.
+The example functions create or reuse named datasets, add entries and
+specifications, **submit calculations**, print status and read results.
+They do not wait for completion. A first call can return an empty table.
+Pass a ``tag`` served by your compute manager. Use ``qcmlforge.qca_training``
+instead to read existing records without submitting work.
 
-The systems are deliberately tiny (S22 water, ammonia and benzene dimers);
-the specifications are the point. Their keywords are copied from the group's
-production datasets on the QCArchive server (ds5):
-
-======================  ==============================================  =====
-Example                 Source dataset (spec)                           ID
-======================  ==============================================  =====
-DFT energy/gradient     SPICE dipeptides conformers HF/MBIS v1          351
-SAPT(DFT)               pdb13k SAPT(PBE0)-D4(I) dHF-ind                 345
-Supermolecular IE       LoS-II-dimer-IE-s66x8 (``cp-sad``)              218
-QM/MM IE                SPARCLE-QC CDK2 settings (B3LYP/aug-cc-pVDZ)
-MBIS monomers           SPICE dipeptides conformers HF/MBIS v1          351
-F-SAPT fragments        none; SAPT0/jun-cc-pV(D+d)Z F-SAPT
-======================  ==============================================  =====
-
-`qcmlforge.qca_training` turns the MBIS, SAPT and F-SAPT records into training
-files for the atomic and pairwise models.
-
-Every example takes ``basis`` so a test can run the same specification at
-STO-3G. SAPT and QM/MM default to ``upstream_psi4=True``, which stock
-conda-forge psi4 runs. ``upstream_psi4=False`` adds cuEST and the SAPT
-keywords of the production datasets; it needs psi4 built from the
-``saptdft_cuest`` branch of github.com/Awallace3/psi4 on a GPU manager.
-Specification names carry the basis and that choice, so differing settings
-never share a name.
-
-Example
--------
->>> from qcmlforge import qca_datasets as qd
->>> client = qd.get_client()  # QCF_URL, QCF_USERNAME, QCF_PASSWORD
->>> df = qd.dft_singlepoint_example(client, tag="free")
+SAPT and QM/MM examples default to upstream Psi4. Setting
+``upstream_psi4=False`` requests a cuEST-enabled build and, for SAPT,
+additional nonstandard options.
 """
 
 import json
@@ -62,10 +33,12 @@ def get_client(
     password: str | None = None,
     verify: bool = False,
 ) -> PortalClient:
-    """Connect to a QCFractal server, defaulting to the ``QCF_*`` environment.
+    """Connect to QCFractal with the startup message disabled.
 
-    ds5 serves on its own ``127.0.0.1:7777``; reach it with
-    ``ssh -N -L 127.0.0.1:7777:127.0.0.1:7777 ds5``.
+    Explicit nonempty arguments override ``QCF_URL``, ``QCF_USERNAME``
+    and ``QCF_PASSWORD``. The address defaults to ``http://localhost:7777``.
+    TLS certificate verification is off by default; pass ``verify=True``
+    for a server with a trusted HTTPS certificate.
     """
     return PortalClient(
         address or os.environ.get("QCF_URL", "http://localhost:7777"),
@@ -82,11 +55,11 @@ def dft_singlepoint_example(
     basis: str = "aug-cc-pvdz",
     tag: str = "*",
 ) -> pd.DataFrame:
-    """PBE0 energy (with MBIS charges) and gradient for a water dimer and a
-    benzene.
+    """Submit PBE0 energy and gradient specifications for water dimer and benzene.
 
-    Returns one row per finished record: energy (Eh), gradient (Eh/bohr,
-    ``(natom, 3)``) for the gradient spec, MBIS charges for the energy spec.
+    The returned DataFrame has one row per completed record. Energies
+    are in hartree, gradients are ``(n, 3)`` in hartree/bohr for gradient
+    records, and available MBIS charges are flattened in atom order.
     """
     # 1. Dataset and entries.
     ds = client.add_dataset(
@@ -181,13 +154,11 @@ def saptdft_singlepoint_example(
     upstream_psi4: bool = True,
     tag: str = "*",
 ) -> pd.DataFrame:
-    """SAPT(PBE0) components (kcal/mol) for the S22 water and ammonia dimers.
+    """Submit SAPT(PBE0) calculations for the S22 water and ammonia dimers.
 
-    GRAC shifts are computed on the fly (``SAPT_DFT_GRAC_COMPUTE``), so each
-    record also runs the cation of each monomer. The default runs plain
-    SAPT(PBE0) on stock conda-forge psi4. ``upstream_psi4=False`` runs
-    SAPT(PBE0)-D4(I) with CPKS induction through cuEST, as in dataset 345;
-    it needs the ``saptdft_cuest`` psi4 build on a GPU manager.
+    Returns completed total, electrostatic, exchange, induction and dispersion
+    energies in kcal/mol plus the two GRAC shifts as stored, if available.
+    The non-upstream route requests D4(I), cuEST and CPKS induction.
     """
     # 1. Dataset and entries. Fragments come from the "--" separators.
     ds = client.add_dataset(
@@ -269,11 +240,11 @@ def mbis_monomer_example(
     basis: str = "aug-cc-pv(d+d)z",
     tag: str = "*",
 ) -> pd.DataFrame:
-    """HF MBIS charges, dipoles and quadrupoles for small isolated monomers.
+    """Submit HF/MBIS for benzene and isolated fragments of the example dimers.
 
-    HF/aug-cc-pV(D+d)Z is the level AP-Net2's atomic model is trained on.
-    ``mbis_charges`` computes every multipole up to octupoles. Feed the dataset
-    to `qcmlforge.qca_training.mbis_monomers` to train an ``AtomModel``.
+    Returns a table of completed energies in hartree and flattened atomic
+    charges, not the full multipole table. Use ``qca_training.mbis_monomers``
+    on the dataset for dipoles and quadrupoles.
     """
     # 1. Dataset and entries: benzene and each monomer of the example dimers.
     ds = client.add_dataset(
@@ -341,12 +312,10 @@ def fsapt_example(
     basis: str = "jun-cc-pv(d+d)z",
     tag: str = "*",
 ) -> pd.DataFrame:
-    """F-SAPT0 on hydrogen-bonded ethanol dimers, with the fragment definitions
-    stored in each entry's attributes.
+    """Submit FISAPT0 with named fragment partitions attached as entry attributes.
 
-    ``FISAPT_FSAPT_FILEPATH: "none"`` keeps the localized-orbital energies in
-    the record instead of writing files, so fragments are chosen after the
-    calculation. `qcmlforge.qca_training.fsapt_fragments` applies them.
+    Returns a DataFrame of completed **dimer** totals and SAPT components
+    in kcal/mol. Use ``qca_training.fsapt_fragments`` for group-pair rows.
     """
     # 1. Dataset and entries. Fragment atoms count from 1 over the whole dimer.
     ds = client.add_dataset(
@@ -413,10 +382,11 @@ def manybody_ie_example(
     basis: str = "def2-TZVPD",
     tag: str = "*",
 ) -> pd.DataFrame:
-    """Counterpoise-corrected wB97M-V interaction energies via qcmanybody.
+    """Submit counterpoise-corrected wB97M-V calculations for water and ammonia dimers.
 
-    qcmanybody fans each dimer out into monomer-in-dimer-basis and dimer
-    singlepoints and assembles the interaction energy server-side.
+    The many-body specification uses the same level for monomers and
+    dimers. Completed records give ``entry``, ``specification`` and
+    ``cp_ie`` (interaction energy in kcal/mol).
     """
     # 1. Dataset and entries: the S22 water and ammonia dimers. (wB97M-V's
     #    VV10 term makes even an STO-3G benzene dimer take minutes per core.)
@@ -497,17 +467,18 @@ def qmmm_example(
     upstream_psi4: bool = True,
     tag: str = "*",
 ) -> pd.DataFrame:
-    """QM/MM interaction energies, IE = E(cx) - E(lig) - E(prot), in an MM
-    point-charge field.
+    """Submit B3LYP single points for complex and counterpoise monomer roles.
 
-    By default the QM region is an S22 dimer (water or benzene; fragment A
-    plays the ligand, B the protein) and the MM region is one TIP3P water
-    next to B. ``systems`` maps a system name to its three roles,
-    ``{"cx" | "lig" | "prot": (Molecule, field)}``, where ``field`` is a list
-    of ``[q, x, y, z]`` rows in bohr or None; see `cdk2_qmmm_example`. All
-    three roles share the complex geometry, and ghost atoms give each the
-    full counterpoise basis. ``upstream_psi4=False`` runs the J/K builds on
-    the GPU through cuEST (the ``saptdft_cuest`` psi4 build).
+    ``systems`` maps system names to ``cx``, ``lig`` and ``prot`` pairs
+    of molecule and external field. Field rows contain charge and three
+    coordinates in bohr. The default examples apply water point charges
+    to the complex and protein roles only.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Systems with all three completed roles. Role energies are in
+        hartree; ``ie`` is complex minus ligand minus protein in kcal/mol.
     """
     # 1. Dataset and entries. The MM field belongs to the protein, so it is
     #    applied to cx and prot but not to lig. psi4's QCSchema runner passes
@@ -614,13 +585,11 @@ def cdk2_qmmm_example(
     upstream_psi4: bool = True,
     tag: str = "*",
 ) -> pd.DataFrame:
-    """`qmmm_example` on CDK2 protein-ligand systems from SPARCLE-QC.
+    """Submit :func:`qmmm_example` systems from CDK2 directories.
 
-    Pass SPARCLE-QC system directories holding ``qca.json`` (meta plus
-    ``cx``/``lig``/``prot`` QCSchema molecules and their BRC-embedded MM
-    charges as ``[q, x, y, z]`` rows in bohr). The example systems use a
-    1.8 A QM cutoff, so the QM protein is one residue (GLU 83 plus caps,
-    17 atoms) and the rest of the protein is MM point charges.
+    Each ``qca.json`` supplies ``meta.name`` and the molecule and
+    ``external_potential`` for roles ``cx``, ``lig`` and ``prot``.
+    Duplicate system names keep the last directory's data.
     """
     systems = {}
     for system_dir in system_dirs:
