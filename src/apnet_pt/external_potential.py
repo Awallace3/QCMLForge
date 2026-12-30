@@ -54,7 +54,7 @@ def parse_external_potential(
         raise ValueError(
             "an external potential must be a dict with the keys 'A' and 'B', the "
             "monomer that the charges belong to; charges of neither ('C' in psi4) "
-            "act only through polarization, which this model does not have"
+            "are not supported"
         )
     atomic_numbers = atomic_numbers or {}
     if set(atomic_numbers) - set(potential):
