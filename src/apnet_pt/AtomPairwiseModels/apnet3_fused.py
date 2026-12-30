@@ -1691,7 +1691,8 @@ class APNet3_AtomType_Model:
                 includes selected sites in the pair graph and induction with
                 fixed charges and zero permanent dipoles and quadrupoles.
             external_atomic_numbers: Per-dimer A/B element numbers for "atoms".
-                Use zero to leave a site in the field.
+                Zero keeps a site as a point charge, which polarizes the other
+                monomer but is not polarizable and has no short-range terms.
 
         Returns:
             If `model.return_hidden_states` is True:
@@ -1780,6 +1781,7 @@ class APNet3_AtomType_Model:
                     r_cut_im,
                     ap3_fused_collate_update_no_target,
                     predict_external_parameters=True,
+                    points=points if external_mode == "atoms" else None,
                 ).to(self.device)
                 predictions[rows] = predict_fused_with_field(
                     self.model, dimer_batch, points

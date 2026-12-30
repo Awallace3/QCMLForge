@@ -8,7 +8,7 @@ As in psi4's F-SAPT, charges interact with everything on the other side, and the
 interaction between the charges of A and those of B counts as electrostatics.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -84,16 +84,22 @@ def parse_external_potential(
 
 
 def split_atoms(
-    sides: dict[str, ExternalCharges], mode: str, has_atomic_numbers: bool
+    sides: dict[str, ExternalCharges], mode: str, numbered: Collection[str]
 ) -> tuple[dict[str, ExternalCharges], dict[str, ExternalCharges]]:
-    """The charges to add to the graph as atoms, and those left as point charges."""
+    """The charges to add to the graph as atoms, and those left as point charges.
+
+    ``numbered`` has the sides that came with atomic numbers. In "atoms" mode
+    every side with charges needs them.
+    """
     if mode not in MODES:
         raise ValueError(f"external_mode must be one of {MODES}, not {mode!r}")
     if mode == "field":
         return dict.fromkeys("AB", NO_CHARGES), sides
-    if any(map(len, sides.values())) and not has_atomic_numbers:
+    missing = [s for s, charges in sides.items() if len(charges) and s not in numbered]
+    if missing:
         raise ValueError(
-            "external_mode='atoms' needs external_atomic_numbers, because a list of "
+            "external_mode='atoms' needs external_atomic_numbers for the charges of "
+            f"{' and '.join(missing)}, because a list of "
             "charges does not say which elements they are. Use 0 for charges that "
             "are no atoms, such as those moved off a cut bond"
         )
@@ -115,7 +121,7 @@ def prepare_external_potentials(
     if len(potentials) != n_dimers or len(atomic_numbers) != n_dimers:
         raise ValueError("give one external potential (or None) per molecule")
     return [
-        split_atoms(parse_external_potential(rows, numbers), mode, bool(numbers))
+        split_atoms(parse_external_potential(rows, numbers), mode, numbers or ())
         for rows, numbers in zip(potentials, atomic_numbers)
     ]
 
@@ -150,19 +156,24 @@ def collate_with_external_atoms(
     collate: Callable[[Sequence["Data"]], "Data"],
     *,
     predict_external_parameters: bool = False,
+    points: Sequence[Mapping[str, ExternalCharges]] | None = None,
 ) -> "Data":
     """Append external atoms to each fused pair graph before batching.
 
     Pass the model's usual inference collator. By default the atomic model
     sees only QM sites. Enable predicted external parameters for models that
     also need atomic features such as damping widths on the added sites.
+
+    Models with induced dipoles can pass the remaining ``points`` of each dimer.
+    The batch then has their field at every atom of the other monomer as
+    ``external_field_A`` and ``external_field_B``.
     """
     from .pt_datasets.ap2_fused_ds import dimer_fused_data
 
     if len(data) != len(external_atoms):
         raise ValueError("give one set of external atoms per dimer")
     if not any(len(sites[side]) for sites in external_atoms for side in "AB"):
-        return collate(data)
+        return _add_external_field(collate(data), data, points)
     extended = [
         dimer_fused_data(
             RA=np.concatenate([dimer.RA.numpy(), atoms["A"].R]),
@@ -200,7 +211,34 @@ def collate_with_external_atoms(
             _isolate_external_atoms(batch[f"batch_atomic_{side}"], mask, charges)
         else:
             batch[f"atom_index_{side}"] = torch.where(~mask)[0]
+    return _add_external_field(batch, extended, points)
+
+
+def _add_external_field(
+    batch: "Data",
+    data: Sequence["Data"],
+    points: Sequence[Mapping[str, ExternalCharges]] | None,
+) -> "Data":
+    """Store the field of the point charges at the atoms of the other monomer."""
+    if points is None or not any(len(p[side]) for p in points for side in "AB"):
+        return batch
+    for side, other in ("AB", "BA"):
+        batch[f"external_field_{side}"] = torch.cat(
+            [
+                point_charge_field(dimer[f"R{side}"], charges[other])
+                for dimer, charges in zip(data, points)
+            ]
+        )
     return batch
+
+
+def point_charge_field(R: torch.Tensor, points: ExternalCharges) -> torch.Tensor:
+    """Electric field (N, 3) in atomic units at positions R (N, 3) in angstrom."""
+    xyz = torch.as_tensor(points.R, device=R.device, dtype=torch.float64)
+    charges = torch.as_tensor(points.q, device=R.device, dtype=torch.float64)
+    dr = (R.double()[:, None, :] - xyz[None, :, :]) / constants.au2ang
+    inv_r3 = torch.linalg.vector_norm(dr, dim=-1).pow(-3)
+    return torch.einsum("p,ap,apx->ax", charges, inv_r3, dr).to(R.dtype)
 
 
 def add_external_atoms(

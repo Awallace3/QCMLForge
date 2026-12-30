@@ -11,10 +11,14 @@ from apnet_pt import constants
 from apnet_pt.AtomModels.ap2_atom_model import AtomModel
 from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
 from apnet_pt.AtomPairwiseModels.apnet3_fused import APNet3_AtomType_Model
+from apnet_pt.AtomPairwiseModels.mtp_mtp import (
+    induced_dipole_induction_optimized_no_correction,
+)
 from apnet_pt.external_potential import (
     field_energies,
     parse_external_potential,
     point_charge_energy,
+    point_charge_field,
 )
 
 DIMER = """
@@ -214,10 +218,17 @@ def test_ap3_atoms_change_all_components_and_follow_valid_dimers(ap3):
         [mol], external_potentials=[both], external_mode="atoms",
         external_atomic_numbers=[numbers],
     )[0]
+    zeros = ap3.predict_qcel_mols(
+        [mol], external_potentials=[{"B": CONTACT}], external_mode="atoms",
+        external_atomic_numbers=[{"B": [0, 0, 0]}],
+    )[0]
+    # Point charges have no short-range terms, but in this mode they polarize.
+    np.testing.assert_allclose(zeros[[0, 1, 3]], field[[0, 1, 3]], atol=AP3_ATOL)
+    assert abs(zeros[2] - field[2]) > 10 * AP3_ATOL
     assert np.isnan(actual[0]).all()
     assert np.isfinite(actual[1:]).all()
     assert (abs(single - bare) > 1e-4).all()
-    np.testing.assert_allclose(actual[1:], [single, bare, single, field], atol=AP3_ATOL)
+    np.testing.assert_allclose(actual[1:], [single, bare, single, zeros], atol=AP3_ATOL)
 
 
 def test_ap3_isolated_external_atom_uses_supplied_charge(ap3):
@@ -240,31 +251,79 @@ def test_ap3_isolated_external_atom_uses_supplied_charge(ap3):
     np.testing.assert_allclose(atoms[:, 0], field[:, 0], atol=AP3_ATOL)
 
 
-def test_ap3_atoms_keep_fixed_charges_and_isolated_qm_multipoles(ap3):
-    # A residual point on B must see the original QM multipoles plus exactly
-    # the supplied charges, even when the external water is close to QM atoms.
+@pytest.mark.parametrize("side, x", [("A", -1), ("B", 1)])
+def test_ap3_atoms_keep_fixed_charges_and_isolated_qm_multipoles(ap3, side, x):
+    # A residual point must see the original QM multipoles of the other monomer
+    # plus exactly the supplied charges, even when the external water is close
+    # to QM atoms.
     mol = _molecule(WATER)
-    water = _water_at(-3, 2)
+    other = "AB".replace(side, "")
+    water = _water_at(3 * x, 2)
     water[0][0] = -0.64
-    probe = [[0.37, -3.5, 8.0, 1.0]]
+    probe = [[0.37, 3.5 * x, 8.0, 1.0]]
     # One dimer per batch: both have the same graph, so its rounding cancels.
     atoms, mixed = ap3.predict_qcel_mols(
         [mol, mol],
         batch_size=1,
-        external_potentials=[{"A": water}, {"A": water, "B": probe}],
+        external_potentials=[{side: water}, {side: water, other: probe}],
         external_mode="atoms",
-        external_atomic_numbers=[{"A": OHH}, {"A": OHH, "B": [0]}],
+        external_atomic_numbers=[{side: OHH}, {side: OHH, other: [0]}],
     )
     batch = ap3._qcel_example_input([mol])
     with torch.no_grad():
-        q, mu, quad = ap3.dimer_prop_model.AtomTypeParam(batch.batch_atomic_A)[:3]
+        q, mu, quad = ap3.dimer_prop_model.AtomTypeParam(
+            batch[f"batch_atomic_{side}"]
+        )[:3]
     qm = _energy_in_field(
         q.reshape(-1).numpy(), mu.numpy(), quad.numpy(),
-        mol.geometry[mol.fragments[0]], probe,
+        mol.geometry[mol.fragments["AB".index(side)]], probe,
     )
     distances = np.linalg.norm(np.array(water)[:, 1:] - probe[0][1:], axis=1)
     mm = 627.509 * probe[0][0] * np.sum(np.array(water)[:, 0] / distances)
-    np.testing.assert_allclose(mixed - atoms, [qm + mm, 0, 0, 0], atol=2e-5)
+    change = mixed - atoms
+    np.testing.assert_allclose(change[[0, 1, 3]], [qm + mm, 0, 0], atol=2e-5)
+    assert abs(change[2]) > 1e-3
+
+
+@pytest.mark.parametrize("side, x", [("A", -1), ("B", 1)])
+def test_ap3_distant_atoms_polarize_alike_as_point_charges(ap3, side, x):
+    # Beyond the damping, giving 0 for an atom only removes its polarizability.
+    mol = _molecule(WATER)
+    ions = [[1.0, 14.0 * x, 3.0, 0.0], [1.0, 13.0 * x, -9.0, 4.0]]
+    bare, atoms, points = ap3.predict_qcel_mols(
+        [mol] * 3,
+        batch_size=1,
+        external_potentials=[None, {side: ions}, {side: ions}],
+        external_mode="atoms",
+        external_atomic_numbers=[None, {side: [1, 1]}, {side: [0, 0]}],
+    )
+    assert abs(atoms[2] - bare[2]) > 0.05
+    np.testing.assert_allclose(points[2], atoms[2], atol=0.1 * abs(atoms[2] - bare[2]))
+
+
+def test_external_field_induction_energy():
+    # Far apart and without multipoles, each atom has the energy -alpha F^2 / 2.
+    fields = [
+        point_charge_field(
+            torch.tensor([[x, 0.0, 0.0]]),
+            parse_external_potential({"B": rows})["B"],
+        )
+        for x, rows in ((0.0, [[0.5, 6.0, 0.0, 0.0]]), (900.0, [[-1.0, 1700.0, 8.0, 0.0]]))
+    ]
+    torch.testing.assert_close(fields[0], torch.tensor([[-0.5 / 36, 0.0, 0.0]]))
+    zero = torch.zeros(1)
+    edge, no_edge = torch.zeros(1, dtype=torch.long), torch.zeros(0, dtype=torch.long)
+    energy = induced_dipole_induction_optimized_no_correction(
+        torch.tensor([8]), torch.zeros(1, 3), zero, torch.zeros(1, 3), None,
+        torch.tensor([6]), torch.tensor([[900.0, 0.0, 0.0]]), zero, torch.zeros(1, 3), None,
+        edge, edge, no_edge, no_edge, no_edge, no_edge,
+        torch.ones(1), torch.ones(1),
+        external_field_A=fields[0], external_field_B=fields[1],
+    )  # fmt: skip
+    alpha = torch.as_tensor(constants.polarizability_table)[[8, 6]]
+    squares = torch.stack([(field**2).sum() for field in fields])
+    expected = -constants.h2kcalmol * (alpha * squares).sum() / 2
+    np.testing.assert_allclose(energy.sum(), expected, rtol=1e-5)
 
 
 def test_ap3_rejects_unsupported_external_outputs(ap3):
@@ -361,6 +420,14 @@ def test_psi4_row_formats_and_errors(model):
     with pytest.raises(ValueError, match="needs external_atomic_numbers"):
         model.predict_qcel_mols(
             [mol], external_potentials=[{"B": rows}], external_mode="atoms"
+        )
+    both = [{"A": _water_at(-5), "B": rows}]
+    with pytest.raises(ValueError, match="for the charges of B"):
+        model.predict_qcel_mols(
+            [mol],
+            external_potentials=both,
+            external_mode="atoms",
+            external_atomic_numbers=[{"A": OHH}],
         )
     # Zeros say that the charges are no atoms, so they stay a field.
     atoms = model.predict_qcel_mols(

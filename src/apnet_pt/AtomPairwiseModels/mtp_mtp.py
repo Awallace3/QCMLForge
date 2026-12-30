@@ -551,6 +551,7 @@ class DimerProp(nn.Module):
         # print(batch.e_ABsr_source)
         # print(batch.e_ABlr_source)
         # print(batch.e_ABfull_source)
+        has_field = "external_field_A" in batch
         Indu = induced_dipole_induction_optimized_no_correction(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -572,6 +573,8 @@ class DimerProp(nn.Module):
             hirshfeld_volume_ratio_A=torch.abs(v_A[-2][:, 0]),
             hirshfeld_volume_ratio_B=torch.abs(v_B[-2][:, 0]),
             polarizability_table=self.polarizability_table,
+            external_field_A=batch["external_field_A"] if has_field else None,
+            external_field_B=batch["external_field_B"] if has_field else None,
         )
         # if Indu.isnan().any():
         #     print("Induced dipole energy is NaN, debugging info:")
@@ -583,19 +586,22 @@ class DimerProp(nn.Module):
         #     raise ValueError("Induced dipole energy is NaN")
         # Must compute Elst after Ind because we modify qA and qB in place... pain to debug
 
+        # Nuclear and electronic terms cancel in every pair. With thousands of
+        # external atoms, float32 would lose more than 0.1 kcal/mol.
+        dtype = torch.float64 if "external_index_A" in batch else batch.RA.dtype
         Elst = mtp_elst_damping(
             ZA=batch.ZA,
-            RA=batch.RA,
-            qA_0=v_A[0],
-            muA=v_A[1],
-            quadA=v_A[2],
-            Ka=Kas,
+            RA=batch.RA.to(dtype),
+            qA_0=v_A[0].to(dtype),
+            muA=v_A[1].to(dtype),
+            quadA=v_A[2].to(dtype),
+            Ka=Kas.to(dtype),
             ZB=batch.ZB,
-            RB=batch.RB,
-            qB_0=v_B[0],
-            muB=v_B[1],
-            quadB=v_B[2],
-            Kb=Kbs,
+            RB=batch.RB.to(dtype),
+            qB_0=v_B[0].to(dtype),
+            muB=v_B[1].to(dtype),
+            quadB=v_B[2].to(dtype),
+            Kb=Kbs.to(dtype),
             e_AB_source=batch.e_ABfull_source,
             e_AB_target=batch.e_ABfull_target,
         )
@@ -605,7 +611,7 @@ class DimerProp(nn.Module):
         #     print(f"{v_A[-1] =}")
         #     print(f"{v_B[-1] =}")
         #     raise ValueError("Electrostatic energy is NaN")
-        return torch.vstack((Elst, Indu)).T, v_A, v_B
+        return torch.vstack((Elst.to(Indu.dtype), Indu)).T, v_A, v_B
 
     def _ap3_atomMPNN(
         self,
@@ -1447,7 +1453,7 @@ def mtp_elst_damping(
     dR = dR_ang / constants.au2ang
     dR_xyz = dR_xyz_ang / constants.au2ang
     oodR = 1.0 / dR
-    delta = torch.eye(3, device=qA_0.device)
+    delta = torch.eye(3, device=qA_0.device, dtype=qA_0.dtype)
 
     lam1, lam3, lam5 = elst_damping_mtp_mtp_torch(Ka, Kb, dR, e_AB_source, e_AB_target)
     lam1_ZA_MB, lam3_ZA_MB, lam5_ZA_MB, lam1_ZB_MA, lam3_ZB_MA, lam5_ZB_MA = (
@@ -2407,6 +2413,8 @@ def induced_dipole_induction_optimized_no_correction(
     thole_damping_param: float = 0.39,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
+    external_field_A: torch.Tensor | None = None,
+    external_field_B: torch.Tensor | None = None,
 ) -> float:
     """
     Compute induction energy from self-consistent induced dipoles for a dimer without overlap/valence-width correction.
@@ -2432,6 +2440,9 @@ def induced_dipole_induction_optimized_no_correction(
         thole_damping_param (float): Thole damping parameter for short-range screening.
         Q_const (float): Scaling constant applied in electrostatic/tensor prefactors (kept for compatibility).
         polarizability_table (Tensor): Lookup table mapping atomic number to base polarizability.
+        external_field_A, external_field_B (Tensor, optional): Field (N, 3) in atomic units at the
+            atoms of each molecule, from point charges that belong to the other molecule and are
+            not in the graph. Pass both or none.
 
     Returns:
         Tensor: Induction energy per A–B interaction edge (n_edges,) in kcal/mol.
@@ -2505,6 +2516,10 @@ def induced_dipole_induction_optimized_no_correction(
     mu_induced_0_B = scatter_sum_compile(mu_charge_B, e_AB_target, dim_size=n_atoms_B)
     mu_dipole_B = torch.einsum("a,aij,aj->ai", alpha_B_target, T2_AB, muA_source)
     mu_induced_0_B += scatter_sum_compile(mu_dipole_B, e_AB_target, dim_size=n_atoms_B)
+
+    if external_field_A is not None:
+        mu_induced_0_A = mu_induced_0_A + alpha_A.reshape(-1, 1) * external_field_A
+        mu_induced_0_B = mu_induced_0_B + alpha_B.reshape(-1, 1) * external_field_B
 
     # Self-consistent induced dipole iterations
     mu_induced_A = mu_induced_0_A.clone()
@@ -2587,6 +2602,16 @@ def induced_dipole_induction_optimized_no_correction(
         )
         * h2kcalmol
     )
+    if external_field_A is not None:
+        # An atom has no edge to the point charges. Spread its energy evenly over
+        # its A-B edges, so that the edges still add up to the energy of the dimer.
+        for mu_ind, field, atom in (
+            (mu_induced_A, external_field_A, e_AB_source),
+            (mu_induced_B, external_field_B, e_AB_target),
+        ):
+            n_edges = scatter_sum_compile(torch.ones_like(E_qu), atom, field.shape[0])
+            E_atom = -h2kcalmol * (mu_ind * field).sum(-1) / n_edges.clamp_min(1)
+            E_qu = E_qu + E_atom.index_select(0, atom)
     E_ind = (E_qu + E_uu) / 2.0
     return E_ind
 

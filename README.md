@@ -307,13 +307,13 @@ Both calls work with a loaded fused `APNet3_AtomType_Model` using
 include a bare dimer in the same batch.
 
 ```py
-bare, field, atoms = ap3.predict_qcel_mols(
+bare, points, atoms = ap3.predict_qcel_mols(
     [mol_dimer] * 3, batch_size=3,
     external_potentials=[None, {"B": water}, {"B": water}],
     external_mode="atoms",
     external_atomic_numbers=[None, {"B": [0, 0, 0]}, {"B": [8, 1, 1]}],
 )
-print(field - bare)  # electrostatics only, in kcal/mol
+print(points - bare)  # electrostatics and induction, in kcal/mol
 print(atoms - bare)  # electrostatics, exchange, induction, dispersion
 ```
 
@@ -322,6 +322,8 @@ their supplied charges and have zero permanent dipoles and quadrupoles.
 AP-Net3 predicts the additional atomic parameters separately from the QM
 monomer so its permanent multipoles stay unchanged. The full graph then
 includes the external atoms in damped electrostatics and induced dipoles.
+Charges with atomic number 0 also polarize the other monomer in AP-Net3's
+`"atoms"` mode, so the solver sees the total charge of the field.
 
 [SPARCLE-QC](https://github.com/Awallace3/sparcleqc) writes its psi4 inputs as
 QCSchema files too, with the elements in `extras`. psi4 ignores them. To run the
@@ -360,7 +362,8 @@ relative to the dimer alone:
 - **Elements are never guessed.** A QM/MM field is a bare list of charges, so
   `"atoms"` raises without `external_atomic_numbers`. Give 0 for charges that are
   no atoms, such as those moved off a cut bond, and for charges far away: they stay
-  point charges. This saves work but omits AP-Net3 induction at those sites.
+  point charges. This saves work. They have no short-range terms and are not
+  polarizable themselves.
 - **QCArchive entries keep the elements in their `attributes`**, which are no part of
   the computation. Do not use the extras of the molecule: a server stores equal
   molecules once, with the extras of the first.
@@ -376,7 +379,9 @@ inference collator and appends the selected sites to each monomer before
 batching. Set `predict_external_parameters=True` if the atomic network needs
 to supply features for those sites. Use `add_external_atoms` to fix their
 permanent multipoles before computing interaction energies. Pass any remaining
-point charges to the field evaluator once.
+point charges to the field evaluator once. For a model with induced dipoles, also
+pass them as `points`: the batch then has their field at each atom of the other
+monomer (`external_field_A`, `external_field_B`).
 
 #### Evaluate a field with another model
 
