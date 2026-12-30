@@ -329,11 +329,13 @@ class Collater:
         follow_batch: Optional[List[str]] = None,
         exclude_keys: Optional[List[str]] = None,
     ):
+        """Store the dataset and field lists for PyG assignment vectors and exclusions."""
         self.dataset = dataset
         self.follow_batch = follow_batch
         self.exclude_keys = exclude_keys
 
     def __call__(self, batch: List[Any]) -> Any:
+        """Batch nonempty homogeneous inputs recursively, dispatching on the first item and rejecting unsupported types with TypeError."""
         elem = batch[0]
         if isinstance(elem, BaseData):
             return Batch.from_data_list(
@@ -380,17 +382,11 @@ class AtomicDataLoader(torch.utils.data.DataLoader):
         # persistent_workers=False,
         **kwargs,
     ):
-        """
-        Initialize an AtomicDataLoader with dataset, batching, and collation configuration.
+        """Pass a supplied graph collator through to the PyTorch loader.
 
-        Parameters:
-            dataset (Dataset | Sequence[BaseData] | DatasetAdapter): Source of data examples; if an OnDiskDataset is provided, the loader will use an in-memory index range (range(len(dataset))) instead of the dataset object itself.
-            batch_size (int): Number of examples per batch.
-            shuffle (bool): Whether to shuffle the dataset each epoch.
-            follow_batch (list[str], optional): Keys whose per-example tensors should be tracked with follow_batch semantics when an internal Collater is created.
-            exclude_keys (list[str], optional): Keys to omit from batching when an internal Collater is created.
-            collate_fn (callable | None): Collation function to assemble a batch. If `None`, an internal Collater is constructed using `dataset`, `follow_batch`, and `exclude_keys`; otherwise the provided callable is used directly.
-            **kwargs: Additional keyword arguments forwarded to the underlying PyTorch DataLoader constructor.
+        Provide ``collate_fn`` explicitly: the fallback sets ``collator_fn``
+        but reads ``collate_fn``. On-disk datasets are replaced with an
+        index range before loader construction.
         """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
@@ -627,31 +623,7 @@ class atomic_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the atomic_module_dataset and prepare processed data access.
-
-        Parameters:
-            root (str): Root directory for raw and processed dataset files.
-            transform, pre_transform: Optional PyG transform callables applied on load or before processing.
-            r_cut (float): Neighbor cutoff distance used during processing (stored for use by processing routines).
-            testing (bool): If True, enable testing mode which limits MAX_SIZE when max_size is not provided.
-            spec_type (int): Dataset specification selector; must be one of [1, 2, 3, 4, 6, 9, 10, 11, 12]. Determines which raw/processed file names and processing behavior to use.
-            split (str): Subset to expose; typically "all", "train", or "test".
-            max_size (int or None): Maximum number of examples to load/process; when None and testing is True, MAX_SIZE defaults to 200.
-            force_reprocess (bool): If True, remove existing processed files for the selected spec_type before processing.
-            in_memory (bool): If True, load all processed Data objects into memory and replace get() with an in-memory accessor.
-            batch_size (int): Default batch size to be used by train/test loader helpers.
-
-        Behavior:
-            - Validates spec_type and raises ValueError for unsupported values.
-            - Creates the root directory if it does not exist.
-            - If force_reprocess is enabled, removes existing processed files for the chosen spec_type.
-            - When in_memory is True, loads all processed files into memory and sets get() to return from the in-memory cache.
-            - Stores provided configuration on the instance (e.g., spec_type, testing, MAX_SIZE, batch_size).
-
-        Raises:
-            ValueError: If spec_type is not one of the supported integers.
-        """
+        """Select the raw specification and split, optionally forcing PyG to regenerate the monomer files."""
         try:
             assert spec_type in [1, 2, 3, 4, 6, 9, 10, 11, 12, "qca"]
         except Exception:
@@ -976,24 +948,7 @@ class atomic_hirshfeld_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the Hirshfeld multipole PyG dataset and optionally preload processed items into memory.
-
-        Parameters:
-            root (str): Path to the dataset root directory where raw and processed files live.
-            transform (callable, optional): Transform applied to data objects on access.
-            pre_transform (callable, optional): Transform applied to data objects during processing.
-            r_cut (float): Cutoff radius (angstroms) used when constructing edge indices.
-            testing (bool): If True, use testing mode (affects MAX_SIZE default).
-            spec_type (int): Dataset specification variant; must be one of [1, 5, 10, 11, 12].
-            max_size (int or None): Maximum number of examples to load/process; when None and testing is True, defaults to 200.
-            force_reprocess (bool): If True, ignore existing processed files and reprocess raw data.
-            in_memory (bool): If True, load all processed data into memory and replace get() with get_in_memory().
-            batch_size (int): Default batch size used by convenience loader helpers.
-
-        Raises:
-            ValueError: If `spec_type` is not one of the allowed values.
-        """
+        """Set up the file-backed joint multipole and Hirshfeld dataset with a 5 Å default neighbor cutoff."""
         try:
             assert spec_type in [1, 5, 10, 11, 12]
         except Exception:
@@ -1193,22 +1148,7 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the dataset and optionally preload processed items while configuring a model to precompute Hirshfeld volume ratios and valence widths.
-
-        Parameters:
-            root (str): Root directory for raw/processed dataset files.
-            atomtype_hfvr_model (torch.nn.Module): Pretrained model used to compute per-atom Hirshfeld volume ratios (hfvr) and valence widths (vw); the model will be set to evaluation mode and gradients disabled.
-            transform (callable, optional): Transformation applied on-the-fly to examples returned by get().
-            pre_transform (callable, optional): Transformation applied once to examples during processing.
-            r_cut (float, optional): Cutoff distance (angstrom) used when constructing neighbor/edge information. Default is 5.0.
-            testing (bool, optional): If True, operate in testing mode which may reduce MAX_SIZE defaults. Default is False.
-            spec_type (int, optional): Dataset specification identifier (must be one of 5, 9, 10, 11, 12). Default is 9.
-            max_size (int or None, optional): Maximum number of examples to process/load; None means no explicit limit unless testing sets a default.
-            force_reprocess (bool, optional): If True, force reprocessing of raw data into processed files. Default is False.
-            in_memory (bool, optional): If True, load all processed examples into memory and override get() with an in-memory accessor. Default is True.
-            batch_size (int, optional): Default batch size to be used by train/test loader helpers. Default is 1.
-        """
+        """Attach the atom-type model used to compute volume ratios and widths during graph processing."""
         # Validate spec_type supports Hirshfeld properties
         try:
             assert spec_type in [5, 9, 10, 11, 12]
@@ -1449,31 +1389,7 @@ class atomic_module_dataset_lmdb(Dataset):
         cache_size=1000,
         atomtype_hfvr_model=None,
     ):
-        """
-        Initialize the LMDB-backed atomic dataset and prepare storage, caching, and optional in-memory loading.
-
-        Parameters:
-            root (str): Root directory for dataset files and LMDB storage.
-            transform (callable, optional): Function applied to each example on access.
-            pre_transform (callable, optional): Function applied to each example before saving to storage.
-            r_cut (float): Cutoff radius (Å) used when constructing graph edges.
-            testing (bool): If True, use a smaller default MAX_SIZE when max_size is not provided.
-            spec_type (int): Dataset specification identifier; must be one of [5, 9, 10, 11, 12].
-            max_size (int, optional): Maximum number of examples to process or load; None means no explicit limit.
-            force_reprocess (bool): If True, re-run processing and recreate the LMDB/processed store.
-            in_memory (bool): If True, load all dataset items into memory and use in-memory access.
-            batch_size (int): Default batch size used by convenience loader helpers.
-            lmdb_map_size (int): Maximum LMDB file size in bytes (map size) used when creating the LMDB environment.
-            lmdb_readonly (bool): If True, open the LMDB in read-only mode.
-            cache_size (int): Number of recently accessed items to keep in an internal LRU cache.
-            atomtype_hfvr_model (torch.nn.Module, optional): Pretrained model used during processing to precompute
-                Hirshfeld volume ratios and valence widths; if provided, the model is set to evaluation mode and
-                gradients are disabled.
-
-        Notes:
-            - Validates spec_type and initializes LMDB paths and environment.
-            - If in_memory is True, all items are loaded and self.get is overridden to return from the in-memory cache.
-        """
+        """Configure the induced-dipole monomer store and optional atom-type prediction route for the selected spec."""
         try:
             assert spec_type in [5, 9, 10, 11, 12]
         except Exception:
@@ -1546,13 +1462,7 @@ class atomic_module_dataset_lmdb(Dataset):
             self.get = self.get_in_memory
 
     def _init_lmdb_path(self, root):
-        """
-        Set the LMDB directory path for this dataset on the instance.
-
-        Parameters:
-            root (str or os.PathLike): Base dataset root directory; sets self.lmdb_path to
-                root/processed/lmdb_atomic_induced_dipole_spec_{self.spec_type}.
-        """
+        """Select a spec-specific induced-dipole database under the root's processed directory."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_atomic_induced_dipole_spec_{self.spec_type}"
         )
@@ -1621,18 +1531,7 @@ class atomic_module_dataset_lmdb(Dataset):
             pass
 
     def __getstate__(self):
-        """
-        Return a picklable state dict with LMDB-related resources closed and removed.
-
-        Closes the LMDB environment if present, clears the in-memory cache and cache keys, and resets the worker identifier so the resulting state contains only picklable entries.
-
-        Returns:
-            state (dict): A shallow copy of the object's __dict__ adapted for pickling:
-                - `lmdb_env` set to None
-                - `_cache` replaced with an empty dict
-                - `_cache_keys` replaced with an empty list
-                - `_worker_id` set to None
-        """
+        """Release the live environment and omit handles, cached graphs and worker identity from pickled state."""
         state = self.__dict__.copy()
         # Close LMDB environment before pickling
         if "lmdb_env" in state and state["lmdb_env"] is not None:
@@ -1719,18 +1618,7 @@ class atomic_module_dataset_lmdb(Dataset):
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """
-        Write the given sequence of data objects into the dataset's LMDB starting at the provided index.
-
-        Each object is serialized and stored under an integer key derived from its index; the LMDB "__metadata__" entry is updated to reflect the new total length and dataset attributes.
-
-        Parameters:
-            data_objects (Iterable): Iterable of objects to store (each will be serialized).
-            start_idx (int): Index at which the first object will be stored; subsequent objects use consecutive indices.
-
-        Raises:
-            RuntimeError: If the LMDB environment is not initialized.
-        """
+        """Write consecutive decimal keys and length, cutoff and spec metadata in a single transaction."""
         import pickle
 
         if self.lmdb_env is None:
@@ -1962,29 +1850,7 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         lmdb_readonly=False,
         cache_size=1000,
     ):
-        """
-        Initialize an LMDB-backed dataset for Hirshfeld valence-width training.
-
-        This constructor prepares LMDB storage (creating directories if needed), configures caching and in-memory loading, validates supported spec types, and optionally preloads all items into memory.
-
-        Parameters:
-            root (str): Filesystem path used as dataset root and LMDB location.
-            transform (callable, optional): PyG transform applied on access (kept for compatibility).
-            pre_transform (callable, optional): PyG pre-transform applied during processing (kept for compatibility).
-            r_cut (float, optional): Radial cutoff (angstroms) used when constructing edge indices. Default 5.0.
-            testing (bool, optional): If True, use a reduced MAX_SIZE useful for testing. Default False.
-            spec_type (int, optional): Dataset specification identifier (supported: 1, 5, 10). Determines expected raw/processed file naming. Default 1.
-            max_size (int or None, optional): Maximum number of examples to expose; if None and testing is False, no artificial limit is applied.
-            force_reprocess (bool, optional): When True, reinitialize LMDB and force reprocessing of raw data. Default False.
-            in_memory (bool, optional): When True, preload all dataset items into memory and make get() return in-memory copies. Default True.
-            batch_size (int, optional): Default batch size stored on the dataset instance (used by helper loader factories). Default 1.
-            lmdb_map_size (int, optional): Maximum LMDB map size in bytes used when creating the environment. Default 1099511627776 (1 TB).
-            lmdb_readonly (bool, optional): If True, open LMDB in read-only mode. Default False.
-            cache_size (int, optional): Size of the LRU cache (number of recently accessed items to retain in memory). Default 1000.
-
-        Raises:
-            ValueError: If spec_type is not one of the supported values (1, 5, 10).
-        """
+        """Set up the LMDB store for monomer volume ratios and valence widths using the selected raw spec."""
 
         try:
             assert spec_type in [1, 5, 10]

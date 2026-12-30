@@ -43,6 +43,7 @@ class PyTorchAtomModel(nn.Module):
 
     """Prototype atomic network with an unfinished message reduction and no fitted readout path."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
+        """Initialize the element lookup tables and message-specific charge, dipole and quadrupole layers."""
         super(PyTorchAtomModel, self).__init__()
 
         self.n_message = n_message

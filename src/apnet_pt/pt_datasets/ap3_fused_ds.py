@@ -812,6 +812,12 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -1174,6 +1180,7 @@ class ap3_fused_module_dataset(Dataset):
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Key the shard listing cache by forced-processing state and size limit."""
         return (bool(self.force_reprocess), self.MAX_SIZE)
 
     @property
@@ -1229,6 +1236,7 @@ class ap3_fused_module_dataset(Dataset):
         return
 
     def _process_dimer_batch(self, batch_data_list):
+        """Attach CPU electrostatic, induction and dispersion predictions to each dimer graph in place."""
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_collate_update(batch_data_list)
@@ -1319,6 +1327,7 @@ class ap3_fused_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
+        """Build fused graphs, optionally precompute classical terms and group retained records into storage shards."""
         self.data = []
         idx = 0
         data_objects = []
@@ -1669,14 +1678,10 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         fileserver_url=None,
         cache_size=1000,
     ):
-        """
-        LMDB-based dataset for AP3 fused module training.
+        """Configure the fused graph store with a 5 Å neighbor cutoff and 8 Å pair split by default.
 
-        Args:
-            lmdb_map_size: Maximum size of LMDB database in bytes (default 1TB)
-            lmdb_readonly: Open LMDB in read-only mode
-            fileserver_url: URL to fileserver for downloading data
-            cache_size: Number of recently accessed items to keep in memory
+        LMDB is required. Explicit molecule and label collections must
+        have the same length or initialization raises ValueError.
         """
         try:
             import lmdb

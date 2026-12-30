@@ -60,25 +60,7 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
         use_nn_screening=False,
         precompute_hfvr=False,
     ):
-        """
-        Initialize the AtomInducedDipoleMPNN and configure its message-passing, readout, and (optional) NN-screening components.
-
-        Parameters:
-            atomtype_hfvr_model (AtomTypeParamMPNN): Model used to predict atomic Hirshfeld volume ratios (HFVR) and valence widths when HFVR is computed on-the-fly. Not stored if precompute_hfvr is True.
-            n_message (int): Number of message-passing iterations.
-            n_rbf (int): Number of radial basis functions for distance embedding.
-            n_neuron (int): Base hidden layer width used to build update/readout networks.
-            n_embed (int): Size of atomic embeddings.
-            r_cut (float): Distance cutoff (Å) used by the distance embedding.
-            use_nn_screening (bool): If True, enable NN-based damping/screening networks and allocate corresponding damping update/readout layers.
-            precompute_hfvr (bool): If True, HFVR and valence-width inputs are expected to be provided by the dataset/batch and the internal HFVR predictor will not be stored (saves memory).
-
-        Behavior:
-            - Clones a polarizability lookup table and constructs a DistanceLayer, atom-type embedding, and atom-type charge guess embedding.
-            - Builds per-message update and per-message readout networks for predicting atomic charges, dipoles, and quadrupole components.
-            - When use_nn_screening is True, also builds per-message damping update and readout networks for producing NN-derived screening factors.
-            - Freezes and stores the provided atomtype_hfvr_model unless precompute_hfvr is enabled, in which case the HFVR model is omitted to reduce memory usage.
-        """
+        """Configure permanent multipole updates and either frozen or precomputed volume features for the polarization solve."""
         super().__init__()
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -186,16 +168,7 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
                 )
 
     def _make_layers(self, layer_nodes, activations):
-        """
-        Create a sequential stack of linear layers optionally interleaved with activation modules.
-
-        Parameters:
-            layer_nodes (list[int]): Sizes of each layer's input/output nodes; must have length >= 2.
-            activations (list[torch.nn.Module or None]): Activation modules for each layer transition. Must have length `len(layer_nodes) - 1`; an element of `None` means no activation inserted after that linear layer.
-
-        Returns:
-            torch.nn.Sequential: A sequential container alternating Linear layers and the provided activation modules where not `None`.
-        """
+        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -1039,33 +1012,10 @@ class AtomInducedDipoleModel:
         ds_use_lmdb=False,
         model_save_path=None,
     ):
-        """
-        Initialize an AtomInducedDipoleModel by configuring device, loading pretrained components (optional), creating the AtomInducedDipoleMPNN, and preparing or attaching a dataset.
+        """Initialize the induced response model and optional monomer dataset.
 
-        This constructor will load a full model checkpoint when pre_trained_model_path is provided (overriding most model-related arguments), or instantiate a new model using the provided hyperparameters. It also validates presence of an HFVR provider unless precompute_hfvr is enabled, selects CPU/GPU device, and optionally constructs a dataset (supporting LMDB and precomputed HFVR variants).
-
-        Parameters:
-            dataset (optional): Preconstructed dataset object to use instead of creating one.
-            pre_trained_model_path (str, optional): Path to a saved AtomInducedDipoleModel checkpoint; when present, the checkpoint is loaded and model-related constructor arguments are ignored.
-            atomtype_hfvr_model (optional): In-memory AtomTypeParamMPNN used to predict Hirshfeld volume ratios when not using precomputed HFVR.
-            atomtype_hfvr_pre_trained_path (str, optional): Path to a pretrained AtomTypeParamMPNN checkpoint; if provided, that model is loaded and used as atomtype_hfvr_model.
-            n_message, n_rbf, n_neuron, n_embed, r_cut: Model architecture hyperparameters (number of message passes, radial basis functions, hidden neurons, embedding size, cutoff).
-            use_nn_screening (bool): Enable NN-based short-range screening in the induced-dipole computation.
-            precompute_hfvr (bool): When True, expects the dataset to include precomputed volume_ratios and valence_widths and the model will not require an in-memory atomtype_hfvr_model.
-            use_GPU (bool or None): If not False and CUDA is available, the model will use the GPU; set to False to force CPU.
-            ignore_database_null (bool): If False and dataset is None, constructor will build a dataset based on ds_spec_type and ds_root.
-            ds_spec_type (int): Dataset specification type passed to dataset constructors.
-            ds_root (str): Root folder for dataset files.
-            ds_max_size (int, optional): Maximum number of entries to include when building a dataset.
-            ds_testing (bool): Dataset testing mode flag forwarded to dataset constructors.
-            ds_force_reprocess (bool): If True, forces dataset reprocessing during setup.
-            ds_in_memory (bool): If True, load dataset entries into memory when constructing a dataset.
-            ds_use_lmdb (bool): When True, use an LMDB-backed dataset implementation (atomic_module_dataset_lmdb) for more efficient I/O; can be combined with precompute_hfvr.
-            model_save_path (str, optional): Directory or path used to store model checkpoints.
-
-        Notes:
-            - If neither an atomtype_hfvr_model nor atomtype_hfvr_pre_trained_path is provided and precompute_hfvr is False, initialization raises ValueError because HFVR values are required to compute induced dipoles.
-            - When loading a checkpoint saved with a different precompute_hfvr flag, the constructor will attempt to reconcile and will filter or ignore submodule weights (e.g., atomtype_hfvr_model) as needed.
+        Unless ``precompute_hfvr`` is set, provide an atom-type model or a
+        checkpoint for it. Omitting both raises ValueError.
         """
         if (
             not precompute_hfvr
@@ -1360,16 +1310,7 @@ class AtomInducedDipoleModel:
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
-        """
-        Convert a list of QCEngine molecules to PyG-compatible batched Data objects.
-
-        Parameters:
-            mols (Iterable): Iterable of QCEngine molecule objects to convert.
-            batch_size (int): Number of molecules per returned batch.
-
-        Returns:
-            List[torch_geometric.data.Batch]: A list of batched PyG Data objects produced with full atom indexing and collated via atomic_collate_update_no_target.
-        """
+        """Partition QCElemental monomers into graph batches for the atomic forward pass."""
         mol_data = [qcel_mon_to_pyg_data(mol, full_indices=True) for mol in mols]
         batches = []
         for i in range(0, len(mol_data), batch_size):

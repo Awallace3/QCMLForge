@@ -176,6 +176,7 @@ class ShardBlockSampler(Sampler):
         rank: int | None = None,
         drop_last: bool = False,
     ) -> None:
+        """Group dataset positions stably by shard and calculate the per-rank epoch length."""
         self.shard_size = max(1, int(shard_size))
         self.batch_size = max(1, int(batch_size))
         self.block_shards = max(1, int(block_shards))
@@ -215,6 +216,7 @@ class ShardBlockSampler(Sampler):
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
+        """Return the number of sampled positions per rank, not the number of batches."""
         return self.num_samples
 
     def _rank_parts(self, shard_perm: np.ndarray) -> List[np.ndarray]:
@@ -306,4 +308,5 @@ class ShardBlockSampler(Sampler):
         return out
 
     def __iter__(self) -> Iterator[int]:
+        """Iterate over the current epoch's shard-local ordering for this rank."""
         return iter(self._epoch_indices())

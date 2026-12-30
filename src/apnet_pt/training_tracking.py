@@ -42,6 +42,7 @@ class WandbConfig:
     run_config: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Validate mode, tags and optional strings and copy the JSON-serializable run configuration."""
         if self.mode not in _VALID_MODES:
             expected_modes = sorted(_VALID_MODES)
             raise ValueError(
@@ -123,6 +124,7 @@ class RunContext:
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Validate class names, model family, positive world size and JSON compatibility."""
         if not self.harness_class or not self.model_class:
             raise ValueError("RunContext class names must not be empty")
         if self.model_family not in {"atomic", "pairwise", "parameter"}:
@@ -240,6 +242,7 @@ class TrainingTracker(Protocol):
 
 
 class _TrackerState(str, Enum):
+    """Distinguish an unused tracker from an active or permanently finished run."""
     NEW = "new"
     STARTED = "started"
     FINISHED = "finished"
@@ -249,6 +252,7 @@ class _BaseTrainingTracker:
     """State management and exception-safe operations shared by real trackers."""
 
     def __init__(self, wandb_config: WandbConfig, run_context: RunContext) -> None:
+        """Resolve generated tags and derive a default name from the harness and checkpoint stem."""
         resolved_config = wandb_config.resolved(run_context.generated_tags)
         if resolved_config.name is None:
             output_stem = (
@@ -283,6 +287,7 @@ class _BaseTrainingTracker:
         return self._staging_directory
 
     def _require_started(self) -> None:
+        """Raise RuntimeError before the run starts or after it finishes."""
         if not self.started:
             raise RuntimeError("Training tracker has not been started")
 
@@ -389,6 +394,7 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         run_context: RunContext,
         module_loader: Callable[[str], Any] = importlib.import_module,
     ) -> None:
+        """Retain the SDK loader without importing W&B or opening a run."""
         super().__init__(wandb_config, run_context)
         self._module_loader = module_loader
         self._wandb: Any = None
@@ -525,6 +531,7 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         run_context: RunContext,
         event_directory: str,
     ) -> None:
+        """Require a nonempty event directory path, deferring directory creation until start."""
         super().__init__(wandb_config, run_context)
         if not event_directory:
             raise ValueError("File-event tracking requires event_directory")
@@ -540,6 +547,7 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         return self._event_file
 
     def _write_event(self, event: str, **payload: Any) -> None:
+        """Append a sorted JSON object containing the event name, current PID and payload."""
         record = {"event": event, "pid": os.getpid(), **payload}
         _ensure_json_serializable(record)
         with self.event_file.open("a", encoding="utf-8") as handle:
@@ -1160,6 +1168,7 @@ def _metrics_from_locals(
 
 
 def _value_width(value: Any) -> int:
+    """Count tensor elements or sequence entries, treating a scalar as one value."""
     if hasattr(value, "numel"):
         return int(value.numel())
     if isinstance(value, (list, tuple)):
@@ -1269,6 +1278,7 @@ def _resolved_training_config(
 
 
 def _is_json_serializable(value: Any) -> bool:
+    """Test the standard JSON encoder, returning False on TypeError or ValueError."""
     try:
         json.dumps(value)
     except (TypeError, ValueError):
@@ -1517,6 +1527,7 @@ def epoch_metric_payload(
 
 
 def _validated_metrics(metrics: Mapping[str, Any]) -> dict[str, Scalar]:
+    """Require nonempty string keys and convert each measurement with ``scalar_value``."""
     if not isinstance(metrics, Mapping):
         raise TypeError("Metrics must be a mapping")
     result: dict[str, Scalar] = {}
@@ -1528,6 +1539,7 @@ def _validated_metrics(metrics: Mapping[str, Any]) -> dict[str, Scalar]:
 
 
 def _validated_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
+    """Deduplicate artifact aliases in order, rejecting empty sequences or invalid names."""
     if not aliases:
         raise ValueError("At least one artifact alias is required")
     clean = tuple(dict.fromkeys(aliases))
@@ -1537,6 +1549,7 @@ def _validated_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
 
 
 def _ensure_json_serializable(value: Any) -> Any:
+    """Return the original value or raise TypeError if JSON encoding fails."""
     try:
         json.dumps(value)
     except (TypeError, ValueError) as exc:

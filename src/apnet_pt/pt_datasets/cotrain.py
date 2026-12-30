@@ -82,6 +82,7 @@ def _layout(group: torch.Tensor, counts: torch.Tensor) -> dict:
 
 
 def _digest(path: Path) -> str:
+    """Read the file in binary mode and return its SHA-256 digest as hexadecimal text."""
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -122,6 +123,7 @@ class _Split:
         limit,
         forces=False,
     ) -> tuple[dict, dict]:
+        """Validate the split manifest and atom offsets, then expose the requested prefix of rows and atoms."""
         self.root = Path(root) / split
         self.split = split
         path = self.root / "manifest.json"
@@ -168,9 +170,11 @@ class _Split:
         return manifest, {k: v[: self.n] for k, v in rows.items()}
 
     def __len__(self) -> int:
+        """Count split rows after the optional record limit."""
         return self.n
 
     def _ids(self, ids, *, allow_empty=False) -> np.ndarray:
+        """Validate one-dimensional row indices and convert them to int64, allowing empty input only on request."""
         ids = np.asarray(ids)
         if ids.ndim != 1 or (not ids.size and not allow_empty):
             raise ValueError("expected a nonempty vector of row indices")
@@ -183,6 +187,7 @@ class _Split:
     def _pack(
         self, ids, max_atoms, max_pairs, count, bucketed, rng, size_jitter, shuffle
     ):
+        """Greedily pack rows under record, atom and pair budgets; an oversized row forms a singleton batch."""
         if min(max_atoms, max_pairs, count) <= 0 or not 0 <= size_jitter < 1:
             raise ValueError("expected positive budgets and jitter in [0, 1)")
         ids = self._ids(ids, allow_empty=True)
@@ -215,6 +220,7 @@ class _Split:
         return batches
 
     def _graph(self, ids, charges, r_cut):
+        """Return the CPU graph and source atom indices, with float64 coordinates and edges in both directions below the cutoff."""
         if not math.isfinite(r_cut) or r_cut <= 0:
             raise ValueError("r_cut must be finite and positive")
         counts = torch.from_numpy(self._sizes[ids])
@@ -261,6 +267,7 @@ class MinimalDimerStore(_Split):
         expect_manifest_sha256: str | None = None,
         limit: int | None = None,
     ) -> None:
+        """Open a dimer split with manifest checks and expose charges and targets as float64 arrays."""
         _, rows = self._load(
             root,
             split,
@@ -338,6 +345,7 @@ class CompactTEStore(_Split):
         expect_manifest_sha256: str | None = None,
         limit: int | None = None,
     ) -> None:
+        """Map the split's local group labels to global indices and build a float64 table of element reference energies."""
         manifest, rows = self._load(
             root,
             split,

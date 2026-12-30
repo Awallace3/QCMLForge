@@ -68,19 +68,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
     """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
-        """
-        Create a learning-rate scheduler that applies inverse-time decay to the optimizer.
-
-        Parameters:
-            optimizer: Optimizer whose learning rate will be scheduled.
-            initial_lr (float): Reference learning rate used by the decay function.
-            decay_steps (int): Number of steps used to scale the decay progression.
-            decay_rate (float): Decay coefficient controlling the rate of reduction.
-
-        Behavior:
-            The scheduler scales the optimizer's base learning rates by an inverse-time
-            decay factor computed from the provided parameters.
-        """
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each base rate."""
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -104,14 +92,7 @@ def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
     """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
-        """
-        Create an AsymptoticDecayLR scheduler that decays each base learning rate asymptotically.
-
-        Parameters:
-            optimizer (torch.optim.Optimizer): Wrapped optimizer whose learning rate will be scheduled.
-            decay_coefficient (float): Positive coefficient controlling the decay speed; learning rate at epoch t is computed as base_lr / (1 + t / decay_coefficient).
-            last_epoch (int, optional): The index of the last epoch. Defaults to -1, which starts scheduling from epoch 0.
-        """
+        """Store the decay coefficient and initialize scheduler state from ``last_epoch``."""
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
@@ -127,12 +108,7 @@ class Envelope(nn.Module):
     """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
-        """
-        Create an Envelope configured by the given exponent and precompute polynomial coefficients used by the envelope function.
-
-        Parameters:
-            exponent (int or float): Exponent that controls the smooth cutoff shape; used to compute internal parameter `p` and polynomial coefficients `a`, `b`, and `c`.
-        """
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -158,18 +134,7 @@ class DistanceLayer(nn.Module):
     """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
-        """
-        Create a DistanceLayer that encodes interatomic distances into a learnable radial basis with a smooth cutoff.
-
-        Parameters:
-            num_radial (int): Number of radial basis functions.
-            r_cut (float): Cutoff distance used to scale inputs; distances are mapped relative to this cutoff.
-            envelope_exponent (int): Exponent controlling the smooth envelope that damps the basis near the cutoff.
-
-        Notes:
-            - A precomputed inverse cutoff (1 / r_cut) and an Envelope instance are stored for use in forward.
-            - Frequency parameters are initialized to pi * [1..num_radial] and are learnable.
-        """
+        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -215,21 +180,7 @@ class APNet3_AtomType_MPNN(nn.Module):
         use_atom_props=True,
     ):
         # super().__init__(aggr="add")
-        """
-        Initialize the APNet3 atom-type MPNN for predicting SAPT-like dimer interaction components.
-
-        Parameters:
-            dimer_prop_model: Optional pre-trained DimerProp model whose parameters will be frozen when provided.
-            n_message: Number of message-passing iterations.
-            n_rbf: Number of radial basis functions used for distance embeddings.
-            n_neuron: Base hidden size used to construct internal MLP layers.
-            n_embed: Size of the atom-type embedding vectors.
-            r_cut_im: Cutoff distance for intramonomer (intra-monomer) radial basis embeddings.
-            r_cut: Cutoff distance for intermonomer (inter-monomer) radial basis embeddings.
-            return_hidden_states: If True, forward will return intermediate hidden-state tensors for inspection.
-            use_precomputed_classical: If True, the model will expect and prefer externally provided classical (Elst/Eind) terms.
-            use_atom_props: If True, include additional per-atom properties (e.g., HFVR or VW features) when building pair features.
-        """
+        """Combine the dimer property model with directional energy readouts and optionally expose hidden features."""
         super().__init__()
         self.dimer_prop_model = dimer_prop_model
         if self.dimer_prop_model is not None:
@@ -310,16 +261,7 @@ class APNet3_AtomType_MPNN(nn.Module):
             )
 
     def _make_layers(self, layer_nodes, activations):
-        """
-        Constructs a torch.nn.Sequential feed-forward block from given layer sizes and activation modules.
-
-        Parameters:
-            layer_nodes (Sequence[int]): Sequence of layer output sizes; the first entry is the size of the initial (lazy) linear layer and subsequent entries are sizes for each following linear layer.
-            activations (Sequence[Optional[nn.Module]]): Sequence of activation modules (or None) aligned with layers; the first activation follows the initial lazy linear layer, and each subsequent non-None entry follows the corresponding Linear layer.
-
-        Returns:
-            nn.Sequential: A Sequential module containing a LazyLinear for the first layer followed by the specified activations and Linear layers in order.
-        """
+        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -693,51 +635,11 @@ class APNet3_AtomType_Model:
         ds_class_type="lmdb",  # "pt" or "lmdb"
         use_atom_props=True,
     ):
-        """
-        Construct the APNet3_AtomType_Model, configure device and dataset classes, and load or instantiate model and supporting components.
+        """Set up the classical and learned networks and optional training store.
 
-        Parameters:
-            dataset: Optional preconstructed dataset or dataset list to use; if None and ignore_database_null is False the constructor will attempt to build dataset(s) from disk.
-            atom_type_model: Optional AtomTypeParamModel instance to use (if omitted a default AtomTypeParamModel is created internally).
-            dimer_prop_model: Optional pre-instantiated DimerProp model to use instead of constructing/loading one.
-            am_dimer_param_model: Optional auxiliary dimer parameter model passed through to the instance.
-            pre_trained_model_path: Path to a saved APNet3_AtomType_MPNN checkpoint; when provided the APNet3 model and its config are loaded and other model-related init parameters are ignored.
-            dimer_prop_model_pre_trained_path: Path to a saved DimerProp checkpoint to load instead of using or constructing a DimerProp instance.
-            n_message: Number of message-passing steps for newly constructed models (ignored when loading from pre_trained_model_path).
-            n_rbf: Number of radial basis functions for newly constructed models (ignored when loading from pre_trained_model_path).
-            n_neuron: Hidden neuron count for newly constructed models (ignored when loading from pre_trained_model_path).
-            n_embed: Atom-type embedding dimension for newly constructed models (ignored when loading from pre_trained_model_path).
-            r_cut_im: Intramonomer distance cutoff used for dataset construction and model configuration.
-            r_cut: Intermonomer distance cutoff used for dataset construction and model configuration.
-            use_GPU: If not False and CUDA is available, selects CUDA device; set to False to force CPU.
-            ignore_database_null: When False and dataset is None, triggers automatic dataset construction from disk according to ds_spec_type and ds_class_type.
-            ds_spec_type: Dataset specification type (internal dataset selection logic uses this to decide dataset layout/splits).
-            ds_root: Root directory for datasets.
-            ds_max_size: Optional cap on dataset size after construction (slices constructed dataset(s) to this length).
-            ds_atomic_batch_size: Atomic batching parameter passed to dataset constructors.
-            ds_batch_size: Batch size passed to dataset constructors.
-            ds_force_reprocess: Force datasets to reprocess raw data when True.
-            ds_skip_process: Skip processing of raw inputs when True (dataset-dependent).
-            ds_skip_compile: Skip compilation steps for dataset preprocessing when True.
-            ds_in_memory: If True, dataset is loaded into memory.
-            ds_num_devices: Number of devices advertised to dataset constructors.
-            ds_datapoint_storage_n_objects: Dataset internal storage tuning parameter.
-            ds_prebatched: Dataset is already pre-batched (passed through).
-            ds_random_seed: Random seed used by dataset constructors.
-            ds_type: Logical dataset content type; e.g., "total_component_energies" or "fsapt_energies".
-            print_lvl: Verbosity level forwarded to datasets.
-            ds_qcel_molecules: Optional molecule lists (or split lists) used to restrict dataset contents; a two-entry list of lists triggers split dataset handling.
-            ds_energy_labels: Optional energy label filters passed to dataset constructors.
-            use_precomputed_classical: When True, dataset/model assume classical (Elst/Ind) components are precomputed and provided as inputs.
-            ds_class_type: Dataset backend type, must be either "pt" or "lmdb"; selects the dataset class implementation.
-            use_atom_props: If True, atom-level properties (e.g., HF/VR, van-der-Waals) are included in model inputs when supported.
-
-        Raises:
-            ValueError: If ds_class_type is not "pt" or "lmdb".
-            NotImplementedError: If ds_type == "fsapt_energies" and ds_class_type == "pt" (PT backend for FSAPT is not implemented).
-
-        Returns:
-            None
+        ``ds_class_type`` must be ``'pt'`` or ``'lmdb'``. Fragment energy
+        training requires LMDB; selecting a PyTorch file store for it raises
+        NotImplementedError.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -1192,18 +1094,7 @@ class APNet3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """
-        Construct a fused dimer batch from QCElemental-style molecule objects and move it to the model device.
-
-        Parameters:
-            mols (list): Iterable of QCElemental-style dimer objects to convert into fused data.
-            batch_size (int): Ignored in this implementation; present for API compatibility.
-            r_cut (float): Inter-monomer distance cutoff passed to the conversion routine.
-            r_cut_im (float): Intra-monomer distance cutoff passed to the conversion routine.
-
-        Returns:
-            dimer_batch: A fused dimer batch (output of ap3_fused_collate_update_no_target) with tensors moved to self.device.
-        """
+        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
         dimer_batch = ap3_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -1228,26 +1119,7 @@ class APNet3_AtomType_Model:
         E_elst_mtp,
         E_ind_mtp,
     ):
-        """
-        Assemble per-dimer pairwise energy matrices from flat pair lists and per-pair component arrays.
-
-        Parameters:
-            inp_batch: batch object with indexing tensors:
-                - e_ABsr_source, e_ABsr_target: source/target atom indices for short-range pairs
-                - e_ABfull_source, e_ABfull_target: source/target atom indices for full (MTP) pairs
-                - dimer_ind_full: per-atom dimer index used to group atoms into dimers
-                - indA, indB: per-atom monomer indices mapping atoms to their dimer membership
-            E_sr_dimer: unused in this function (kept for signature compatibility)
-            E_sr: iterable of 4-component short-range pair energies aligned with e_ABsr_source/target
-            E_elst_mtp: iterable of electrostatic (MTP) pair energies aligned with e_ABfull_source/target
-            E_ind_mtp: iterable of induction pair energies aligned with e_ABfull_source/target
-
-        Returns:
-            pair_energies_batch (list of numpy.ndarray): one array per dimer with shape (4, nA, nB),
-            where nA and nB are the number of atoms in monomers A and B for that dimer.
-            The four channels correspond to energy components assembled from the inputs (electrostatics, exchange, induction, dispersion),
-            accumulated into the appropriate atom-atom entries.
-        """
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1380,21 +1252,7 @@ class APNet3_AtomType_Model:
         E_elst_mtp,
         E_ind_mtp,
     ):
-        """
-        Assemble per-dimer atom-pair matrices of electrostatic and induction MTP energies from flattened edge lists.
-
-        Parameters:
-            inp_batch: Batch object containing edge mapping fields:
-                - "e_ABfull_source" and "e_ABfull_target": source/target edge index tensors aligning with energy lists.
-                - attributes `dimer_ind_full` (per-edge dimer index), `indA` (per-edge index into concatenated monomer A atoms),
-                  and `indB` (per-edge index into concatenated monomer B atoms).
-            E_elst_mtp (iterable): Per-edge electrostatic MTP energies aligned with inp_batch edge order.
-            E_ind_mtp (iterable): Per-edge induction MTP energies aligned with inp_batch edge order.
-
-        Returns:
-            pair_elst_batch (list of ndarray): One 2D NumPy array per dimer of shape (size_A, size_B) with assembled electrostatic pair energies.
-            pair_ind_batch (list of ndarray): One 2D NumPy array per dimer of shape (size_A, size_B) with assembled induction pair energies.
-        """
+        """Split classical contributions into lists of electrostatic and induction matrices indexed by A then B."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1618,13 +1476,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
-        """
-        Initialize the distributed process group for multi-process training and fix the random seed for reproducibility.
-
-        Parameters:
-            rank (int): The rank of the current process within the distributed group.
-            world_size (int): Total number of processes participating in the distributed group.
-        """
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -1644,24 +1496,7 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Run one training epoch over `dataloader` on a single process and return loss and component MAEs.
-
-        Parameters:
-            dataloader: Iterable of training batches already collated for the model.
-            loss_fn: Optional loss function; if `None`, mean squared error between predicted and target components is used.
-            optimizer: Optimizer used to update model parameters.
-            rank_device: Device to move batches and model tensors to (e.g., torch.device).
-            scheduler: Optional learning-rate scheduler; `step()` is called once after the epoch when provided.
-
-        Returns:
-            total_loss (float): Sum of per-batch loss values accumulated over the epoch.
-            total_MAE_t (torch.Tensor): Mean absolute error of the total predicted dimer energy (sum of components).
-            elst_MAE_t (torch.Tensor): Mean absolute error for the electrostatics component.
-            exch_MAE_t (torch.Tensor): Mean absolute error for the exchange component.
-            indu_MAE_t (torch.Tensor): Mean absolute error for the induction component.
-            disp_MAE_t (torch.Tensor): Mean absolute error for the dispersion component.
-        """
+        """Update weights and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1700,25 +1535,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
-        """
-        Evaluate the model over a dataloader and compute aggregate loss plus component-wise mean absolute errors.
-
-        When use_precomputed_classical is enabled, the classical electrostatics and induction components from the batch are subtracted from the labels before loss/MAE computation.
-
-        Parameters:
-            dataloader: Iterable yielding batches with .to(device) and attributes `y` and, when applicable, `E_classical_elst`, `E_classical_ind`.
-            loss_fn (callable or None): Loss function accepting (preds, labels). If None, mean squared error is used.
-            rank_device (torch.device): Device to move each batch to for evaluation.
-
-        Returns:
-            tuple: (total_loss, total_MAE, elst_MAE, exch_MAE, indu_MAE, disp_MAE)
-                total_loss (float): Sum of per-batch losses over the dataloader.
-                total_MAE (torch.Tensor): Mean absolute error of the total predicted energy per sample.
-                elst_MAE (torch.Tensor): Mean absolute error for the electrostatics component.
-                exch_MAE (torch.Tensor): Mean absolute error for the exchange component.
-                indu_MAE (torch.Tensor): Mean absolute error for the induction component.
-                disp_MAE (torch.Tensor): Mean absolute error for the dispersion component.
-        """
+        """Evaluate without optimizer steps and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1751,22 +1568,7 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Train the model for one pass over `dataloader` in single-process transfer-learning mode.
-
-        Runs forward/backward updates for each batch, accumulates the scalar training loss sum and the per-datapoint mean absolute error for the epoch, and steps the optional scheduler once after the loop.
-
-        Parameters:
-            dataloader: Iterable yielding batches compatible with the model; each batch must expose `.to(device)` and contain `y` target values.
-            loss_fn: Optional loss function; if `None`, mean squared error between predictions and targets is used.
-            optimizer: Optimizer used for parameter updates.
-            rank_device: Device to move batches to (e.g., torch.device).
-            scheduler: Optional learning-rate scheduler to step once after the epoch.
-
-        Returns:
-            total_loss (float): Sum of individual batch loss scalars accumulated over the loop.
-            total_MAE_t (torch.Tensor): Mean absolute error across all datapoints processed (scalar tensor).
-        """
+        """Update weights and return loss and total MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1795,18 +1597,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc_transfer(self, dataloader, loss_fn, rank_device):
-        """
-        Evaluate the model on `dataloader` using transfer-style component aggregation and compute loss and mean absolute error.
-
-        Parameters:
-            dataloader: Iterable of batches; each batch must support `.to(device)` and contain `.y` target values.
-            loss_fn: Callable(loss_pred, target) -> scalar loss or None to use mean squared error on component-summed predictions.
-            rank_device: Device to move batches to for evaluation.
-
-        Returns:
-            total_loss (float): Sum of per-batch loss values accumulated over the dataloader.
-            total_MAE_t (torch.Tensor): Mean absolute error (scalar tensor) of (sum of predicted components - target) across all examples.
-        """
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1831,26 +1622,7 @@ units angstrom
     def __train_batches_fsapt_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Perform a single-process training epoch for FSAPT fragment energies and return training loss and MAE metrics.
-
-        Trains the wrapped model over the provided dataloader using the given optimizer and optional scheduler. For each batch, the method assembles fragment-level energies by summing pairwise contributions (using fragment index lists in the batch), computes the component-wise loss (using loss_fn when provided, otherwise mean squared error), backpropagates, and steps the optimizer. If a scheduler is supplied, it is stepped once after the epoch.
-
-        Parameters:
-            dataloader: Iterable that yields batches with attributes expected by the model (including fragment index lists, pair edge indices, and labels).
-            loss_fn: Optional loss callable(pref: (preds, labels) -> scalar). If None, mean squared error is used.
-            optimizer: Optimizer used to update model parameters.
-            rank_device: Device on which tensors and model reside (e.g., torch.device).
-            scheduler: Optional learning-rate scheduler to step after the epoch.
-
-        Returns:
-            total_loss (float): Sum of batch losses accumulated over the epoch.
-            total_MAE_t (torch.Tensor): Mean absolute error of the total (sum over components) per-dimer predictions.
-            elst_MAE_t (torch.Tensor): Mean absolute error for the electrostatics component.
-            exch_MAE_t (torch.Tensor): Mean absolute error for the exchange component.
-            indu_MAE_t (torch.Tensor): Mean absolute error for the induction component.
-            disp_MAE_t (torch.Tensor): Mean absolute error for the dispersion component.
-        """
+        """Update weights and return loss and fragment MAEs for the total and four SAPT components."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1875,22 +1647,7 @@ units angstrom
         return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     def __evaluate_batches_fsapt_single_proc(self, dataloader, loss_fn, rank_device):
-        """
-        Run a single-process evaluation pass over a dataloader computing FSAPT fragment-level prediction errors and loss.
-
-        Parameters:
-            dataloader: An iterable of batched FSAPT examples containing pair-edge indices, fragment index lists, labels, and any precomputed classical terms.
-            loss_fn (callable or None): Loss function to apply to batch predictions and labels; if None, mean squared error is computed.
-            rank_device (torch.device): Device where model inputs and tensors are placed for evaluation.
-
-        Returns:
-            total_loss (float): Sum of per-batch loss values accumulated over the dataloader.
-            total_MAE_t (torch.Tensor): Mean absolute error of the summed four-component fragment predictions per dimer.
-            elst_MAE_t (torch.Tensor): Mean absolute error for the electrostatic component.
-            exch_MAE_t (torch.Tensor): Mean absolute error for the exchange component.
-            indu_MAE_t (torch.Tensor): Mean absolute error for the induction component.
-            disp_MAE_t (torch.Tensor): Mean absolute error for the dispersion component.
-        """
+        """Evaluate without optimizer steps and return loss and fragment MAEs for the total and four SAPT components."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1916,25 +1673,7 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Run one training pass over `dataloader`, perform optimizer updates, and aggregate loss and mean absolute errors across distributed processes.
-
-        Parameters:
-            rank (int): Process rank in distributed training.
-            dataloader (Iterable): Yields batches with attributes `.to(device)` and `.y` targets.
-            loss_fn (callable or None): Loss function accepting flattened predictions and targets; if `None`, mean squared error is used.
-            optimizer (torch.optim.Optimizer): Optimizer used for parameter updates.
-            rank_device (torch.device): Device to which batches and aggregated tensors are moved.
-            scheduler (torch.optim.lr_scheduler._LRScheduler or None): Optional learning-rate scheduler stepped after the epoch.
-
-        Returns:
-            total_loss (torch.Tensor): Sum of batch losses across all processes.
-            total_MAE_t (torch.Tensor): Mean absolute error of total (summed) predicted vs target energies per component.
-            elst_MAE_t (torch.Tensor): Mean absolute error for electrostatics component.
-            exch_MAE_t (torch.Tensor): Mean absolute error for exchange component.
-            indu_MAE_t (torch.Tensor): Mean absolute error for induction component.
-            disp_MAE_t (torch.Tensor): Mean absolute error for dispersion component.
-        """
+        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1994,23 +1733,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
-        """
-        Evaluate the model on a dataloader and compute aggregated loss and component-wise mean absolute errors across distributed workers.
-
-        Parameters:
-            rank (int): Process rank in distributed evaluation.
-            dataloader (Iterable): Iterable of batches to evaluate; each batch must be moved to `rank_device`.
-            loss_fn (callable or None): Loss function to reduce predictions and targets; if `None`, mean squared error on component errors is used.
-            rank_device (torch.device): Device where model and batch tensors reside for this rank.
-
-        Returns:
-            total_loss (torch.Tensor): Sum of per-batch loss values aggregated across all ranks.
-            total_MAE_t (torch.Tensor): Mean absolute error of the total (sum over components) prediction per sample, averaged across all ranks.
-            elst_MAE_t (torch.Tensor): Mean absolute error for the electrostatics component across all ranks.
-            exch_MAE_t (torch.Tensor): Mean absolute error for the exchange component across all ranks.
-            indu_MAE_t (torch.Tensor): Mean absolute error for the induction component across all ranks.
-            disp_MAE_t (torch.Tensor): Mean absolute error for the dispersion component across all ranks.
-        """
+        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0

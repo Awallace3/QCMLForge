@@ -283,6 +283,7 @@ def _check_fractions(fractions: dict[str, float]) -> None:
 
 
 def _describe(parts: Splits) -> str:
+    """Format row counts and percentages by split, using zero percent for empty input."""
     total = max(1, sum(map(len, parts.values())))
     return ", ".join(
         f"{name} {len(part)} rows ({len(part) / total:.1%})"

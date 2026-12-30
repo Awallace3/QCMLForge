@@ -113,6 +113,7 @@ class Envelope(nn.Module):
     """Smooth a reciprocal distance with a polynomial up to the unit cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -139,6 +140,7 @@ class DistanceLayer(nn.Module):
     """Expand distances in a trainable sine basis with a finite cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1 / r_cut
@@ -184,6 +186,7 @@ class AtomMPNN(MessagePassing):
         Radial cutoff in ångströms, default 5. Supply a matching edge list.
     """
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
+        """Build element embeddings, charge guesses and separate multipole update and readout layers for each message step."""
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -288,6 +291,7 @@ class AtomMPNN(MessagePassing):
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -764,6 +768,7 @@ class AtomModel:
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
+        """Partition QCElemental monomers into graph batches for the atomic forward pass."""
         mol_data = [qcel_mon_to_pyg_data(mol) for mol in mols]
         batches = []
         for i in range(0, len(mol_data), batch_size):

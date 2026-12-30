@@ -43,6 +43,7 @@ from .ap2_atom_model import (
 class AtomHirshfeldMPNN(MessagePassing):
     """Update multipoles and two scalar properties on an atomic graph."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
+        """Extend the multipole architecture with volume-ratio and valence-width updates at each message step."""
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -169,6 +170,7 @@ class AtomHirshfeldMPNN(MessagePassing):
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))

@@ -65,12 +65,14 @@ def _polarizability_table_on_device(
     polarizability_table: torch.Tensor,
     device: torch.device,
 ) -> torch.Tensor:
+    """Place the atomic polarizability lookup tensor on the device used for element indices."""
     return polarizability_table.to(device=device)
 
 
 class NoisyConstantEmbedding(nn.Embedding):
     """Sample embedding rows around a common or element-specific mean with Gaussian noise."""
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
+        """Add Gaussian noise to a scalar mean or a list with one value or one value per embedding row."""
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
             if isinstance(mean, (list, tuple)):
@@ -102,14 +104,7 @@ class DimerProp(nn.Module):
         d3_damping_parameters=None,
         freeze_atom_model=True,
     ):
-        """
-        Create a DimerProp configured with an AtomTypeParam and selected evaluation and damping modes.
-
-        Parameters:
-            ATParam: An AtomTypeParam instance providing per-atom parameter tensors and an `atom_model` used for multipole predictions. The `atom_model` will be frozen (requires_grad set to False) when freeze_atom_model is True (default).
-            dimer_eval (str): Name of the dimer evaluation forward mode to use (e.g., "elst_damping", "induced_dipole", "elst").
-            elst_damping_type (str): Electrostatic damping scheme to apply for damped elst evaluations; supported values include "CLIFF" and "AMOEBA".
-        """
+        """Select the interaction evaluator and D3 damping settings, freezing the underlying atom model by default."""
         super().__init__()
         self.AtomTypeParam = ATParam
         if freeze_atom_model:
@@ -214,22 +209,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute the damped electrostatic energy for a batched dimer and return per-atom parameter outputs.
-
-        Parameters:
-            batch: Batched dimer data containing at least the following attributes used for the evaluation:
-                - ZA, ZB: nuclear charges for fragments A and B
-                - RA, RB: Cartesian coordinates for fragments A and B
-                - batch_atomic_A, batch_atomic_B: atom index mappings for AtomTypeParam lookup
-                - e_ABsr_source, e_ABsr_target: edge source/target indices for short-range A–B interactions
-                The function also uses the AtomTypeParam module attached to self and self.elst_damping_type to select the damping variant.
-
-        Returns:
-            Elst: Tensor of electrostatic energy values for the batch (damped MTP–MTP A–B interactions).
-            v_A: Tuple/list of per-atom parameter tensors produced for fragment A (e.g., monopole, dipole, quadrupole, ...).
-            v_B: Tuple/list of per-atom parameter tensors produced for fragment B (e.g., monopole, dipole, quadrupole, ...).
-        """
+        """Evaluate pair electrostatics with the configured damping law and retain both monomer outputs."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Ka = torch.abs(v_A[-1])
@@ -265,17 +245,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute the AMOEBA-damped multipole electrostatic energy for a batched dimer and return per-atom parameter tensors.
-
-        Parameters:
-            batch: Batched dimer data object containing at least ZA, ZB (atomic numbers), RA, RB (coordinates), e_ABsr_source, e_ABsr_target (short-range inter-molecular edge index arrays), and batch_atomic_A / batch_atomic_B indices used by the AtomTypeParam module.
-
-        Returns:
-            Elst (torch.Tensor): Batched AMOEBA-damped electrostatic energy for each dimer in the input batch.
-            v_A (tuple): Per-atom multipole parameter tensors produced for molecule A (q, mu, quad, ..., last element used to derive Ka).
-            v_B (tuple): Per-atom multipole parameter tensors produced for molecule B (q, mu, quad, ..., last element used to derive Kb).
-        """
+        """Return AMOEBA-damped electrostatic contributions followed by A and B properties."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Ka = torch.abs(v_A[-1])
@@ -305,6 +275,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return undamped pair electrostatics and the two sets of atomic predictions."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[-1] =}")
@@ -328,6 +299,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return only short-range electrostatics and monomer predictions, despite the induction suffix."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[-1] =}")
@@ -351,6 +323,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Evaluate induction using the final atomic outputs as overlap parameters; retain both monomer predictions."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[3] =}")
@@ -393,6 +366,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Use predicted site parameters in the iterative induction calculation and return energies and both property sets."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # Ka = torch.tensor([1.8398, 2.4643, 2.5112, 1.8398, 2.4643, 2.5112], requires_grad=True)
@@ -441,6 +415,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return per-pair electrostatics and induction as two columns, then monomer properties for A and B."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -520,6 +495,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Stack damped electrostatics before induction and return both AP-Net3 atomic outputs alongside the energies."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -590,6 +566,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Predict A and B atomic properties without evaluating any classical energy terms."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
 
@@ -612,6 +589,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return electrostatics, induction and dispersion as three columns followed by A and B atomic outputs."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -679,6 +657,7 @@ class DimerProp(nn.Module):
 
 
 def _substate_dict(state_dict: dict, prefix: str) -> dict:
+    """Select checkpoint keys beginning with the supplied prefix and strip that prefix from the result."""
     return {
         key[len(prefix) :]: value
         for key, value in state_dict.items()
@@ -687,6 +666,7 @@ def _substate_dict(state_dict: dict, prefix: str) -> dict:
 
 
 def _infer_max_index(state_dict: dict, pattern: str) -> int | None:
+    """Return the largest index captured by the key pattern, or None when no key matches."""
     matches = []
     regex = re.compile(pattern)
     for key in state_dict:
@@ -702,6 +682,7 @@ def _infer_atommpnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
+    """Infer atom-network dimensions from checkpoint tensors and construct the corresponding AtomMPNN."""
     n_message_max = _infer_max_index(
         state_dict,
         r"^charge_update_layers\.(\d+)\.0\.weight$",
@@ -723,6 +704,7 @@ def _infer_atomtypeparamnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
+    """Recover the parameter-network architecture around the atom model from checkpoint keys and shapes."""
     nested_atom_type = any(
         key.startswith("atom_model.param_readout_layers.") for key in state_dict
     )
@@ -826,6 +808,7 @@ class AtomTypeParamNN(nn.Module):
         n_params=1,
         freeze_atom_model=True,
     ):
+        """Wrap an atomic model with element-specific parameter guesses and message-dependent corrections."""
         super().__init__()
         self.atom_model = atom_model
         if freeze_atom_model:
@@ -901,6 +884,7 @@ class AtomTypeParamNN(nn.Module):
                     param.fill_(value)
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -2577,54 +2561,7 @@ class AM_DimerParam_Model:
         elst_damping_type="CLIFF",
         freeze_atom_model=True,
     ):
-        """
-        Construct an AtomTypeParamModel wrapper that builds or loads an atom-level model, a parameter-predicting model, and optional dimer evaluators and dataset.
-
-        This initializer will:
-        - Prefer loading a full pretrained model if `pre_trained_model_path` is given (all other model-building parameters are ignored except `dataset`).
-        - Optionally load a pretrained atom model via `atom_model_pre_trained_path`.
-        - Instantiate or use the provided `atom_model` and `model` (controlled by `atom_model_type` and `model_type`), then create dimer evaluators (DimerProp) configured by `dimer_eval_type` and `elst_damping_type`.
-        - Select device automatically (GPU if available unless `use_GPU` is False), move models to that device, and optionally construct an on-disk/in-memory dataset unless `ignore_database_null` is True.
-
-        Parameters:
-            dataset (optional): Preconstructed dataset object to use instead of building one.
-            atom_model (optional): Preconstructed atom-level model instance to use.
-            atom_model_type (str): Type name for constructing a default atom model when `atom_model` is not provided (e.g., "AtomMPNN", "AtomHirshfeldMPNN", "AtomTypeParamNN").
-            model_type (str): Type name for the parameter-predicting model to construct when no pretrained model is loaded (e.g., "AtomTypeParamNN").
-            pre_trained_model_path (str, optional): Path to a checkpoint for the full AtomTypeParam model; when provided this checkpoint is loaded and model-building kwargs are ignored.
-            atom_model_pre_trained_path (str, optional): Path to a checkpoint for an atom-level model; when provided the atom model is re-instantiated to match checkpoint config and its weights are loaded.
-            n_message (int): Number of message-passing steps for the atom/parameter models.
-            n_rbf (int): Number of radial basis functions (used by some atom model types).
-            n_neuron (int): Hidden neuron count used in MLP readouts.
-            n_embed (int): Embedding dimensionality for per-atom embeddings.
-            r_cut (float): Cutoff distance used when constructing datasets.
-            param_start_mean (float or list): Initial mean(s) for parameter embeddings.
-            param_start_std (float or list): Initial stddev(s) for parameter embeddings.
-            n_params (int): Number of per-atom parameters to predict.
-            use_GPU (bool or None): If False, force CPU; if None, use GPU if available.
-            ignore_database_null (bool): If False and no `dataset` is provided, build the dataset(s) from `ds_root` and related dataset args.
-            ds_spec_type (int): Dataset specification / split type forwarded to dataset constructor.
-            ds_root (str): Root directory for datasets.
-            ds_max_size (int, optional): Max dataset size (truncates when set).
-            ds_atomic_batch_size (int): Atomic batch size used by dataset construction.
-            ds_force_reprocess (bool): Force dataset reprocessing.
-            ds_skip_process (bool): Skip dataset processing.
-            ds_skip_compile (bool): Skip any compilation steps when building dataset.
-            ds_num_devices (int): Number of devices used when building dataset metadata.
-            ds_datapoint_storage_n_objects (int): Dataset storage chunking parameter.
-            ds_prebatched (bool): Whether dataset inputs are already prebatched.
-            ds_random_seed (int): RNG seed for dataset construction.
-            ds_in_memory (bool): Whether dataset should be loaded in memory.
-            print_lvl (int): Verbosity level for dataset construction.
-            ds_qcel_molecules (optional): Optional qcel molecules passed into dataset builder.
-            ds_energy_labels (optional): Energy label specifications for dataset builder.
-            dimer_eval_type (str): Dimer evaluation mode used by created DimerProp (e.g., "elst_damping", "elst").
-            elst_damping_type (str): Electrostatic damping variant to use ("CLIFF" or "AMOEBA"); can be overridden by loaded checkpoint config.
-
-        Notes:
-            - When loading checkpoints, model constructor parameters (n_message, n_neuron, n_embed, param_start_*) are read from the checkpoint config to reinstantiate compatible model instances.
-            - The constructed instance exposes `self.model`, `self.atom_model`, `self.dimer_model`, `self.dimer_model_elst` (when applicable), `self.dataset`, and `self.device`.
-        """
+        """Configure atomic parameter prediction, classical dimer evaluation and optional training data from models or checkpoint paths."""
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -3065,6 +3002,7 @@ class AM_DimerParam_Model:
         batch_size=1,
         r_cut=5,
     ):
+        """Extract the A-side atomic batch from a list of dimers and move it to the model device."""
         dimer_batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -3090,6 +3028,7 @@ class AM_DimerParam_Model:
         batch_size=1,
         r_cut=5,
     ):
+        """Build one fused device batch with every AB pair treated as short-range."""
         batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -3109,6 +3048,7 @@ class AM_DimerParam_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -3163,6 +3103,7 @@ class AM_DimerParam_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -3386,6 +3327,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -3395,6 +3337,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
@@ -3438,6 +3381,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device, y_ind=0):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -3468,6 +3412,7 @@ units angstrom
     def __evaluate_batches_single_proc_elst_no_damping(
         self, dataloader, loss_fn, rank_device
     ):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0

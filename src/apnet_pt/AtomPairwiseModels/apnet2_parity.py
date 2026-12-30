@@ -32,6 +32,7 @@ class APNetLazyLinear(nn.LazyLinear):
         out_features: int,
         parameter_initialization: ParameterInitialization,
     ) -> None:
+        """Validate the initialization convention now and infer the input width on first use."""
         self.parameter_initialization = validate_parameter_initialization(
             parameter_initialization
         )

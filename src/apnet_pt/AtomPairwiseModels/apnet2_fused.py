@@ -65,6 +65,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
     """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each base rate."""
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -88,6 +89,7 @@ def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
     """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
+        """Store the decay coefficient and initialize scheduler state from ``last_epoch``."""
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
@@ -103,6 +105,7 @@ class Envelope(nn.Module):
     """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -127,6 +130,7 @@ class DistanceLayer(nn.Module):
     """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -192,7 +196,7 @@ class APNet2_AM_MPNN(nn.Module):
         elst_include_uQ_QQ=False,
         parameter_initialization="pytorch",
     ):
-        # super().__init__(aggr="add")
+        """Attach the supplied atom model to the AP-Net2 pair readouts, with separate intra- and intermolecular cutoffs in ångströms."""
         super().__init__()
         self.atom_model = atom_model
         # set atom_model parameters to be not trainable
@@ -291,6 +295,7 @@ class APNet2_AM_MPNN(nn.Module):
         }
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim.
         layers.append(
@@ -1061,6 +1066,7 @@ class APNet2_AM_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
         dimer_batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -1085,6 +1091,7 @@ class APNet2_AM_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1139,6 +1146,7 @@ class APNet2_AM_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1375,6 +1383,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -1384,6 +1393,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     @staticmethod
@@ -1425,6 +1435,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1473,6 +1484,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc_transfer(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1501,6 +1513,7 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1560,6 +1573,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0

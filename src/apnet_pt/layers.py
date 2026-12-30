@@ -8,6 +8,7 @@ import torch.nn as nn
 class Envelope(nn.Module):
     """Smooth a reciprocal distance with a polynomial up to the unit cutoff."""
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super().__init__()
         self.exponent = exponent
 
@@ -25,6 +26,7 @@ class Envelope(nn.Module):
 class DistanceLayer(nn.Module):
     """Expand distances in a trainable sine basis with a finite cutoff."""
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
         super().__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1 / r_cut
@@ -50,6 +52,7 @@ class DistanceLayer(nn.Module):
 class FeedForwardLayer(nn.Module):
     """Connect successive layer widths with linear maps and optional activations."""
     def __init__(self, layer_sizes, layer_activations):
+        """Connect each adjacent pair of layer sizes, skipping activations specified as None."""
         super().__init__()
 
         layers = []
@@ -66,6 +69,7 @@ class FeedForwardLayer(nn.Module):
 class SimpleDistanceLayer(nn.Module):
     """Encode distances without learned frequencies or a hard cutoff."""
     def __init__(self, r_cut=5.0):
+        """Store the distance cutoff in ångströms, default 5."""
         super().__init__()
         self.r_cut = r_cut
 

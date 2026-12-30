@@ -58,6 +58,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         r_cut_im=8.0,
         r_cut=5.0,
     ):
+        """Attach a scalar correction network to the supplied AP-Net2 backbone."""
         super().__init__()
 
         self.n_message = n_message
@@ -90,6 +91,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -238,6 +240,7 @@ class dAPNet2_MPNN(nn.Module):
         self,
         n_neuron=128,
     ):
+        """Initialize the scalar readout with a lazy input projection for cached pair features."""
         super().__init__()
 
         self.n_neuron = n_neuron
@@ -259,6 +262,7 @@ class dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -751,6 +755,7 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         for i in range(0, len(mol_data), batch_size):
             batch_mol_data = mol_data[i : i + batch_size]
@@ -939,6 +944,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -948,6 +954,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
@@ -986,6 +993,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1021,6 +1029,7 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1080,6 +1089,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -1145,7 +1155,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
-        """Fit signed energy differences on one distributed rank using Adam."""
+        """Run the legacy distributed loop, whose four-component metric indexing is incompatible with scalar delta labels."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1940,6 +1950,7 @@ class dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
         dimers = []
         for i in range(0, len(mols) + len(mols) % batch_size + 1, batch_size):
             upper_bound = min(i + batch_size, len(mols))
@@ -2028,6 +2039,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -2037,6 +2049,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
@@ -2072,6 +2085,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -2107,6 +2121,7 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -2166,6 +2181,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -2231,7 +2247,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
-        """Train the feature-only delta readout with distributed Adam updates on this rank."""
+        """Run the legacy distributed loop, whose four-component metric indexing is incompatible with scalar delta labels."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"

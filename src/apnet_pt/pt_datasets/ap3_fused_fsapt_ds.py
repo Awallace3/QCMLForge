@@ -679,6 +679,12 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -771,48 +777,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         fileserver_url=None,
         cache_size=1000,
     ):
-        """
-        Create an LMDB-backed dataset for AP3-fused FSAPT training that prepares and serves per-dimer fused data objects.
+        """Initialize the fragment store for specs 5–8, ``'qca'`` or None.
 
-        Initializes dataset configuration, optional preloaded QCElemental inputs, model references (atomic model and optional dimer property model), LMDB storage, and an in-memory access cache. This constructor does not perform full dataset processing unless process() is invoked later; it only prepares runtime state and opens the LMDB environment when available.
-
-        Parameters:
-            root (str): Filesystem path for dataset storage and LMDB files.
-            transform: Optional graph transform applied on-the-fly (kept for compatibility).
-            pre_transform: Optional transform applied before saving processed examples.
-            r_cut (float): Short-range cutoff (angstroms) used when building fused data objects.
-            r_cut_im (float): Interaction-model cutoff (angstroms) used for long-range/short-range splitting.
-            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, "qca", or None) that selects expected raw-file layout.
-            max_size (int or None): Optional upper limit on number of processed dimers to store.
-            force_reprocess (bool): If true, reinitialize LMDB and force reprocessing on next process() call.
-            skip_processed (bool): If true, skip using already-processed LMDB files when loading models from disk.
-            skip_compile (bool): If true, avoid compiling the atomic model with torch.compile.
-            atom_model_path (path-like): Default path to a pre-trained atomic model checkpoint used when atom_model is not supplied.
-            atom_model: Optional already-instantiated AtomModel or underlying model to use for per-atom predictions.
-            dimer_prop_model: Optional model used to compute classical dimer properties (e.g., electrostatics, induction) during processing.
-            batch_size (int): Number of dimer examples to group when computing dimer-level classical properties.
-            atomic_batch_size (int): Number of atoms to batch when running atomic model inference; must be <= datapoint_storage_n_objects.
-            datapoint_storage_n_objects (int): Number of processed examples bundled per LMDB write chunk.
-            in_memory (bool): If true, prefer keeping dataset entries available in memory where feasible.
-            num_devices (int): Number of devices intended for model execution (informational).
-            split (str or int): Dataset split identifier (e.g., "all", train/val/test or numeric split); affects LMDB path selection.
-            print_level (int): Verbosity level for informational prints.
-            qcel_molecules (list[qcel.models.Molecule] or None): Optional pre-loaded QCElemental molecule objects to build dataset directly instead of reading raw files.
-            energy_labels (list[float] or None): Corresponding target energy labels for qcel_molecules; if provided, frag1_indices and frag2_indices must also be provided.
-            frag1_indices (list[list[int]] or None): Fragment indices for fragment 1 for each provided QCElemental molecule (required when qcel_molecules are supplied).
-            frag2_indices (list[list[int]] or None): Fragment indices for fragment 2 for each provided QCElemental molecule (required when qcel_molecules are supplied).
-            random_seed (int): RNG seed used for any dataset subsampling or ordering.
-            check_monomer_validity (bool): If true, perform monomer validity checks during processing.
-            device: Default device for model placement when loading/preparing models.
-            lmdb_map_size (int): Maximum LMDB size in bytes (default 1 TB).
-            lmdb_readonly (bool): Whether to open LMDB in read-only mode.
-            fileserver_url (str or None): Optional URL for retrieving raw data from a fileserver.
-            cache_size (int): Number of recently accessed items to retain in the in-memory LRU cache.
-
-        Notes:
-            - If qcel_molecules and energy_labels are both provided, frag1_indices and frag2_indices are required and lengths of molecules and labels must match.
-            - The constructor will attempt to import and use the lmdb package; absence of lmdb will raise ImportError.
-            - When an atomic model is supplied or loaded, the code may prepare it for inference (e.g., device placement or optional compilation) so provide compatible model objects.
+        Explicit molecule and label collections must have matching lengths.
+        Invalid specs and unequal lengths raise ValueError.
         """
         try:
             import lmdb

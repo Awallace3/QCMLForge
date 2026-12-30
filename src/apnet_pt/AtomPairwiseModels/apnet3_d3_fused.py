@@ -87,6 +87,7 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
     """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each base rate."""
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -130,6 +131,7 @@ def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=Fa
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
     """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
+        """Store the decay coefficient and initialize scheduler state from ``last_epoch``."""
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
@@ -205,6 +207,7 @@ class Envelope(nn.Module):
     """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -229,6 +232,7 @@ class DistanceLayer(nn.Module):
     """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -276,6 +280,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
         freeze_dimer_prop_model=None,
         d3_damping_parameters=None,
     ):
+        """Initialize the classical property path and learned AP-Net3-D3 residuals using ångström cutoffs."""
         super().__init__()
         self.dimer_prop_model = dimer_prop_model
         self.n_message = n_message
@@ -365,6 +370,7 @@ class APNet3D3_AtomType_MPNN(nn.Module):
             )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -1661,6 +1667,7 @@ class APNet3D3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
         dimer_batch = ap3_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -1678,6 +1685,7 @@ class APNet3D3_AtomType_Model:
         return self
 
     def _predict_classical_components(self, dimer_batch, include_disp=False):
+        """Return electrostatics, induction and dispersion per pair; the last column is zero unless ``include_disp`` is true."""
         if not hasattr(self.dimer_prop_model, "set_forward"):
             raise ValueError(
                 "Prediction-time classical reconstruction requires a DimerProp"
@@ -1712,6 +1720,7 @@ class APNet3D3_AtomType_Model:
         return E_elst, E_ind, E_disp
 
     def _predict_all_classical_and_submodel_properties(self, dimer_batch):
+        """Return the three classical energy columns followed by atomic outputs for A and B."""
         if not hasattr(self.dimer_prop_model, "set_forward"):
             raise ValueError(
                 "Prediction-time classical reconstruction requires a DimerProp"
@@ -1735,6 +1744,7 @@ class APNet3D3_AtomType_Model:
         return E_classical[:, 0], E_classical[:, 1], E_classical[:, 2], v_A, v_B
 
     def _ensure_hidden_state_preds(self, preds):
+        """Pad seven outputs with None, preserve eight, and raise ValueError for any other tuple length."""
         if len(preds) == 8:
             return preds
         if len(preds) == 7:
@@ -1750,6 +1760,7 @@ class APNet3D3_AtomType_Model:
         E_ind_mtp,
         E_disp,
     ):
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1818,6 +1829,7 @@ class APNet3D3_AtomType_Model:
         E_ind_mtp,
         E_disp,
     ):
+        """Build separate lists of atom-pair matrices for electrostatics, induction and dispersion."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -2484,6 +2496,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -2493,6 +2506,7 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
@@ -2556,6 +2570,7 @@ units angstrom
     def __evaluate_batches_single_proc(
         self, dataloader, loss_fn, rank_device, include_total_mse=False
     ):
+        """Evaluate without optimizer steps and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.eval()
         comp_errors_t = []
@@ -2625,6 +2640,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc_transfer(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -2728,6 +2744,7 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.train()
         total_loss = 0.0
@@ -2792,6 +2809,7 @@ units angstrom
     def __evaluate_batches(
         self, rank, dataloader, loss_fn, rank_device, include_total_mse=False
     ):
+        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.eval()
         total_loss = 0.0

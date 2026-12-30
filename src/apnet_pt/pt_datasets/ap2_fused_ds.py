@@ -777,6 +777,12 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -1207,6 +1213,7 @@ class ap2_fused_module_dataset(Dataset):
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Include the split name, forced-processing state and size limit in the listing cache key."""
         return (bool(self.force_reprocess), self.MAX_SIZE, self.split_name)
 
     @property
@@ -1616,6 +1623,11 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         lmdb_readonly=False,
         cache_size=1000,
     ):
+        """Configure the fused graph store with a 5 Å neighbor cutoff and 8 Å pair split by default.
+
+        LMDB is required. Explicit molecule and label collections must
+        have the same length or initialization raises ValueError.
+        """
         try:
             import json
             import lmdb
@@ -1720,6 +1732,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._init_lmdb()
 
     def _init_lmdb_path(self, root):
+        """Choose the processed LMDB path from the split suffix and fused AP-Net2 spec."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_ap2_fused{self.split_name}_spec_{self.spec_type}"
         )
@@ -1730,6 +1743,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
+        """Open the fused store and recover its output length and raw input cursor from metadata."""
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1773,11 +1787,13 @@ class ap2_fused_module_dataset_lmdb(Dataset):
                 return
 
     def _close_lmdb(self):
+        """Release the worker's environment reference if it holds an open database."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
+        """Release the LMDB handle when the dataset is collected."""
         try:
             self._close_lmdb()
         except Exception:
@@ -1826,6 +1842,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return ap2_fused_module_dataset.download(self)
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
+        """Commit consecutive pickled graphs with metadata recording the next raw input position."""
         import pickle
 
         if self.lmdb_env is None:
@@ -1956,6 +1973,7 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
+        """Reopen the store and discard cached records when the data-loader worker changes."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

@@ -44,6 +44,7 @@ class NoisyConstantEmbedding(nn.Embedding):
     3 and standard deviation 0.01.
     """
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
+        """Add Gaussian noise to a scalar mean or a list with one value or one value per embedding row."""
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
             if isinstance(mean, (list, tuple)):
@@ -78,6 +79,7 @@ class AtomTypeParamMPNN(nn.Module):
         param_start_std=0.01,
         n_params=1,
     ):
+        """Create separate element embeddings, initial guesses and message readouts for each of ``n_params`` channels."""
         super().__init__()
         self.n_message = n_message
         self.n_neuron = n_neuron
@@ -187,6 +189,7 @@ class AtomTypeParamMPNN(nn.Module):
         return m_ij
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))

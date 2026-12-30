@@ -585,6 +585,12 @@ class APNet2_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -936,6 +942,7 @@ class apnet2_module_dataset(Dataset):
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Key the shard listing cache by forced-processing state and size limit."""
         return (bool(self.force_reprocess), self.MAX_SIZE)
 
     @property
@@ -999,6 +1006,7 @@ class apnet2_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
+        """Compute monomer predictions, assemble AP-Net2 records and optionally collate batches before storage."""
         self.data = []
         idx = 0
         data_objects = []
@@ -1496,6 +1504,7 @@ class apnet3_module_dataset(Dataset):
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Key the shard listing cache by forced-processing state and size limit."""
         return (bool(self.force_reprocess), self.MAX_SIZE)
 
     @property
@@ -1556,6 +1565,7 @@ class apnet3_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
+        """Write AP-Net3 graphs with monomer properties as individual records or collated batches in numbered shards."""
         idx = 0
         batch_size = self.atomic_batch_size
         if self.spec_type in [1, 2, 7]:
