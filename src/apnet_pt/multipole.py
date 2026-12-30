@@ -1095,11 +1095,13 @@ def dimer_induced_dipole(
     # CLIFF Thole damping parameter = 0.39
     thole_damping_param: float = 0.39,
 ) -> float:
-    """
-    Calculate the induced dipole interaction energy between two molecules using
-    their multipole moments and Hirshfeld volume ratios. Follow classical
-    induction model from this paper:
-    https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
+    """Estimate the dimer induction energy in kcal/mol with a dense NumPy solve.
+
+    Use fragment-ordered charges, Cartesian dipoles and quadrupoles in
+    atomic units. The geometry comes from QCElemental in bohr. This route
+    scales free-atom polarizabilities **linearly** by the Hirshfeld ratios
+    unless both explicit polarizability arrays are supplied. It prints
+    intermediate dipoles and energies but returns a scalar, not a pair matrix.
     """
 
     # Get molecular fragments
@@ -1760,46 +1762,50 @@ def intramolecular_induced_dipole(
     compute_energies: bool = False,
     verbose: int = 0,
 ) -> tuple:
-    """
-    Calculate intramolecular induced dipoles for a single molecule using
-    its multipole moments and Hirshfeld volume ratios. Follow classical
-    induction model from CLIFF paper:
-    https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
+    """Iterate induced atomic dipoles for one QCElemental molecule.
 
     Parameters
     ----------
-    qcel_mol : qcelemental.models.Molecule
-        The molecule object
-    q : np.ndarray
-        Atomic charges (n_atoms,)
-    mu : np.ndarray
-        Atomic dipole moments (n_atoms, 3)
-    theta : np.ndarray
-        Atomic quadrupole moments (n_atoms, 3, 3)
-    hirshfeld_volume_ratio : np.ndarray
-        Hirshfeld volume ratios for polarizability scaling (n_atoms,)
-    valence_widths : np.ndarray
-        Valence widths for each atom (n_atoms,)
-    atom_polarizabilities : np.ndarray, optional
-        Explicit atomic polarizabilities. If None, calculated from Hirshfeld ratios
-    max_iterations : int
-        Maximum number of SCF iterations
-    convergence_threshold : float
-        Convergence threshold for induced dipoles
-    omega : float
-        Damping parameter for SCF convergence (0.7 recommended)
-    thole_damping_param : float
-        Thole damping parameter (0.39 recommended)
-    zero_dipoles : bool
-        If True, set multipole dipoles to zero to see if induced dipoles recover them.
+    qcel_mol : Molecule
+        Atomic numbers and geometry in bohr for N sites.
+    q, mu, theta : numpy.ndarray
+        N charges, ``(N, 3)`` permanent dipoles and ``(N, 3, 3)``
+        Cartesian quadrupoles in atomic units.
+    hirshfeld_volume_ratio : numpy.ndarray, optional
+        N volume ratios. Required unless polarizabilities are supplied.
+        The free-atom values are scaled by the ratios to the power 4/3.
+    valence_widths : numpy.ndarray, optional
+        Unused by this solver.
+    atom_polarizabilities : numpy.ndarray, optional
+        N isotropic polarizabilities in atomic units, overriding volume scaling.
+    max_iterations : int, optional
+        Maximum number of mutual induction updates, default 200.
+    convergence_threshold : float, optional
+        Stop when the norm of the dipole change is below this value (1e-8).
+    omega : float, optional
+        Weight of the new estimate, default 0.7.
+    thole_damping_param_mutual, thole_damping_param_direct : float, optional
+        Mutual and direct damping parameters, default 0.39 and 0.34.
+    zero_dipoles : bool, optional
+        Omit permanent dipoles from the driving field, default False.
+    zero_quadrupoles : bool, optional
+        Unused. Quadrupoles do not enter the induced-dipole update.
+    screening : bool, optional
+        Screen short-range direct interactions by default.
+    screening_distance : float, optional
+        Direct screening threshold in ångströms, default 1.8.
+    heavy_atoms_only : bool, optional
+        Set induced dipoles on hydrogen to zero by default.
+    compute_energies : bool, optional
+        Print energy estimates in kcal/mol; does not change the return tuple.
+    verbose : int, optional
+        Positive values print dipole diagnostics. Coordinates print even at zero.
 
     Returns
     -------
     tuple
-        (charges, induced_dipoles, quadrupoles) as numpy arrays
-        - charges: original charges (n_atoms,)
-        - induced_dipoles: converged induced dipole moments (n_atoms, 3)
-        - quadrupoles: original quadrupoles (n_atoms, 3, 3)
+        Flattened charges, the last ``(N, 3)`` float64 induced dipoles
+        (not permanent plus induced) and the original quadrupoles.
     """
 
     R = qcel_mol.geometry
@@ -2028,64 +2034,14 @@ def monomer_induced_dipole_torch(
     compute_energies: bool = False,
     verbose: int = 0,
 ) -> tuple:
-    """
-    Calculate intramolecular induced dipoles for a single molecule using
-    its multipole moments and Hirshfeld volume ratios. This is the PyTorch
-    version of the intramolecular_induced_dipole function, following the
-    classical induction model from CLIFF paper.
+    """Iterate the monomer response on directed edges of an ångström geometry.
 
-    Reference: https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
-
-    Parameters
-    ----------
-    Z : torch.Tensor
-        Atomic numbers (n_atoms,)
-    R : torch.Tensor
-        Atomic positions in Bohr (n_atoms, 3)
-    q : torch.Tensor
-        Atomic charges (n_atoms, 1) or (n_atoms,)
-    mu : torch.Tensor
-        Atomic dipole moments (n_atoms, 3)
-    quad : torch.Tensor
-        Atomic quadrupole moments (n_atoms, 3, 3)
-    e_source : torch.Tensor
-        Source atom indices for intramolecular pairs
-    e_target : torch.Tensor
-        Target atom indices for intramolecular pairs
-    hirshfeld_volume_ratio : torch.Tensor
-        Hirshfeld volume ratios for polarizability scaling (n_atoms,)
-    valence_widths : torch.Tensor, optional
-        Valence widths for each atom (n_atoms,)
-    atom_polarizabilities : torch.Tensor, optional
-        Explicit atomic polarizabilities. If None, calculated from Hirshfeld ratios
-    max_iterations : int
-        Maximum number of SCF iterations (default: 200)
-    convergence_threshold : float
-        Convergence threshold for induced dipoles (default: 1e-8)
-    omega : float
-        Damping parameter for SCF convergence (default: 0.7, recommended)
-    thole_damping_param_mutual : float
-        Thole damping parameter for induced-induced interactions (default: 0.39)
-    thole_damping_param_direct : float
-        Thole damping parameter for permanent-induced interactions (default: 0.34)
-    screening : bool
-        Enable distance-based screening for 1-2, 1-3 interactions (default: True)
-    screening_distance : float
-        Distance threshold in Angstroms for screening (default: 1.8)
-    compute_energies : bool
-        If True, compute and return intramolecular induction energy (default: False)
-    verbose : int
-        Verbosity level: 0=quiet, 1=basic, 2=detailed (default: 0)
-
-    Returns
-    -------
-    tuple
-        (charges, induced_dipoles, quadrupoles) or
-        (charges, induced_dipoles, quadrupoles, energy) if compute_energies=True
-        - charges: original charges (n_atoms,)
-        - induced_dipoles: converged induced dipole moments (n_atoms, 3)
-        - quadrupoles: original quadrupoles (n_atoms, 3, 3)
-        - energy (optional): intramolecular induction energy in kcal/mol
+    Use atom-indexed charges, dipoles, quadrupoles and volume ratios in
+    the order of ``Z``. Explicit atomic polarizabilities override volume
+    scaling. Screening acts on the direct field with a 1.8 Å default
+    threshold. The result is ``(q.squeeze(-1), mu_induced, quad)``, with
+    one Cartesian induced dipole per atom. ``compute_energies=True``
+    appends the scalar induction energy in kcal/mol.
     """
     from apnet_pt.AtomPairwiseModels.mtp_mtp import get_distances
 

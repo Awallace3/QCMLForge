@@ -257,23 +257,7 @@ class InducedDipoleMPNN(torch.nn.Module):
         return nn.Sequential(*layers)
 
     def get_messages_without_hfvr(self, h0, h, rbf, e_source, e_target):
-        """
-        Build per-edge message features excluding HFVR/VW inputs.
-
-        Parameters:
-            h0 (torch.Tensor): Initial atom embeddings with shape [n_atoms, n_embed].
-            h (torch.Tensor): Current atom embeddings with shape [n_atoms, n_embed].
-            rbf (torch.Tensor): Radial basis features per edge with shape [n_edges, n_rbf].
-            e_source (torch.LongTensor): Source atom indices for each edge with shape [n_edges].
-            e_target (torch.LongTensor): Target atom indices for each edge with shape [n_edges].
-
-        Returns:
-            torch.Tensor: Per-edge message tensor m_ij with shape
-            [n_edges, 4 * n_embed + 4 * n_embed * n_rbf + n_rbf], formed by concatenating:
-            - [h0_source, h0_target, h_source, h_target] (4 * n_embed),
-            - elementwise projections of those four blocks onto `rbf` (4 * n_embed * n_rbf),
-            - and the raw `rbf` vector (n_rbf).
-        """
+        """Construct edge messages from endpoint embeddings and radial features without volume-ratio channels."""
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -375,29 +359,13 @@ class InducedDipoleMPNN(torch.nn.Module):
         screening_distance: float = 2.0,
         compute_energies: bool = False,
     ) -> torch.Tensor:
-        """
-        Compute the converged intramolecular induced dipoles for a single molecule from its permanent multipoles and Hirshfeld-scaled polarizabilities.
+        """Solve for the induced dipole on every atom of a monomer graph.
 
-        Parameters:
-            Z (torch.Tensor): Atomic numbers, shape (n_atoms,).
-            R (torch.Tensor): Atomic positions in Bohr, shape (n_atoms, 3).
-            q (torch.Tensor): Atomic charges, shape (n_atoms,) or (n_atoms, 1).
-            mu (torch.Tensor): Permanent atomic dipoles, shape (n_atoms, 3).
-            quad (torch.Tensor): Permanent atomic quadrupoles, shape (n_atoms, 3, 3).
-            e_source (torch.Tensor): Source atom indices for interacting pairs (edges).
-            e_target (torch.Tensor): Target atom indices corresponding to e_source.
-            hirshfeld_volume_ratio (torch.Tensor): Per-atom Hirshfeld volume ratios for polarizability scaling, shape (n_atoms,).
-            max_iterations (int): Maximum SCF iterations (default: 200).
-            convergence_threshold (float): Convergence threshold on the norm of induced dipole change (default: 1e-8).
-            omega (float): SCF mixing parameter between old and new induced dipoles (default: 0.7).
-            thole_damping_param_mutual (float): Thole damping parameter for induced–induced interactions (default: 0.39).
-            thole_damping_param_direct (float): Thole damping parameter for permanent→induced interactions (default: 0.34).
-            screening (bool): If True, apply short-range distance screening for direct (permanent→induced) tensors (default: True).
-            screening_distance (float): Distance threshold in Angstroms for applying direct interaction screening (default: 2.0).
-            compute_energies (bool): Reserved flag for computing induction energy (not used by this implementation).
-
-        Returns:
-            torch.Tensor: Converged induced dipoles, shape (n_atoms, 3).
+        ``R`` contains ångström coordinates. Charges and permanent dipoles
+        drive the direct field, screened below 2 Å by default. The mutual
+        update uses its own Thole parameter and mixes in a fraction ``omega``
+        of the new response. Return only the ``(N, 3)`` induced dipoles in
+        atomic units, even when ``compute_energies`` is set.
         """
 
         # torch.set_printoptions(profile="full")
@@ -591,31 +559,11 @@ class InducedDipoleMPNN(torch.nn.Module):
         e_target_full: torch.Tensor,
         default_value: float = 1.0,
     ) -> torch.Tensor:
-        """
-        Expand screening factors from short-range edges to full edge set.
+        """Match ordered endpoint pairs and return one screening factor per full edge.
 
-        For edges that exist in short-range but not in full set, screening is applied.
-        For edges that exist only in full set (long-range), default_value is used (1.0 = no screening).
-
-        Parameters
-        ----------
-        screening_factors_short : torch.Tensor
-            Screening factors for short-range edges (n_short_edges,)
-        e_source_short : torch.Tensor
-            Source atom indices for short-range edges
-        e_target_short : torch.Tensor
-            Target atom indices for short-range edges
-        e_source_full : torch.Tensor
-            Source atom indices for full edges
-        e_target_full : torch.Tensor
-            Target atom indices for full edges
-        default_value : float
-            Default screening value for edges not in short-range set (default: 1.0 = no screening)
-
-        Returns
-        -------
-        torch.Tensor
-            Screening factors for full edges (n_full_edges,)
+        The first matching short edge wins. Unmatched entries use
+        ``default_value`` (1.0). Supply at least one short edge for the
+        argmax reduction. Output dtype and device follow the short factors.
         """
         n_full_edges = e_source_full.size(0)
         screening_factors_full = torch.full(
@@ -677,32 +625,12 @@ class InducedDipoleMPNN(torch.nn.Module):
         thole_damping_param_direct: float = 0.34,
         compute_energies: bool = False,
     ) -> torch.Tensor:
-        """
-        Compute SCF-converged intramolecular induced dipoles using NN-derived screening factors.
+        """Predict direct-field screening on short edges, then iterate on all edges.
 
-        This routine builds per-edge screening factors from message-passing hidden states on the provided short-range edge set, expands those factors to the full edge set, applies Thole damping (separately for direct and mutual interactions) with NN screening applied to direct (permanent→induced) tensors, and solves for the self-consistent induced dipoles with omega mixing.
-
-        Parameters:
-            Z (torch.Tensor): Atomic numbers (n_atoms,).
-            R (torch.Tensor): Atomic positions in Bohr (n_atoms, 3).
-            q (torch.Tensor): Atomic charges (n_atoms,) or (n_atoms, 1).
-            mu (torch.Tensor): Permanent atomic dipoles (n_atoms, 3).
-            quad (torch.Tensor): Permanent atomic quadrupoles (n_atoms, 3, 3).
-            e_source_short, e_target_short (torch.Tensor): Source/target indices for short-range edges used to compute NN screening.
-            e_source_full, e_target_full (torch.Tensor): Source/target indices for the full edge set used in induced-dipole interactions.
-            h_list: Sequence of hidden-state tensors from message passing used to form NN screening messages.
-            rbf_short (torch.Tensor): Radial-basis features for short-range edges.
-            hfvr (torch.Tensor): Hirshfeld-derived features used to scale polarizabilities (typically Hirshfeld volume ratios).
-            vw (torch.Tensor): van-der-Waals features used in message construction.
-            max_iterations (int): Maximum SCF iterations (default 200).
-            convergence_threshold (float): L2-norm threshold for SCF convergence (default 1e-8).
-            omega (float): Mixing parameter for SCF updates (0 < omega <= 1, default 0.7).
-            thole_damping_param_mutual (float): Thole parameter for induced–induced interactions (default 0.39).
-            thole_damping_param_direct (float): Thole parameter for permanent→induced interactions (default 0.34).
-            compute_energies (bool): If True, compute induction energies in addition to dipoles (not used when False).
-
-        Returns:
-            torch.Tensor: Converged induced dipoles shaped (n_atoms, 3).
+        The short-edge radial features and hidden states determine sigmoid
+        factors. Unmatched full edges use a factor of one. Positions are in
+        ångströms; the result is an ``(N, 3)`` induced dipole tensor in
+        atomic units, not an energy or the sum with the permanent dipoles.
         """
 
         # Calculate atomic polarizabilities
@@ -1594,19 +1522,7 @@ class InducedDipoleModel:
         return
 
     def setup(self, rank, world_size):
-        """
-        Initialize distributed process group.
-
-        Uses MASTER_ADDR and MASTER_PORT from environment if set (for SLURM),
-        otherwise defaults to localhost:12355 for local testing.
-
-        Parameters
-        ----------
-        rank : int
-            Rank of this process
-        world_size : int
-            Total number of processes
-        """
+        """Set missing rendezvous defaults and initialize the Gloo group for this rank."""
         # Use environment variables if set (SLURM sets these), otherwise use defaults
         if "MASTER_ADDR" not in os.environ:
             os.environ["MASTER_ADDR"] = "localhost"
@@ -1706,19 +1622,7 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
-        """
-        Evaluate the model on batches from a data loader and collect per-atom prediction errors and aggregate loss.
-
-        Parameters:
-            data_loader: An iterable yielding batches compatible with the model; each batch must contain target attributes `charges`, `dipoles`, and `quadrupoles`.
-            loss_fn (callable, optional): Loss function to apply per property. If omitted, mean squared error is used elementwise.
-
-        Returns:
-            total_loss (torch.Tensor): Sum of per-batch losses (charge + dipole + quadrupole) accumulated over the dataset.
-            charge_errors (torch.Tensor): Concatenated per-atom charge prediction errors (prediction - target) for all batches, moved to CPU.
-            dipole_errors (torch.Tensor): Concatenated per-atom dipole prediction errors (prediction - target) for all batches, moved to CPU.
-            qpole_errors (torch.Tensor): Concatenated per-atom quadrupole prediction errors (prediction - target) for all batches, moved to CPU.
-        """
+        """Return total loss and concatenated charge, dipole and quadrupole residuals, in order."""
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.eval()
@@ -1757,19 +1661,7 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """
-        Compute and print pre-training mean absolute errors (MAE) for charges, dipoles, and quadrupoles on the provided training and test loaders.
-
-        This runs evaluation (no grad) using evaluate_model_collate_eval for both loaders, computes per-property MAEs, prints a single-line summary with elapsed time, and returns the test loss.
-
-        Parameters:
-            train_loader: Iterable dataloader for the training set.
-            test_loader: Iterable dataloader for the test/validation set.
-            criterion: Loss function (provided for API compatibility; not used by this routine).
-
-        Returns:
-            test_loss (float): Loss value computed for the test_loader by evaluate_model_collate_eval.
-        """
+        """Compute initial training and test errors, print the metrics and return test loss."""
         t1 = time.time()
         with torch.no_grad():
             _, charge_errors_t, dipole_errors_t, qpole_errors_t = (
@@ -1802,32 +1694,7 @@ units angstrom
     def pretrain_statistics_ddp(
         self, rank, train_loader, test_loader, criterion, rank_device, world_size
     ):
-        """
-        Compute pretrain statistics for DDP training.
-
-        Uses evaluate_batches which handles all_reduce across processes.
-        Only prints results on rank 0.
-
-        Parameters
-        ----------
-        rank : int
-            Process rank
-        train_loader : DataLoader
-            Training data loader
-        test_loader : DataLoader
-            Test/validation data loader
-        criterion : torch.nn.Module
-            Loss function
-        rank_device : torch.device
-            Device for this rank
-        world_size : int
-            Total number of processes
-
-        Returns
-        -------
-        float
-            Test loss averaged across all processes
-        """
+        """Evaluate distributed training and test loaders before optimization and return test loss."""
         t1 = time.time()
 
         with torch.no_grad():
@@ -2075,27 +1942,7 @@ units angstrom
         pin_memory,
         num_workers,
     ):
-        """
-        Run distributed (or single-process) training using PyTorch DDP with model checkpointing.
-
-        Parameters:
-            rank (int): Process rank for distributed training (0..world_size-1) or device identifier when using a single process.
-            world_size (int): Number of processes participating in distributed training; if 1, training runs single-process.
-            train_dataset (Dataset): Training dataset instance.
-            test_dataset (Dataset): Validation/test dataset instance.
-            n_epochs (int): Number of training epochs to run.
-            batch_size (int): Batch size per process.
-            lr (float): Learning rate for the Adam optimizer.
-            pin_memory (bool): If True, DataLoader will copy tensors into CUDA pinned memory.
-            num_workers (int): Number of worker processes for data loading.
-
-        Notes:
-            - Initializes distributed process group when world_size > 1 and wraps the model for DDP as appropriate for the device.
-            - Chooses the collate function based on the model's `precompute_hfvr` flag.
-            - Builds AtomicDataLoader instances for training and testing, uses Adam optimizer and MSE loss.
-            - Performs epoch-wise training and evaluation, saves the best model (rank 0) to `self.model_save_path` when improved.
-            - Cleans up the distributed process group when finished.
-        """
+        """Fit atomic multipoles on one rank using the distributed training and evaluation loaders."""
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -2250,28 +2097,7 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
-        """
-        Train the model in a single-process (non-DDP) setting using the provided training and test datasets, saving the best model to disk when configured.
-
-        Parameters:
-            rank (int): Process rank (0 is the primary process responsible for logging and saving).
-            world_size (int): Total number of processes; used to determine whether to run cleanup after training.
-            train_dataset: Dataset used for training; passed to AtomicDataLoader.
-            test_dataset: Dataset used for validation/evaluation; passed to AtomicDataLoader.
-            n_epochs (int): Number of training epochs.
-            batch_size (int): Batch size for both training and test loaders.
-            lr (float): Learning rate for the Adam optimizer.
-            pin_memory (bool): If True, DataLoader will copy tensors into CUDA pinned memory before returning them.
-            num_workers (int): Number of worker processes for data loading.
-            skip_compile (bool): If False, compile the model with torch.compile() before training; defaults to True.
-
-        Notes:
-            - Uses MSE loss and Adam optimizer.
-            - Selects the collate function based on the model's precompute_hfvr flag.
-            - Moves the model to the appropriate device for the given rank.
-            - Prints per-epoch MAE statistics (charge, dipole, quadrupole) from the primary rank.
-            - When a lower test loss is observed on rank 0 and model_save_path is set, saves the model state and minimal config to that path.
-        """
+        """Optimize the induced-dipole model on one device and evaluate against held-out multipoles."""
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -2694,23 +2520,7 @@ units angstrom
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """
-        Run the wrapped InducedDipoleMPNN on a prepared batch and return predicted atomic multipoles and hidden states.
-
-        Parameters:
-            data: Batch-like object containing preprocessed inputs required by the model:
-                - x: node features (atom types/embeddings)
-                - edge_index: edge index tensor describing graph connectivity
-                - R: atomic positions tensor
-                - molecule_ind: per-atom molecule index mapping
-                - total_charge: tensor of total molecular charges
-                - natom_per_mol: number of atoms per molecule
-
-        Returns:
-            charge (torch.Tensor): Per-atom predicted partial charges.
-            dipole (torch.Tensor): Per-atom predicted dipole vectors.
-            qpole (torch.Tensor): Per-atom predicted quadrupole tensors (traceless).
-        """
+        """Pass a graph batch to the frozen-backbone model and return charges, dipoles, quadrupoles and hidden states."""
         charge, dipole, qpole, hlist = self.model(data)
         return charge, dipole, qpole, hlist
         return charge, dipole, qpole, hlist
