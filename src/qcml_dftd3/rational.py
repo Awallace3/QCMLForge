@@ -12,18 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-r"""
-Rational (Becke-Johnson) damping function
-=========================================
+r"""Becke–Johnson damping for pairwise D3 dispersion.
 
-This module defines the rational damping function, also known as Becke-Johnson
-damping.
+The factor returned here already includes the inverse distance power.
+Do not divide it by another power of the pair separation.
 
 .. math::
 
-    f^n_{\text{damp}}\left(R_0^{\text{AB}}\right) =
-    \dfrac{R^n_{\text{AB}}}{R^n_{\text{AB}} +
-    \left( a_1 R_0^{\text{AB}} + a_2 \right)^n}
+    \frac{f_n(R)}{R^n} =
+    \frac{1}{R^n + \left(a_1 \sqrt{C_8/C_6} + a_2\right)^n}
 """
 
 import torch

@@ -1155,12 +1155,7 @@ class APNet3_AtomType_Model:
         E_elst_mtp,
         E_ind_mtp,
     ):
-        """
-        Assemble pairwise energies using pure PyTorch operations to preserve gradients.
-
-        Returns a list of tensors, one per dimer, each with shape [4, size_A, size_B]
-        containing the pairwise interaction energies for each SAPT component.
-        """
+        """Accumulate pair energies into a list of ``(4, nA, nB)`` tensors, preserving the short-range predictions' dtype and device."""
         device = E_sr.device
 
         indsA_sr = inp_batch["e_ABsr_source"]

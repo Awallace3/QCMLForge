@@ -797,53 +797,13 @@ def _build_shard_block_sampler(
     world_size: int = 1,
     rank: int = 0,
 ) -> Optional[ShardBlockSampler]:
-    """Shard-locality sampling for the ap3d3 route -- opt-in, off by default.
+    """Opt into shard-local shuffling for a compatible disk dataset.
 
-    Parameters
-    ----------
-    harness : APNet3_D3_Model
-        Read only for ``shard_locality_block_shards``; absent or 0 disables.
-    train_dataset : torch.utils.data.Dataset
-        The training dataset.  Must expose ``datapoint_storage_n_objects`` and
-        ``set_shard_cache_size``; anything else declines with a reason.
-    batch_size : int
-        Per-rank batch size, needed to cut the emission order on batch
-        boundaries.
-    num_workers : int
-        The loader's ``num_workers``.
-    world_size : int, default 1
-        DDP world size.
-    rank : int, default 0
-        DDP rank; also gates the diagnostic prints to one process.
-
-    Returns
-    -------
-    ShardBlockSampler or None
-        ``None`` whenever the feature is off or the dataset cannot support it,
-        in which case the caller keeps its existing ``shuffle=True`` loader.
-
-    Notes
-    -----
-    `ap3_fused_ds.get()` deserialises an entire shard to return one dimer, and
-    `shard_cache_size` defaults to 1, so a globally shuffled epoch reads each
-    16-dimer shard about 16 times.  Job 12391962 measured what that costs on
-    this route: 89 % of all dataloader-worker CPU is inside `torch.load`, at
-    ~1.66 ms per call and one call per sample -- 20,480 loads per epoch to
-    deliver 20,480 samples.  The store-I/O microbenchmark (job 12379500) puts
-    the same effect at 79.4 samples/s shuffled against 1301.6 sequential.
-
-    `ShardBlockSampler` shuffles shards instead of dimers, hands each loader
-    worker a disjoint block of them, and shuffles within the block; the LRU
-    sized to match the block then serves that whole block off one read per
-    shard.  This is a genuinely different sample distribution -- a dimer's
-    batch-mates come from `block_shards * shard_size` neighbours in the
-    shuffled-shard order rather than from the whole store -- so it must never
-    switch itself on.  `block_shards = 0`, the default, returns None here and
-    leaves the epoch ordering bit-identical to what it was.
-
-    It lives in a function because the ap3d3 route builds its loaders in two
-    places (`ddp_train`, `single_proc_train`) and the two must not drift
-    apart.
+    Return None for a nonpositive block size, in-memory data, missing
+    cache controls or at most one object per shard. Otherwise resize
+    the dataset cache to the block size and return a sampler with seed
+    43, using the supplied rank and world size in distributed runs.
+    The sampler's batch size and worker count must match the loader.
     """
     block_shards = int(getattr(harness, "shard_locality_block_shards", 0) or 0)
     if block_shards <= 0 or getattr(train_dataset, "in_memory", False):
@@ -2654,12 +2614,7 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
-        """
-        Single-process training loop for FSAPT fragment energies.
-
-        For FSAPT training, we aggregate atomic pair contributions to fragment-level
-        energies using frag1_ind and frag2_ind before computing loss.
-        """
+        """Optimize fragment sums and return loss and fragment MAEs, using three components when the dispersion network is disabled."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.train()
         comp_errors_t = []
@@ -2689,9 +2644,7 @@ units angstrom
     def __evaluate_batches_fsapt_single_proc(
         self, dataloader, loss_fn, rank_device, include_total_mse=False
     ):
-        """
-        Single-process evaluation loop for FSAPT fragment energies.
-        """
+        """Evaluate fragment sums without optimizer updates, returning the accumulated loss followed by fragment MAEs."""
         n_comp = 3 if self.model.no_disp_nn else 4
         self.model.eval()
         comp_errors_t = []

@@ -926,11 +926,7 @@ class apnet2_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Drop the memoised shard listing and length.
-
-        Anything that can change the set of shards on disk -- ``process()``
-        writing one -- has to call this.
-        """
+        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -1481,11 +1477,7 @@ class apnet3_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Drop the memoised shard listing and length.
-
-        Anything that can change the set of shards on disk -- ``process()``
-        writing one -- has to call this.
-        """
+        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):

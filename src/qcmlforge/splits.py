@@ -1,16 +1,28 @@
-"""Train/val/test splits, by a built-in rule or your own function, that can grow.
+"""Split training examples into groups and extend the split without moving old rows.
 
->>> parts = split(df, "system")  # {"train": ..., "val": ..., "test": ...}
->>> parts = split(df, my_splitter, {"train": 0.9, "test": 0.1})
->>> parts = extend(parts, new_rows, "system")  # no existing row moves
+>>> import pandas as pd
+>>> from qcmlforge.splits import split, extend
+>>> df = pd.DataFrame({"entry_name": ["a", "b", "c", "d"]})
+>>> parts = split(df, "entry", {"train": 0.5, "test": 0.5})
+Split: train 2 rows (50.0%), test 2 rows (50.0%)
+>>> new_rows = pd.DataFrame({"entry_name": ["e"]})
+>>> larger = extend(parts, new_rows, "entry")
+Round 1: train 1 rows (100.0%), test 0 rows (0.0%)
+>>> larger["test"]["entry_name"].equals(parts["test"]["entry_name"])
+True
 
 A splitter is any function that names the split of each row::
+
+    import numpy as np
 
     def my_splitter(df, fractions, existing, seed):
         # Largest dimers to test.
         size = df["ZA"].map(len) + df["ZB"].map(len)
         rank = size.rank(method="first", pct=True)
         return np.where(rank > 1 - fractions["test"], "test", "train")
+
+    # For a dimer table with ZA and ZB columns:
+    # parts = split(dimers, my_splitter, {"train": 0.9, "test": 0.1})
 
 ``fractions`` maps split names to their shares of ``df``, and ``existing`` maps
 them to the tables made so far. It is empty in `split`; in `extend` a splitter can
@@ -155,12 +167,12 @@ def _count_entries(df: pd.DataFrame) -> int:
 
 
 def by_group(group: Group) -> Splitter:
-    """A splitter that keeps the rows of each group together.
+    """Return a callable assigning related rows to training or held-out sets.
 
-    Rows of a group that is in `existing` follow it. Other groups are drawn at
-    random, first for test and then for val, and the rest go to train. Fractions
-    count entries, not groups. Groups that would overshoot are passed over, so
-    large groups tend to stay in train.
+    Draw candidate groups in seeded order for test first, then validation.
+    Targets count distinct entries, not groups. Skip groups that would
+    overshoot the remaining allocation. Preserve existing held-out groups
+    when extending, taking account of partners shared between splits.
     """
 
     def splitter(df, fractions, existing, seed):
@@ -295,7 +307,7 @@ def _describe(parts: Splits) -> str:
 
 
 def _warn_if_far(parts: Splits, fractions: dict[str, float]) -> None:
-    """Warn about splits whose share of the entries misses `fractions`."""
+    """Warn when an observed entry share differs from the requested fraction by more than five percentage points."""
     counts = {name: _count_entries(part) for name, part in parts.items()}
     total = sum(counts.values())
     far = [
@@ -370,27 +382,35 @@ def extend(
     of: str = "new",
     seed: int = 42,
 ) -> Splits:
-    """Add `new` rows to an existing split without moving any existing row.
+    """Add a round of examples without reassigning existing rows.
 
-    With a built-in splitter, new rows of a group that is already in the split
-    follow that group: a new conformer of a test system goes to test whatever
-    `fractions` is. Unseen groups are divided by one of these strategies:
+    Parameters
+    ----------
+    existing : dict of str to pandas.DataFrame
+        Existing partitions, including ``'train'``.
+    new : pandas.DataFrame
+        Candidate rows. Named entries already present are skipped after
+        checking row counts and shared identity fields.
+    splitter : str or callable
+        Use the same grouping rule as before to preserve held-out groups.
+    fractions : dict of str to float, optional
+        Requested shares. By default unseen groups go to training.
+    of : {'new', 'total'}, optional
+        Target shares of the new entries (default) or the combined dataset.
+    seed : int, optional
+        Seed supplied to the splitter, default 42.
 
-    - no `fractions`: all to train. The usual active-learning choice.
-    - `fractions`: these shares of the new entries, so that val and test cover
-      the new chemistry too.
-    - `fractions` with ``of="total"``: whatever brings the whole dataset closest
-      to these shares.
+    Returns
+    -------
+    dict of str to pandas.DataFrame
+        Updated tables. Original rows without a ``round`` column receive
+        zero, and new rows receive the next round number.
 
-    A ``round`` column numbers the additions: 0 for the original rows, then 1, 2
-    and so on. ``test[test["round"] == 0]`` is the original test set, for
-    comparing models across rounds.
-
-    Entries that are already present are skipped, so it is safe to pass a whole
-    dataset again. An entry whose geometry, charges, specification or F-SAPT
-    fragments changed raises, because its name no longer identifies the same
-    training example. Use the same
-    `splitter` every time: a looser one lets related systems cross over.
+    Raises
+    ------
+    ValueError
+        For invalid shares, partitions or ``of`` mode, or when an existing
+        name identifies a different number of rows or conflicting data.
     """
     requested = fractions
     fractions = {"train": 1.0} if fractions is None else fractions

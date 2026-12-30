@@ -1454,11 +1454,7 @@ class atomic_module_dataset_lmdb(Dataset):
         )
 
     def _init_lmdb(self):
-        """
-        Initialize and open the LMDB environment for this dataset instance.
-
-        Creates the LMDB directory if it does not exist, opens the LMDB environment using the instance's configuration (map size, readonly mode, etc.), and loads the stored metadata length into self._length (defaults to 0 if missing). On failure, sets self.lmdb_env to None, sets self._length to 0, and prints an error message.
-        """
+        """Open or create the monomer store and load its metadata length, leaving a null handle and zero length on open failure."""
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1500,17 +1496,13 @@ class atomic_module_dataset_lmdb(Dataset):
                 return
 
     def _close_lmdb(self):
-        """
-        Close the LMDB environment and clear the cached environment reference.
-
-        If an LMDB environment is open, it is closed and `self.lmdb_env` is set to `None`.
-        """
+        """Release the shared environment reference and clear this dataset's handle."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release the monomer database reference when the dataset is collected."""
         try:
             self._close_lmdb()
         except:
@@ -1728,7 +1720,7 @@ class atomic_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear cached graphs when switching loader workers."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

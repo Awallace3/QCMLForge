@@ -1,9 +1,4 @@
-"""Optional experiment tracking support for model training.
-
-This module deliberately does not import :mod:`wandb` at module import time.  The
-W&B SDK is an optional training dependency and is loaded only when an enabled
-``WandbTrainingTracker`` starts.
-"""
+"""Track scalar metrics and model artifacts on the primary process, importing the optional W&B SDK only at run start."""
 
 from __future__ import annotations
 
@@ -254,7 +249,7 @@ class _TrackerState(str, Enum):
 
 
 class _BaseTrainingTracker:
-    """State management and exception-safe operations shared by real trackers."""
+    """Share run state, artifact staging and error-preserving cleanup across W&B and JSONL backends."""
 
     def __init__(self, wandb_config: WandbConfig, run_context: RunContext) -> None:
         """Resolve generated tags and derive a default name from the harness and checkpoint stem."""
@@ -1138,12 +1133,11 @@ def _metrics_from_locals(
     metric_labels: Sequence[str] | None = None,
     exclude: Sequence[str] = (),
 ) -> tuple[list[str], list[Any], list[Any]]:
-    """Collect conventional ``*_MAE_t``/``*_MAE_v`` locals into aligned lists.
+    """Collect paired training and validation MAE locals in matching order.
 
-    ``metric_labels`` renames the collected components, and is required when a
-    harness' MAE local holds one value per predicted component rather than a
-    single scalar.  ``exclude`` drops conventional names a model does not
-    actually predict (for example dispersion under ``no_disp_nn``).
+    Exclude unavailable metrics by name. Vector values require component
+    labels matching their width. Return three lists: names, training
+    values and validation values.
     """
 
     names: list[str] = []

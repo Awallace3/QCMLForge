@@ -611,21 +611,7 @@ class APNet2_dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the apnet2_model and atom_model as submodels.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Complete v2 checkpoint dictionary
-        """
+        """Collect combined-model weights with separate AP-Net2 and atomic submodel entries when available."""
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
 
@@ -1814,21 +1800,7 @@ class dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the apnet2_model and atom_model as submodels.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Complete v2 checkpoint dictionary
-        """
+        """Package the scalar readout, adding backbone and atomic weights when attached to the harness."""
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
 

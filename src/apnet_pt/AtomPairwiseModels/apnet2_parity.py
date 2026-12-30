@@ -1,4 +1,4 @@
-"""TensorFlow-parity controls shared by APNet2 implementations."""
+"""Control AP-Net2 initialization, higher multipole terms and validation checkpoint selection."""
 
 from __future__ import annotations
 

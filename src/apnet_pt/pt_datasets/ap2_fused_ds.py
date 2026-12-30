@@ -1201,11 +1201,7 @@ class ap2_fused_module_dataset(Dataset):
                 return [f"dimer_missing{self.file_extension}"]
 
     def _invalidate_store_listing(self):
-        """Drop the cached shard listing and length.
-
-        Called wherever the set of shards on disk can have changed under us --
-        i.e. after ``process()`` writes one.
-        """
+        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -1272,20 +1268,12 @@ class ap2_fused_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
-        """
-        Builds fused PyG Data objects from raw dimers or provided QCElemental molecules and writes them to disk or stores them in memory.
+        """Prepare fused graph records from labeled molecules or split files.
 
-        Processes either self.qcel_molecules with self.energy_labels or files listed in self.raw_paths, converts each dimer into a fused Data object via dimer_fused_data (respecting r_cut, r_cut_im, and monomer-validity checks), applies self.pre_filter when provided, and accumulates data objects in chunks of self.points_per_file. Depending on configuration, the method:
-        - appends chunks to self.data when in_memory is True, or
-        - saves chunks to processed files under self.processed_dir using either HDF5 or PT format per self.storage_type.
-
-        Behavioral details:
-        - Honors self.MAX_SIZE to limit the number of processed dimers.
-        - Skips already-processed files when self.skip_processed is True.
-        - Uses self.print_level to control progress output.
-        - Uses self.random_seed when loading raw datasets.
-        - Populates self.data (when in_memory) and creates processed files named like dimer_ap2_fused_{split_name}_spec_{spec_type}_{file_index}{file_extension}.
-        - Skips dimers for which dimer_fused_data returns None or that fail self.pre_filter.
+        Targets are converted to float32. Reject failed graph conversions
+        and apply the optional filter before storage. Full shards and the
+        final partial shard are kept in memory or written in the selected
+        PyTorch or HDF5 format.
         """
         self.data = []
         idx = 0
@@ -1476,27 +1464,20 @@ class ap2_fused_module_dataset(Dataset):
         return torch.load(datapath, weights_only=False)
 
     def set_shard_cache_size(self, n: int) -> "ap2_fused_module_dataset":
-        """Resize the multi-shard LRU in place.
+        """Change the number of shards kept in memory by this dataset instance.
 
         Parameters
         ----------
         n : int
-            Shards to keep resident.  Clamped to at least 1; anything at or
-            below 1 drops the cache entirely and restores the single
-            most-recent-shard behaviour.
+            Values of one or less disable the multi-shard cache but keep the
+            active shard. Shrinking the cache evicts least-recently used
+            shards first.
 
         Returns
         -------
         ap2_fused_module_dataset
-            ``self``, so the call can be chained where the loader is built.
-
-        Notes
-        -----
-        The cache is sized where the loader is built rather than where the
-        dataset is constructed, because the size that makes sense is the
-        sampler's block size and only the loader knows that.  Attributes set
-        here are inherited by the fork that starts each loader worker, which is
-        where the cache actually earns anything.
+            The same dataset. Set the size before starting loader workers
+            so their copies use the same limit.
         """
         n = max(1, int(n))
         self.shard_cache_size = n

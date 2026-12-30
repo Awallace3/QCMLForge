@@ -1,13 +1,9 @@
-"""
-AP3-fused FSAPT dataset for training models on fragment-based SAPT energies.
+"""Build fused dimer graphs with fragment-pair supervision.
 
-This dataset stores FSAPT breakdown energies (F-Electrostatics, F-Exchange,
-F-Dispersion, F-Induction, F-Total) along with fragment indices (Frag1_indices,
-Frag2_indices) to enable training AP3 fused models on fragment-level energies.
-
-During training, the model predicts atomic-level contributions which are summed
-according to the fragment indices to compute fragment-level energies for loss
-calculation against the FSAPT reference values.
+Raw target columns are electrostatics, exchange, induction,
+dispersion and total, in that order. Fragment atom indices select
+the interacting sites on each side. For spec 8, partial fragments
+have no induction target; this is recorded as NaN rather than zero.
 """
 
 import os
@@ -974,11 +970,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 return
 
     def _check_cache_version(self):
-        """Raise if the cache was built from raw files by an older loader.
+        """Reject incompatible raw-file caches before resuming graph conversion.
 
-        `force_reprocess` does not help such a cache, because processing resumes
-        after the rows already stored. Caches of caller-provided molecules
-        (``spec_type=None``) never went through the raw-file loader.
+        Unversioned records can have shifted B-fragment indices. Forcing
+        processing does not rebuild previously stored rows. Caller-provided
+        molecules (null spec) bypass this raw-file version check.
         """
         if self.lmdb_env is None or self.spec_type is None:
             return
@@ -1179,16 +1175,13 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
-        """
-        Process dataset entries into fused dimer Data objects and store them in the LMDB backend.
+        """Convert fragment-labeled dimers into LMDB records.
 
-        This method reads dimers either from provided QCElemental molecules with corresponding energy labels
-        or from the configured raw data paths, constructs fused dimer Data objects (via dimer_fused_data),
-        optionally augments them by computing classical interaction components using the configured
-        dimer_prop_model, applies the optional pre_filter, and writes validated objects into LMDB in
-        chunks. Storage respects configuration flags and limits such as MAX_SIZE, skip_processed,
-        datapoint_storage_n_objects, and atomic_batch_size. Progress and diagnostic messages are printed
-        according to the instance's print_level.
+        Use supplied molecules, labels and fragment indices or load them
+        from split files. Store float32 targets and long fragment indices.
+        Spec 8 raw files require masking partial-fragment induction before
+        conversion. The resume cursor counts raw rows, including rejected
+        ones, independently of the number of retained graphs.
         """
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (

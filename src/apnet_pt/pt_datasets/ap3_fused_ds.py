@@ -1168,11 +1168,7 @@ class ap3_fused_module_dataset(Dataset):
                 return [f"dimer_missing{self.file_extension}"]
 
     def _invalidate_store_listing(self):
-        """Drop the memoised shard listing and length.
-
-        Anything that can change the set of shards on disk -- ``process()``
-        writing one -- has to call this.
-        """
+        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -1533,27 +1529,20 @@ class ap3_fused_module_dataset(Dataset):
         return torch.load(datapath, weights_only=False)
 
     def set_shard_cache_size(self, n: int) -> "ap3_fused_module_dataset":
-        """Resize the multi-shard LRU in place.
+        """Change the number of shards kept in memory by this dataset instance.
 
         Parameters
         ----------
         n : int
-            Shards to keep resident.  Clamped to at least 1; anything at or
-            below 1 drops the cache entirely and restores the single
-            most-recent-shard behaviour.
+            Values of one or less disable the multi-shard cache but keep the
+            active shard. Shrinking the cache evicts least-recently used
+            shards first.
 
         Returns
         -------
         ap3_fused_module_dataset
-            ``self``, so the call can be chained where the loader is built.
-
-        Notes
-        -----
-        The cache is sized where the loader is built rather than where the
-        dataset is constructed, because the size that makes sense is the
-        sampler's block size and only the loader knows that.  Attributes set
-        here are inherited by the fork that starts each loader worker, which is
-        where the cache actually earns anything.
+            The same dataset. Set the size before starting loader workers
+            so their copies use the same limit.
         """
         n = max(1, int(n))
         self.shard_cache_size = n

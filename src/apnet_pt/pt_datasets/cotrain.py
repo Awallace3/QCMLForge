@@ -1,7 +1,8 @@
-"""Memory-mapped total-energy and SAPT splits for joint training.
+"""Read memory-mapped total-energy and SAPT splits for joint training.
 
-Both streams use one continuous graph per structure. The SAPT fragment
-partition is supervision, never a feature of that graph.
+Each structure forms one continuous graph. The SAPT fragment
+assignment is returned separately for supervision; it is not an
+input feature of the continuous graph.
 """
 
 import hashlib

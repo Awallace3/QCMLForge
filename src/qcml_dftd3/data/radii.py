@@ -14,12 +14,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Data: Radii
-===========
-
-Covalent radii.
-"""
+"""Covalent radii for the D3 coordination-number calculation."""
 import torch
 import qcelemental
 ang2au = qcelemental.constants.conversion_factor("angstrom", "bohr")

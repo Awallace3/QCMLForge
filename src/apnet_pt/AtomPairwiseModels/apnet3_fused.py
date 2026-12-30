@@ -1173,21 +1173,7 @@ class APNet3_AtomType_Model:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the dimer_prop_model as a submodel when available.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Complete v2 checkpoint dictionary
-        """
+        """Collect pair weights and metadata, embedding the classical property model if it exposes a state dictionary."""
         # Get model on CPU for saving
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()

@@ -12,9 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Data: Expectation values
-========================
+"""Atomic radial expectation values for constructing D3 dispersion ratios.
 
 PBE0/def2-QZVP atomic values calculated by S. Grimme in Gaussian (2010),
 rare gases recalculated by J. Mewes with PBE0/aug-cc-pVQZ in Dirac (2018).

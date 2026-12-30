@@ -1,4 +1,4 @@
-"""Fragment-pair energies and losses shared by the F-SAPT training loops."""
+"""Sum atom-pair terms over selected fragments and score only available F-SAPT component labels."""
 
 import torch
 

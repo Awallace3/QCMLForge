@@ -106,7 +106,7 @@ def enforce_charge_conservation(
     natom_per_mol: torch.Tensor,
     total_charge: torch.Tensor,
 ) -> torch.Tensor:
-    """Shift each molecule's charges uniformly so they sum to its total charge.
+    """Subtract the mean charge excess per atom separately for each molecule.
 
     Parameters
     ----------

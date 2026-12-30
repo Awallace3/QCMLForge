@@ -254,12 +254,11 @@ def load_bms_dimer(file):
 
 
 def _monomer_atom_indices(indices, offset: int, natom: int) -> list[int]:
-    """Convert 1-based dimer atom numbers to 0-based atoms of one monomer.
+    """Map one-based dimer indices to a list of zero-based monomer positions.
 
-    The monomer's atoms are ``offset + 1`` to ``offset + natom``. The All/All
-    rows of ``90K_fsaptpbe0-d4_fsapt_*.pkl`` start monomer B one too low and
-    list all of it plus the last atom of A. Exactly that list is read as the
-    whole monomer; any other atom outside the monomer is an error.
+    For historical All/All fragment rows, accept the entire monomer
+    preceded by the immediately previous atom and discard that one extra
+    index. Empty selections and other out-of-bounds indices raise ValueError.
     """
     atoms = np.asarray(indices, dtype=np.int64) - offset - 1
     if len(atoms) == natom + 1 and np.array_equal(atoms, np.arange(-1, natom)):

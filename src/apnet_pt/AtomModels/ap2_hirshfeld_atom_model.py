@@ -445,11 +445,10 @@ class AtomHirshfeldModel:
         ds_in_memory=True,
         model_save_path=None,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Build or restore the joint atomic network, using available CUDA unless explicitly disabled.
 
-        use_GPU will check for a GPU and use it if available unless set to false.
+        Without an explicit dataset, ``ignore_database_null=False`` requests
+        the Hirshfeld monomer store. Inference needs no training store.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -524,19 +523,7 @@ class AtomHirshfeldModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Checkpoint dictionary in v2 format
-        """
+        """Return a v2 AtomHirshfeldMPNN checkpoint with the joint network's configuration and optional metadata."""
         return model_io.create_checkpoint(
             model=self.model,
             config=model_io.unwrap_model(self.model).get_config(),

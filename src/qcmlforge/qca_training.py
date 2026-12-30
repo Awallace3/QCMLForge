@@ -1,4 +1,4 @@
-"""Turn finished QCArchive records into qcmlforge training files.
+"""Collect completed QCArchive records and write model-specific training stores.
 
 =================  ========================  ================================
 Collect records    Write                     Train
@@ -23,11 +23,10 @@ The ``write_cotrain_*`` functions have their own layout; see their docstrings.
 to a split that `read_split` loads back. The models train on train and keep the
 epoch that is best on val. Without a val file they use test for that.
 
-Geometries are written in angstrom, multipoles in atomic units and energies in
-kcal/mol. Total energies and forces are the exception, in eV and eV/angstrom. The
-files hold only NumPy arrays and scalars, so they can be written in one environment
-and read in another. Nothing here imports PyTorch, and only `fsapt_fragments` needs
-psi4.
+Coordinates are in ångströms, multipoles in atomic units and interaction
+energies in kcal/mol. The total-energy store instead uses eV and eV/Å for
+energies and forces. Only ``fsapt_fragments`` needs Psi4; the collectors
+do not require a PyTorch training environment.
 """
 
 import gc

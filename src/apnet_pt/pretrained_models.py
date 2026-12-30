@@ -164,13 +164,11 @@ FUSED_APNET2_WEIGHTS = "qcmlforge_v1"
 
 
 def _check_fused_weights(weights: str) -> None:
-    """Validate ``weights`` against the one fused ensemble that is published.
+    """Check compatibility with the published legacy fused AP-Net2 ensemble.
 
-    The fused route ignores the weight-set registry and always loads
-    ``ap2-fused_ensemble/``, so it cannot honour a ``weights=`` request. Asking
-    for the default set warns instead of silently passing pre-fix weights off as
-    the current default; asking for anything else with no fused counterpart
-    raises.
+    The legacy name is accepted directly. Requesting the current default
+    emits a warning because the fused files predate its atomic weights.
+    Other names raise ValueError; use the separate atom/pair route for them.
     """
     if weights == FUSED_APNET2_WEIGHTS:
         return

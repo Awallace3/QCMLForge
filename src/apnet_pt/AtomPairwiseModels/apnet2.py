@@ -1165,24 +1165,11 @@ class APNet2Model:
         embed_atom_model: bool = True,
         metadata: dict = None,
     ) -> dict:
-        """
-        Create a v2 checkpoint dictionary for the APNet2 model.
+        """Build a v2 pair checkpoint, embedding atomic state by default.
 
-        Parameters
-        ----------
-        model : nn.Module, optional
-            The APNet2_MPNN model to checkpoint. If None, uses self.model.
-        atom_model : nn.Module, optional
-            The AtomMPNN model to embed. If None, uses self.atom_model.
-        embed_atom_model : bool, default True
-            Whether to embed the atom_model as a submodel in the checkpoint.
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint.
-
-        Returns
-        -------
-        dict
-            A v2 checkpoint dictionary ready for saving.
+        Use the supplied pair and atomic modules when provided, otherwise
+        the harness modules. ``embed_atom_model=False`` omits the atomic
+        submodel. Returns a dictionary without writing it to disk.
         """
         if model is None:
             model = self.model
