@@ -1,3 +1,5 @@
+"""AP-Net2 interaction energies from precomputed atomic multipoles and dimer graphs."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -92,7 +94,12 @@ def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
 
 
 def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=False):
-    """Compute component MSE and optionally add a total-energy MSE term."""
+    """Return component loss and signed residuals for aligned ``(B, 4)`` tensors.
+
+    The default loss averages squared errors over dimers and components.
+    ``loss_fn`` replaces that term only. ``include_total_mse`` adds the
+    mean squared difference of row sums, with no extra normalization.
+    """
     comp_errors = preds - labels
     batch_loss = (
         torch.mean(torch.square(comp_errors))
@@ -170,6 +177,7 @@ class DistanceLayer(nn.Module):
 
 
 class APNet2_MPNN(nn.Module):
+    """Combine learned short-range pair energies with multipole electrostatics."""
     def __init__(
         self,
         # atom_model,
@@ -257,15 +265,7 @@ class APNet2_MPNN(nn.Module):
             self.apply(initialize_tensorflow_defaults)
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return network dimensions, cutoffs, electrostatic settings and initialization mode."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -279,7 +279,7 @@ class APNet2_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe shared monomer updates, component outputs and initialized parameter counts."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -325,6 +325,12 @@ class APNet2_MPNN(nn.Module):
         dR_ang,
         dR_xyz_ang,
     ):
+        """Evaluate one multipole energy in kcal/mol per supplied A–B edge.
+
+        Distances and B-minus-A displacements are in ångströms. Atomic moments
+        are in atomic units. The model scales both quadrupoles and optionally
+        includes dipole–quadrupole and quadrupole–quadrupole interactions.
+        """
         dR = dR_ang / constants.au2ang
         dR_xyz = dR_xyz_ang / constants.au2ang
         oodR = 1.0 / dR
@@ -408,6 +414,7 @@ class APNet2_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -417,6 +424,7 @@ class APNet2_MPNN(nn.Module):
         return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -464,46 +472,24 @@ class APNet2_MPNN(nn.Module):
         # natomA = ZA.size(0)
         # natomB = ZB.size(0)
         # ndimer = total_charge_A.size(0)
-        """
-        Compute atom-pair SAPT component predictions and multipole electrostatic energies for a batch of dimers given per-atom features, coordinates, and edge connectivity.
+        """Predict four energies per dimer and retain directional pair features.
 
-        Parameters:
-            ZA: Tensor of atomic numbers for monomer A.
-            RA: Tensor of Cartesian coordinates for monomer A.
-            ZB: Tensor of atomic numbers for monomer B.
-            RB: Tensor of Cartesian coordinates for monomer B.
-            e_ABsr_source, e_ABsr_target: Edge index arrays (source, target) for short-range intermolecular atom pairs (A->B).
-            dimer_ind: Mapping from short-range intermolecular edges to dimer indices.
-            e_ABlr_source, e_ABlr_target: Edge index arrays for long-range intermolecular atom pairs.
-            dimer_ind_lr: Mapping from long-range intermolecular edges to dimer indices.
-            e_AA_source, e_AA_target: Edge index arrays for intramonomer A connectivity.
-            e_BB_source, e_BB_target: Edge index arrays for intramonomer B connectivity.
-            total_charge_A, total_charge_B: Per-dimer total charges for monomer A and B.
-            qA, qB: Per-atom monopoles (charges) for monomers A and B.
-            muA, muB: Per-atom dipole vectors for monomers A and B.
-            quadA, quadB: Per-atom quadrupole tensors (or flattened representation) for monomers A and B.
-            hlistA, hlistB: Optional per-atom auxiliary features for monomers A and B (precomputed atom-model outputs).
+        Use separate contiguous atom indices for A and B. ``RA`` and ``RB``
+        contain three coordinates per atom in ångströms. Charges, dipoles and
+        quadrupoles have trailing shapes ``(1,)``, ``(3,)`` and ``(3, 3)``.
+        The two ``hlist`` arguments are accepted but not used. Short- and
+        long-range AB edges have separate dimer-index vectors.
 
-        Returns:
-            If self.return_hidden_states is True:
-                (E_output, E_sr_dimer, E_elst_sr_dimer, E_elst_lr_dimer, hAB, hBA, cutoff)
-                - E_output: Per-dimer aggregated energy array combining short-range and multipole electrostatics.
-                - E_sr_dimer: Per-dimer summed short-range SAPT component energies.
-                - E_elst_sr_dimer: Per-dimer summed short-range multipole electrostatic contributions (expanded and padded).
-                - E_elst_lr_dimer: Per-dimer summed long-range multipole electrostatic contributions (expanded and padded).
-                - hAB, hBA: Per-edge atom-pair feature tensors for A->B and B->A used by readouts.
-                - cutoff: Per-edge short-range distance-based cutoff factors applied to short-range energies.
-            Otherwise:
-                (E_output, E_sr, E_elst_sr, E_elst_lr, hAB, hBA)
-                - E_output: Per-dimer aggregated energy array combining short-range and multipole electrostatics.
-                - E_sr: Per-edge short-range SAPT component values before per-dimer aggregation.
-                - E_elst_sr: Per-edge short-range multipole electrostatic contributions.
-                - E_elst_lr: Per-edge long-range multipole electrostatic contributions.
-                - hAB, hBA: Per-edge atom-pair feature tensors for A->B and B->A.
-
-        Notes:
-            - The function performs intramonomer message passing to produce invariant and directional hidden states, assembles atom-pair features, predicts per-pair SAPT components via readout networks, applies a distance-based short-range cutoff, aggregates per-pair energies to per-dimer energies, and computes multipole electrostatic contributions using supplied multipole moments.
-            - Shapes of returned tensors depend on the number of dimers, number of intermolecular edges, and model configuration.
+        Returns
+        -------
+        tuple
+            Dimer energies ``(B, 4)`` in kcal/mol (electrostatics, exchange,
+            induction, dispersion), learned short-range energies ``(S, 4)``,
+            multipole energies ``(S,)`` and ``(L,)``, then AB and BA features
+            for the S short-range pairs. L counts long-range pairs.
+            Hidden-state mode reduces the three energy intermediates to
+            ``(B, 4)``, ``(B, 1)``, ``(B, 1)`` and appends ``(S, 1)``
+            inverse-cubed short-range distances.
         """
         natomA = ZA.size(0)
         natomB = ZB.size(0)
@@ -738,6 +724,7 @@ class APNet2_MPNN(nn.Module):
 
 
 class APNet2Model:
+    """Run a shared atom model on each monomer before training or evaluating the pair model."""
     def __init__(
         self,
         dataset=None,
@@ -1016,7 +1003,7 @@ class APNet2Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the APNet2 harness."""
+        """Describe the atom and pair networks, counting the twice-used atom model only once."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         atom_info = get_model_info(self.atom_model)
@@ -1036,6 +1023,7 @@ class APNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Evaluate stored batches in evaluation mode without collecting or returning outputs."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1043,6 +1031,7 @@ class APNet2Model:
         return
 
     def compile_model(self):
+        """Replace the pair network with its compiled version in place."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1051,9 +1040,7 @@ class APNet2Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Sets the weights of the model to a constant value for debugging.
-        """
+        """Materialize lazy layers on an example batch and fill the pair network parameters."""
         batch = self.example_input()
         batch.to(self.device)
         self.model(**batch)
@@ -1067,41 +1054,24 @@ class APNet2Model:
         model_id=None,
         weights=DEFAULT_APNET2_WEIGHTS,
     ):
-        """
-        Load pretrained weights for the APNet2 and AtomMPNN models.
-
-        For v2 checkpoints with an embedded atom_model, the embedded submodel
-        is used and am_model_path is ignored. A warning is emitted only when the
-        two actually differ: the published ensembles ship each pair checkpoint
-        with a bit-identical copy of its atom model embedded *and* publish that
-        atom model as its own file, so passing both agrees with the checkpoint
-        rather than overriding it. See
-        ``model_io.embedded_submodel_matches_external``.
+        """Load pair and optional atomic weights and return this harness.
 
         Parameters
         ----------
-        ap2_model_path : str or Path, optional
-            Path to APNet2 checkpoint file.
-        am_model_path : str or Path, optional
-            Path to AtomMPNN checkpoint file. Ignored if ap2_model_path is a v2
-            checkpoint with an embedded atom_model; warns only if it names
-            different weights than the embedded ones.
-        model_id : int, optional
-            If provided, loads ensemble member ``model_id`` of ``weights``:
-            the pair model together with the atom model it was trained
-            against.
+        ap2_model_path : path-like or None, optional
+            Local pair checkpoint. Required if ``model_id`` is omitted.
+        am_model_path : path-like or None, optional
+            External atom weights. An embedded v2 atom model takes precedence;
+            differing external weights trigger a warning.
+        model_id : int or None, optional
+            Zero-based member index. Overrides both paths.
         weights : str, optional
-            Named weight set to take ``model_id`` from, one of
-            ``apnet_pt.hf_pretrained.apnet2_weight_sets()``. Defaults to the
-            QCMLForge-trained ensemble; pass ``"ap2_tf_paper"`` for the
-            ensemble published with the AP-Net2 paper (see
-            docs/apnet2-tensorflow-weights.md).
-            Ignored when explicit paths are given.
+            Named set used only with ``model_id``. Defaults to ``"qcmlforge"``.
 
-        Returns
-        -------
-        self
-            Returns self for method chaining.
+        Raises
+        ------
+        ValueError
+            For missing pair selection or an invalid ensemble name or index.
         """
         if model_id is not None:
             model_paths = resolve_apnet2_weights(model_id, weights)
@@ -1252,20 +1222,7 @@ class APNet2Model:
         embed_atom_model: bool = True,
         metadata: dict = None,
     ) -> None:
-        """
-        Save the APNet2 model to a v2 checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path where the checkpoint will be saved.
-        embed_atom_model : bool, default True
-            Whether to embed the atom_model in the checkpoint. If True, the
-            checkpoint is self-contained and doesn't require a separate
-            atom_model file.
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint.
-        """
+        """Write a v2 pair checkpoint with optional metadata, embedding atom weights by default."""
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,
@@ -1392,6 +1349,7 @@ class APNet2Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -1515,36 +1473,34 @@ class APNet2Model:
         return_pairs=False,
         return_elst=False,
     ):
-        """
-        Predict per-dimer SAPT and related energies for a list of QCEngine dimer molecules.
+        """Predict interaction components with one AP-Net2 model.
 
-        Parameters:
-                mols (Sequence): Iterable of QCEngine dimer objects (each convertible via qcel_dimer_to_pyg_data).
-                batch_size (int): Number of dimers processed per forward pass.
-                r_cut (float | None): Intramonomer cutoff distance; defaults to self.model.r_cut when None.
-                r_cut_im (float | None): Intermolecular cutoff distance; defaults to self.model.r_cut_im when None.
-                verbose (bool): If True, prints progress messages for each processed batch.
-                return_pairs (bool): If True, also return assembled per-pair short-range and long-range energy contributions.
-                return_elst (bool): If True, also return assembled multipole electrostatic pair contributions. Mutually exclusive with return_pairs.
+        Parameters
+        ----------
+        mols : sequence of Molecule
+            QCElemental dimers with fragments A and B.
+        batch_size : int, optional
+            Dimers per batch, default 1.
+        r_cut, r_cut_im : float or None, optional
+            Intra- and intermolecular cutoffs in ångströms for the pair
+            network. None uses the corresponding model setting.
+        verbose : bool, optional
+            Print batch progress.
+        return_pairs : bool, optional
+            Include all four components for each atom pair.
+        return_elst : bool, optional
+            Include only the classical multipole contribution per pair.
+            Setting both pair flags raises AssertionError.
 
-        Returns:
-                When self.model.return_hidden_states is True:
-                        tuple: (predictions, h_ABs, h_BAs, cutoffs, dimer_inds, ndimers)
-                                predictions (ndarray): (N, 4) array of per-dimer predicted SAPT component energies.
-                                h_ABs, h_BAs (list): per-batch hidden-state tensors for A->B and B->A.
-                                cutoffs (list): per-batch cutoff masks or values returned by the model.
-                                dimer_inds (list): per-batch dimer index tensors.
-                                ndimers (list): per-batch counts of dimers.
-                When return_pairs or return_elst is True (and hidden states are not returned):
-                        tuple: (predictions, pairwise_energies)
-                                predictions (ndarray): (N, 4) array of per-dimer predicted SAPT component energies.
-                                pairwise_energies (list): assembled per-pair energy records (format produced by _assemble_pairs or _assemble_mtp_pairs).
-                Otherwise:
-                        ndarray: (N, 4) array of per-dimer predicted SAPT component energies.
-
-        Notes:
-                - return_elst and return_pairs are mutually exclusive; an assertion is raised if both are True.
-                - Inputs are processed in batches; atomic properties are produced by self.atom_model and assembled into dimer Data objects before evaluation.
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` array in kcal/mol: electrostatics, exchange,
+            induction, dispersion. A pair flag returns this array and a list
+            of ``(4, nA, nB)`` or ``(nA, nB)`` arrays, respectively.
+            Hidden-state mode takes precedence: the array is followed by five
+            lists, one entry per batch, for AB features, BA features, inverse
+            cubed distances, short-range dimer indices and dimer counts.
         """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
@@ -1698,38 +1654,11 @@ class APNet2Model:
         return_pairs=False,
         return_elst=False,
     ):
-        """
-        Generate predictions for a list of QCEL dimer molecules using an indexing-based batching workflow.
+        """Predict components with the same return modes as :meth:`predict_qcel_mols`.
 
-        Parameters:
-            mols (Sequence): Iterable of QCEL dimer molecule objects (each convertible by qcel_dimer_to_pyg_data).
-            batch_size (int): Number of dimers processed per atom-model batching step.
-            r_cut (float | None): Short-range cutoff distance; defaults to self.model.r_cut when None.
-            r_cut_im (float | None): Inter-monomer cutoff distance; defaults to self.model.r_cut_im when None.
-            verbose (bool): If True, print progress messages for each processed batch.
-            return_pairs (bool): If True, also return assembled pairwise SAPT component energies for each dimer.
-            return_elst (bool): If True, also return assembled multipole electrostatic pair energies for each dimer.
-                Note: return_pairs and return_elst are mutually exclusive (an assertion enforces this).
-
-        Returns:
-            If self.model.return_hidden_states is True:
-                (predictions, h_ABs, h_BAs, cutoffs, dimer_inds, ndimers)
-                - predictions (ndarray, shape (N, 4)): Per-dimer predicted energy components (N = number of input dimers).
-                - h_ABs, h_BAs (list): Lists of hidden-state tensors for A->B and B->A outputs per batch.
-                - cutoffs (list): Cutoff values returned per batch.
-                - dimer_inds (list): Batched dimer index tensors.
-                - ndimers (list): Number of dimers per batch as tensors.
-            Else if return_pairs is True:
-                (predictions, pairwise_energies)
-                - predictions (ndarray, shape (N, 4)): Per-dimer predicted energy components.
-                - pairwise_energies (list): Assembled per-pair SAPT component entries produced by _assemble_pairs.
-            Else if return_elst is True:
-                (predictions, pairwise_energies)
-                - predictions (ndarray, shape (N, 4)): Per-dimer predicted energy components.
-                - pairwise_energies (list): Assembled multipole electrostatic pair entries produced by _assemble_mtp_pairs.
-            Else:
-                predictions (ndarray, shape (N, 4)): Per-dimer predicted energy components.
-
+        Despite the name, this does not append edge endpoints. Hidden-state
+        mode returns dimer indices and counts after the directional features
+        and distance factors.
         """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"

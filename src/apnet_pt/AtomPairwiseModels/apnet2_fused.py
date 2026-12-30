@@ -1,3 +1,5 @@
+"""Run atomic and pair message passing in one AP-Net2 module."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -144,18 +146,7 @@ def unwrap_model(model):
 
 
 def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
-    """
-    Sum atom-pair energies over each dimer's F-SAPT fragment pair.
-
-    Parameters:
-        batch: Output of ``ap3_fused_fsapt_collate_update``; ``frag1_ind`` and
-            ``frag2_ind`` list each dimer's fragment atoms in batch numbering.
-        E_sr, E_elst_sr, E_elst_lr (torch.Tensor): Per-edge energies returned by
-            ``APNet2_AM_MPNN.forward``.
-
-    Returns:
-        torch.Tensor: ``(ndimer, 4)`` elst, exch, indu, disp energies.
-    """
+    """Sum selected short-range components and add both ranges of multipole energy to column zero."""
     components = sum_fragment_edges(
         batch, E_sr, batch.e_ABsr_source, batch.e_ABsr_target, batch.dimer_ind
     )
@@ -176,6 +167,7 @@ def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
 
 
 class APNet2_AM_MPNN(nn.Module):
+    """Predict atomic properties internally before evaluating short- and long-range pairs."""
     def __init__(
         self,
         atom_model: AtomMPNN,
@@ -431,38 +423,12 @@ class APNet2_AM_MPNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute short-range SAPT components via intramonomer message passing, evaluate multipole electrostatic interactions for intermonomer pairs, and assemble per-edge and per-dimer energy outputs; optionally return atom-pair feature tensors and directional cutoff factors.
+        """Evaluate a fused graph batch without precomputed moments.
 
-        Parameters:
-            batch: fused dimer batch object providing the following attributes used by this method:
-                ZA, RA, ZB, RB (atom types and coordinates for monomers A and B);
-                e_ABsr_source, e_ABsr_target, dimer_ind (short-range intermolecular edge sources, targets, and per-edge dimer indices);
-                e_ABlr_source, e_ABlr_target, dimer_ind_lr (long-range intermolecular edges and dimer indices);
-                e_AA_source, e_AA_target, e_BB_source, e_BB_target (intramonomer edge indices for A and B);
-                batch_atomic_A, batch_atomic_B (inputs consumed by the frozen atom_model);
-                total_charge_A (used for determining ndimer size).
-
-        Returns:
-            If self.return_hidden_states is True:
-                (E_output, E_sr_dimer, E_elst_sr_dimer, E_elst_lr_dimer, hAB, hBA, cutoff)
-                - E_output (torch.Tensor): per-dimer assembled energy tensor (rows = ndimer, columns = 7: 4 SAPT components + padded electrostatic columns).
-                - E_sr_dimer (torch.Tensor): per-dimer summed short-range SAPT components (shape [ndimer, 4]).
-                - E_elst_sr_dimer (torch.Tensor): per-dimer summed short-range multipole electrostatic contributions (unsqueezed to [,1] before expansion).
-                - E_elst_lr_dimer (torch.Tensor): per-dimer summed long-range multipole electrostatic contributions (unsqueezed to [,1] before expansion).
-                - hAB, hBA (torch.Tensor): atom-pair feature matrices used as readout inputs for A→B and B→A edges.
-                - cutoff (torch.Tensor): per-edge distance-based scaling factor used for short-range SAPT (shape matches number of short-range edges).
-            Otherwise:
-                (E_output, E_sr, E_elst_sr, E_elst_lr, hAB, hBA)
-                - E_output (torch.Tensor): per-dimer assembled energy tensor as above.
-                - E_sr (torch.Tensor): per-edge short-range SAPT component predictions (shape [n_edges_sr, 4]).
-                - E_elst_sr (torch.Tensor): per-edge short-range multipole electrostatic contributions.
-                - E_elst_lr (torch.Tensor): per-edge long-range multipole electrostatic contributions.
-                - hAB, hBA (torch.Tensor): atom-pair feature matrices as above.
-
-        Notes:
-            - The function expects the contained atom_model to provide per-atom multipole properties (monopole, dipole, quadrupole) and uses internal distance encodings and message-passing to predict SAPT components.
-            - Per-edge values are summed to per-dimer aggregates; multipole electrostatic outputs are expanded/padded as needed to match the per-dimer output shape.
+        Returns dimer energies, learned short-range terms, short- and long-range
+        multipole terms, and two directional feature tensors. Shapes, component
+        order and hidden-state mode follow
+        :meth:`apnet_pt.AtomPairwiseModels.apnet2.APNet2_MPNN.forward`.
         """
         ZA = batch.ZA
         RA = batch.RA
@@ -726,6 +692,7 @@ class APNet2_AM_MPNN(nn.Module):
 
 
 class APNet2_AM_Model:
+    """Train and evaluate a fused atom and pair checkpoint on dimer graphs."""
     def __init__(
         self,
         dataset=None,
@@ -1036,19 +1003,11 @@ class APNet2_AM_Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
-        """
-        Load a pretrained APNet2_AM_MPNN checkpoint into this model instance.
+        """Restore one fused checkpoint and return this harness.
 
-        Parameters:
-            ap2_model_path (str or pathlib.Path, optional): Path to a saved APNet2_AM_MPNN checkpoint file. Mutually exclusive with `model_id`.
-            am_model_path: (ignored) Present for API compatibility but not used by this method.
-            model_id (str or int, optional): If provided, selects a bundled model resource by id; overrides `ap2_model_path`.
-
-        Returns:
-            self: The current APNet2_AM_Model instance with weights loaded from the checkpoint.
-
-        Raises:
-            ValueError: If neither `ap2_model_path` nor `model_id` is provided.
+        ``model_id`` selects ``ap2-fused_ensemble/ap2_{model_id}.pt`` and
+        overrides ``ap2_model_path``. At least one is required. A separate
+        ``am_model_path`` is ignored because the model contains the atom network.
         """
         if model_id is not None:
             ap2_model_path = resolve_pretrained_path(
@@ -1224,6 +1183,41 @@ class APNet2_AM_Model:
         return_pairs=False,
         return_elst=False,
     ):
+        """Predict interaction components with one AP-Net2 model.
+
+        Parameters
+        ----------
+        mols : sequence of Molecule
+            QCElemental dimers with fragments A and B.
+        batch_size : int, optional
+            Dimers per batch, default 1.
+        r_cut, r_cut_im : float or None, optional
+            Intra- and intermolecular cutoffs in ångströms for the pair
+            network. None uses the corresponding model setting.
+        verbose : bool, optional
+            Print batch progress.
+        return_pairs : bool, optional
+            Include all four components for each atom pair.
+        return_elst : bool, optional
+            Include only the classical multipole contribution per pair.
+            Setting both pair flags raises AssertionError.
+
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` array in kcal/mol: electrostatics, exchange,
+            induction, dispersion. A pair flag returns this array and a list
+            of ``(4, nA, nB)`` or ``(nA, nB)`` arrays, respectively.
+            Hidden-state mode takes precedence: the array is followed by five
+            lists, one entry per batch, for AB features, BA features, inverse
+            cubed distances, short-range dimer indices and dimer counts.
+
+        Notes
+        -----
+        Dimers rejected by graph conversion receive a NaN row and, when
+        requested, an empty pair list. Entirely rejected batches contribute
+        no hidden-state entries.
+        """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
         )

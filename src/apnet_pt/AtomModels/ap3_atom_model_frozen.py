@@ -1,3 +1,5 @@
+"""Fit induced dipoles with an optional pretrained atomic message-passing network."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -973,25 +975,25 @@ class InducedDipoleMPNN(torch.nn.Module):
         batch,
     ):
         # Extract variables from batch
-        """
-        Compute per-atom multipoles and hidden representations for a batch.
+        """Predict charge-conserving atomic moments with induced dipoles.
 
-        Parameters:
-            batch: A batch object with at least the attributes
-                - x: atomic numbers/tags tensor
-                - edge_index: short-range edge index tensor of shape [2, n_edges]
-                - R: atomic positions tensor of shape [n_atoms, 3]
-                - molecule_ind: per-atom molecule index tensor
-                - total_charge: per-molecule total charge tensor
-                - natom_per_mol: tensor with atom counts per molecule
-                Optionally (when precompute_hfvr or NN screening is used) the batch may include
-                - volume_ratios, valence_widths, edge_index_full.
+        Parameters
+        ----------
+        batch : torch_geometric.data.Data
+            Atomic numbers, ångström coordinates, directed edges, molecule
+            indices, atom counts and total charges. Precomputed Hirshfeld mode
+            reads ``volume_ratios`` and ``valence_widths``. Neural screening
+            additionally reads ``edge_index_full`` on graphs with edges.
 
-        Returns:
-            charge (torch.Tensor): Per-atom charges shaped [n_atoms]. Values are adjusted so per-molecule sums match batch.total_charge.
-            dipole (torch.Tensor): Per-atom dipoles shaped [n_atoms, 3], including both learned permanent contributions and computed induced dipoles.
-            qpole (torch.Tensor): Per-atom traceless quadrupoles shaped [n_atoms, 3, 3].
-            h_list_stacked (torch.Tensor): Hidden atom embeddings stacked across message-passing steps shaped [n_atoms, n_message+1, embed_dim].
+        Returns
+        -------
+        tuple
+            Charges, dipoles including induction, traceless quadrupoles and
+            stacked initial and updated embeddings. For n atoms with edges,
+            charges have shape ``(n,)``, dipoles ``(n, 3)`` and quadrupoles
+            ``(n, 3, 3)``. Hidden states cover only atoms incident to edges.
+            An entirely edgeless batch instead retains the charge column,
+            returns zero higher moments and repeats the initial embeddings.
         """
         x = batch.x
         edge_index = batch.edge_index
@@ -1587,19 +1589,11 @@ class InducedDipoleModel:
         return
 
     def set_pretrained_model(self, model_path=None, model_id=None):
-        """
-        Load a saved model checkpoint into this InducedDipoleModel instance.
+        """Load a trusted state dictionary and return this harness.
 
-        Parameters:
-            model_path (str or pathlib.Path, optional): Filesystem path to a saved checkpoint.
-            model_id (int or str, optional): Identifier for a bundled checkpoint; when provided the function loads
-                the checkpoint from package resources at "models/am_ensemble/am_{model_id}.pt".
-
-        Raises:
-            ValueError: If neither `model_path` nor `model_id` is provided.
-
-        Returns:
-            self: The current instance with `self.model` state updated from the checkpoint.
+        ``model_id`` resolves ``am_ensemble/am_{model_id}.pt`` in preference
+        to a local ``model_path``. Omitting both raises ValueError. The
+        checkpoint is deserialized with ``weights_only=False``.
         """
         if model_id is not None:
             # model_path = f"{file_dir}/../models/am_ensemble/am_{model_id}.pt"
@@ -1701,21 +1695,19 @@ units angstrom
         return self._qcel_example_input([mol], batch_size=1)
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
-        """
-        Perform a single training pass over data_loader, update model parameters, and collect per-atom prediction errors.
+        """Take one optimizer step per labeled batch and collect signed errors.
 
-        Parameters:
-            data_loader: Iterable yielding batched inputs compatible with the model; each batch must include target attributes
-                `charges`, `dipoles`, and `quadrupoles`.
-            optimizer: torch.optim.Optimizer used to update model parameters.
-            loss_fn (optional): Loss function to compare predictions to targets. If `None`, mean squared error is used for
-                each property.
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
 
-        Returns:
-            total_loss (float): Sum of batch losses accumulated over the data_loader.
-            charge_errors_t (torch.Tensor): Concatenated per-atom charge prediction errors (prediction - target).
-            dipole_errors_t (torch.Tensor): Concatenated per-atom dipole prediction errors (prediction - target).
-            qpole_errors_t (torch.Tensor): Concatenated per-atom quadrupole prediction errors (prediction - target).
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
         """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0

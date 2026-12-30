@@ -1,3 +1,5 @@
+"""Fit atom-specific parameters for classical dimer interactions."""
+
 import os
 import re
 import time
@@ -2699,21 +2701,12 @@ def induced_dipole(
 
 
 def isolate_atom_parameter_predictions(batch, output):
-    """
-    Split batched per-atom prediction tensors into per-molecule lists.
+    """Split contiguous per-atom predictions using ``batch.natom_per_mol``.
 
-    Parameters:
-        batch: object with attribute `natom_per_mol`, a 1D tensor-like giving the number of atoms for each molecule in the batch.
-        output: sequence where
-            - output[0] is per-atom charges (tensor of length total_atoms),
-            - output[1] is per-atom dipoles,
-            - output[2] is per-atom quadrupoles,
-            - output[3] is per-atom `hlist`,
-            - output[-1] is per-atom parameter tensor `K`.
-
-    Returns:
-        mol_charges, mol_dipoles, mol_qpoles, mol_hlist, mol_K:
-            Five lists of length `batch.natom_per_mol.size(0)`. Each element is a tensor containing the corresponding property restricted to the atoms of that molecule.
+    Return five lists in molecule order: charge, dipole, quadrupole,
+    hidden states and fitted parameters. The first four tensors come
+    from positions 0 through 3 of ``output`` and the parameters from
+    the last position. Additional intermediate outputs are skipped.
     """
     batch_size = batch.natom_per_mol.size(0)
     q = output[0]

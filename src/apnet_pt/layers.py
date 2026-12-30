@@ -1,12 +1,12 @@
+"""Radial basis functions and dense readout blocks for molecular graphs."""
+
 import math
 import numpy as np
 import torch
 import torch.nn as nn
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff
-    """
+    """Smooth a reciprocal distance with a polynomial up to the unit cutoff."""
     def __init__(self, exponent):
         super().__init__()
         self.exponent = exponent
@@ -17,15 +17,13 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
-        # Envelope function divided by r
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         env_val = 1 / inputs + self.a * inputs**(self.p - 1) + self.b * inputs**self.p + self.c * inputs**(self.p + 1)
 
         return torch.where(inputs < 1, env_val, torch.zeros_like(inputs))
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions
-    """
+    """Expand distances in a trainable sine basis with a finite cutoff."""
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
         super().__init__()
         self.num_radial = num_radial
@@ -36,7 +34,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(torch.tensor(np.pi * np.arange(1, num_radial + 1, dtype=np.float32)), requires_grad=True)
 
     def forward(self, inputs):
-        # scale to range [0, 1]
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         d_scaled = inputs * self.inv_cutoff
 
         # Necessary for proper broadcasting behaviour
@@ -46,9 +48,7 @@ class DistanceLayer(nn.Module):
         return d_cutoff * torch.sin(self.frequencies * d_scaled)
 
 class FeedForwardLayer(nn.Module):
-    """
-    Convenience layer for defining a feed-forward neural network (a number of sequential dense layers)
-    """
+    """Connect successive layer widths with linear maps and optional activations."""
     def __init__(self, layer_sizes, layer_activations):
         super().__init__()
 
@@ -60,14 +60,17 @@ class FeedForwardLayer(nn.Module):
         self.model = nn.Sequential(*layers)
 
     def forward(self, inputs):
+        """Transform the last axis from the first to the final configured width."""
         return self.model(inputs)
 
 class SimpleDistanceLayer(nn.Module):
+    """Encode distances without learned frequencies or a hard cutoff."""
     def __init__(self, r_cut=5.0):
         super().__init__()
         self.r_cut = r_cut
 
     def forward(self, dR):
+        """Stack distance, reciprocal and shifted cosine as three columns for positive distances."""
         oodR = 1 / dR
         cosdR = (torch.cos(dR * math.pi / self.r_cut) + 1.0) / 2.0
         output = torch.stack([dR, oodR, cosdR], dim=1)

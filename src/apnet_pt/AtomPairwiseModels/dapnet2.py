@@ -1,3 +1,5 @@
+"""Predict level-of-theory differences from AP-Net2 pair features."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -1994,6 +1996,13 @@ class dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ) -> np.ndarray:
+        """Return one float64 delta prediction per input dimer as a NumPy vector.
+
+        ``batch_size`` counts QCElemental dimers. The AP-Net2 backbone supplies
+        the cutoffs and must return hidden states; the ``r_cut`` and ``r_cut_im``
+        arguments are ignored. For published checkpoints the result is the
+        source minus reference interaction energy in kcal/mol.
+        """
         predictions = np.zeros((len(mols)))
         for i in range(0, len(mols) + len(mols) % batch_size + 1, batch_size):
             upper_bound = min(i + batch_size, len(mols))

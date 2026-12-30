@@ -1,3 +1,5 @@
+"""Learn atomic multipoles with an intramolecular induced-dipole contribution."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -221,25 +223,11 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
         }
 
     def get_messages(self, h0, h, rbf, hfvr, vw, e_source, e_target):
-        """
-        Build per-edge message features by combining source/target embeddings, their radial-basis interactions, radial basis vectors, and per-atom Hirshfeld/valence parameters.
+        """Build one feature row per directed edge.
 
-        Parameters:
-            h0 (Tensor): Initial node embeddings, shape [n_nodes, n_embed].
-            h (Tensor): Current node embeddings, shape [n_nodes, n_embed].
-            rbf (Tensor): Radial basis features for edges, shape [n_edges, n_rbf].
-            hfvr (Tensor): Per-atom Hirshfeld volume ratios, shape [n_nodes, n_hfvr_embed].
-            vw (Tensor): Per-atom valence widths, shape [n_nodes, n_vw_embed].
-            e_source (LongTensor): Source node indices for each edge, shape [n_edges].
-            e_target (LongTensor): Target node indices for each edge, shape [n_edges].
-
-        Returns:
-            Tensor: Per-edge message tensor m_ij with shape [n_edges, 4*n_embed + 4*n_embed*n_rbf + n_rbf + 2*(n_hfvr_embed+n_vw_embed)],
-            containing in order:
-              - concatenated source/target h0 and h embeddings,
-              - flattened elementwise products of those embeddings with `rbf` (interaction terms),
-              - the `rbf` vector,
-              - concatenated source/target `hfvr` and `vw` parameters.
+        Concatenate initial and current endpoint embeddings, their flattened
+        outer product with radial features, the radial features themselves,
+        and both endpoints' volume ratios and valence widths.
         """
         nedge = e_source.size(0)
 
@@ -862,30 +850,25 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
         batch,
     ):
         # Extract variables from batch
-        """
-        Compute per-atom multipoles (charges, induced dipoles, and traceless quadrupoles) and stacked node embeddings for a batched molecular graph.
+        """Predict charge-conserving atomic moments with induced dipoles.
 
-        This performs message-passing updates to predict atomic charges, dipoles, and quadrupoles, enforces charge conservation per molecule and tracelessness for quadrupoles, and then computes intramolecular induced dipoles. If the model was constructed with precompute_hfvr, Hirshfeld volume ratios and valence widths are read from the batch; otherwise they are computed on-the-fly. If NN-based screening is enabled, an alternate induced-dipole routine that uses learned screening on short-range edges is used and requires full-edge indices to compute the final screened interactions.
+        Parameters
+        ----------
+        batch : torch_geometric.data.Data
+            Atomic numbers, ångström coordinates, directed edges, molecule
+            indices, atom counts and total charges. Precomputed Hirshfeld mode
+            reads ``volume_ratios`` and ``valence_widths``. Neural screening
+            additionally reads ``edge_index_full`` on graphs with edges.
 
-        Parameters:
-            batch: A collated PyG-style batch with the following required attributes:
-                - x: atomic numbers or atomic feature tensor of shape [n_atoms, ...].
-                - edge_index: short-range edge index tensor of shape [2, n_edges_short].
-                - R: atomic coordinates tensor of shape [n_atoms, 3].
-                - molecule_ind: tensor mapping each atom to its molecule index of shape [n_atoms].
-                - total_charge: per-molecule total charge tensor of shape [n_molecules] (or compatible).
-                - natom_per_mol: tensor with atom counts per molecule of shape [n_molecules].
-              When precompute_hfvr is True, batch must also provide:
-                - volume_ratios: per-atom Hirshfeld volume ratios of shape [n_atoms].
-                - valence_widths: per-atom valence widths of shape [n_atoms].
-              When use_nn_screening is True, batch must also provide:
-                - edge_index_full: full edge index tensor of shape [2, n_edges_full] for induced-dipole calculations.
-
-        Returns:
-            charge: Tensor of per-atom partial charges (shape [n_atoms]).
-            dipole: Tensor of per-atom dipoles including induced contribution (shape [n_atoms, 3]).
-            qpole: Tensor of per-atom traceless quadrupoles (shape [n_atoms, 3, 3]).
-            h_list_stacked: Stacked node embeddings across message-passing layers (shape [n_atoms, n_message+1, hidden_dim]).
+        Returns
+        -------
+        tuple
+            Charges, dipoles including induction, traceless quadrupoles and
+            stacked initial and updated embeddings. For n atoms with edges,
+            charges have shape ``(n,)``, dipoles ``(n, 3)`` and quadrupoles
+            ``(n, 3, 3)``. Hidden states cover only atoms incident to edges.
+            An entirely edgeless batch instead retains the charge column,
+            returns zero higher moments and repeats the initial embeddings.
         """
         x = batch.x
         edge_index = batch.edge_index

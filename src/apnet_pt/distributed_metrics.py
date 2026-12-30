@@ -15,12 +15,31 @@ def globally_reduced_mae(
     component_widths: Sequence[int] | None = None,
     device: str | torch.device = "cpu",
 ) -> tuple[float, ...]:
-    """Reduce absolute-error numerators and return sample-normalized MAEs.
+    """Divide global absolute-error sums by their corresponding element counts.
 
-    ``sample_count`` is the number of samples (dimers for pairwise metrics or
-    atoms for atomic metrics), never the number of scalar prediction elements.
-    ``component_widths`` supports atomic vector/tensor properties whose error
-    sums contain three or nine scalar values per atom.
+    Parameters
+    ----------
+    error_sums : sequence of scalars
+        One local sum per metric, not rank-local means.
+    sample_count : int or torch.Tensor
+        Local number of samples shared by all metrics.
+    component_widths : sequence of int, optional
+        Values per sample for each metric, e.g. 1, 3 and 9 for full
+        multipoles. Defaults to one per metric.
+    device : str or torch.device, optional
+        Device for the float64 reduction, default CPU.
+
+    Returns
+    -------
+    tuple of float
+        MAEs in input order. With no initialized process group the local
+        sums and count are used directly.
+
+    Raises
+    ------
+    ValueError
+        For no metrics, inconsistent or nonpositive widths, or a nonpositive
+        global count.
     """
 
     if not error_sums:

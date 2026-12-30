@@ -1,3 +1,5 @@
+"""Combine AP-Net3 atom-type features and classical interactions in fused dimer batches."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -457,27 +459,14 @@ class APNet3_AtomType_MPNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute pairwise SAPT-like energy components for a fused batch using intramonomer message passing and distance-based pair features.
+        """Combine directional short-range readouts and classical energies.
 
-        Parameters:
-            batch: A fused-batch object containing atom indices, coordinates, and edge lists required by the model (expected attributes include ZA, RA, ZB, RB, e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target, e_AA_source, e_AA_target, e_BB_source, e_BB_target, dimer_ind, dimer_ind_full, total_charge_A, ...).
-
-        Returns:
-            Tuple whose contents depend on model configuration:
-            - If self.use_precomputed_classical is True:
-                (E_output, E_sr, 0, 0, hAB, hBA)
-                where E_output is per-dimer short-range energy (summed), E_sr are per-pair short-range contributions, and hAB/hBA are pair feature tensors.
-            - Otherwise, if self.return_hidden_states is False:
-                (E_output, E_sr, E_elst, E_ind, hAB, hBA)
-                where E_output is the sum of short-range, electrostatic, and induction per-dimer energies; E_sr are per-pair short-range contributions; E_elst and E_ind are per-pair classical electrostatic and induction contributions; and hAB/hBA are pair feature tensors.
-            - Otherwise (self.return_hidden_states is True):
-                (E_output, E_sr_dimer, E_elst, E_ind, hAB, hBA, cutoff)
-                where E_sr_dimer is short-range energy aggregated per dimer and cutoff is the distance-dependent scaling applied to short-range pair terms.
-
-        Notes:
-            - The forward pass performs per-monomer message passing to build atomic invariant and directional hidden states, constructs pair features (optionally including atomic properties predicted by an internal dimer_prop_model), computes readout energies for both pair orderings, applies a 1/r^3 short-range cutoff, and assembles per-dimer outputs.
-            - The precise shapes and presence of returned arrays depend on model flags (use_precomputed_classical, return_hidden_states) and on batch contents.
+        Returns dimer components, short-range edge contributions, electrostatic
+        and induction terms, and AB and BA features. Hidden-state mode replaces
+        the short-range edge terms with dimer sums and appends inverse-cubed
+        distances. With precomputed classical terms the early return instead
+        contains just the learned dimer sums, short-range edges, two integer
+        zeros and both feature tensors, regardless of hidden-state mode.
         """
         ZA = batch.ZA
         RA = batch.RA
@@ -1656,39 +1645,22 @@ class APNet3_AtomType_Model:
         return_pairs=False,
         return_classical_pairs=False,
     ):
-        """
-        Predict energies for a list of QCEngine dimer molecules in batches using the model's current weights.
+        """Evaluate QCElemental dimers using the model cutoffs unless overridden.
 
-        Parameters:
-            mols (Sequence): Iterable of QCEngine dimer objects to predict.
-            batch_size (int): Number of dimers to process per batch.
-            r_cut (float | None): Short-range cutoff distance; uses model.r_cut if None.
-            r_cut_im (float | None): Intermonomer cutoff distance; uses model.r_cut_im if None.
-            verbose (bool): If True, print progress and warnings about skipped invalid dimers.
-            return_pairs (bool): If True, also return per-dimer pairwise short-range energy lists.
-            return_classical_pairs (bool): If True, also return per-dimer classical pairwise energies
-                as two lists (electrostatics, induction). Mutually exclusive with `return_pairs`.
+        ``r_cut`` and ``r_cut_im`` are in ångströms. ``batch_size`` counts
+        dimers and defaults to one. ``verbose`` reports skipped graphs and
+        progress. Use only one pair flag at a time.
 
-        Returns:
-            If `model.return_hidden_states` is True:
-                Tuple (predictions, h_ABs, h_BAs, cutoffs, dimer_inds, ndimers)
-                - predictions (ndarray[N,4]): per-dimer aggregated energies [sr, elst, ind, disp] or NaNs for invalid dimers.
-                - h_ABs, h_BAs (lists): hidden-state tensors for each processed batch.
-                - cutoffs (list): cutoff tensors per batch.
-                - dimer_inds (list): original dimer indices tensors per batch.
-                - ndimers (list): per-batch number of dimers as tensors.
-            Elif `return_pairs` is True:
-                Tuple (predictions, pairwise_energies)
-                - pairwise_energies (list): per-dimer lists of short-range pair energy tensors (empty for invalid dimers).
-            Elif `return_classical_pairs` is True:
-                Tuple (predictions, pairwise_elst_energies, pairwise_ind_energies)
-                - pairwise_elst_energies, pairwise_ind_energies (lists): per-dimer classical pair energy lists (empty for invalid dimers).
-            Else:
-                ndarray[N,4]: per-dimer aggregated energies [sr, elst, ind, disp], with NaNs for invalid dimers.
-
-        Notes:
-            - Invalid dimers are skipped and represented as NaNs in the predictions array; corresponding pair lists are empty.
-            - `return_classical_pairs` and `return_pairs` cannot both be True.
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` energies in kcal/mol: electrostatics, exchange,
+            induction, dispersion. ``return_pairs`` appends a list of component
+            arrays; ``return_classical_pairs`` instead appends two lists for
+            electrostatics and induction. Hidden-state mode takes precedence
+            and appends lists of AB and BA features, distance factors, dimer
+            indices and counts per batch. Supply valid dimers: an entirely
+            rejected batch still reaches the collator.
         """
         assert not (return_classical_pairs and return_pairs), (
             "return_classical_pairs and return_pairs are not compatible"
