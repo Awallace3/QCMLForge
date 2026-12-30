@@ -59,7 +59,9 @@ class InducedDipoleMPNN(torch.nn.Module):
         use_nn_screening=False,
         precompute_hfvr=False,
     ):
-        """Freeze supplied atomic networks and build the induced response with optional learned short-range screening."""
+        """Freeze supplied atomic networks and build the induced response with optional
+        learned short-range screening.
+        """
         super().__init__()
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -222,7 +224,9 @@ class InducedDipoleMPNN(torch.nn.Module):
                 )
 
     def _make_layers(self, layer_nodes, activations):
-        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -231,7 +235,9 @@ class InducedDipoleMPNN(torch.nn.Module):
         return nn.Sequential(*layers)
 
     def get_messages_without_hfvr(self, h0, h, rbf, e_source, e_target):
-        """Construct edge messages from endpoint embeddings and radial features without volume-ratio channels."""
+        """Construct edge messages from endpoint embeddings and radial features without
+        volume-ratio channels.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -279,7 +285,9 @@ class InducedDipoleMPNN(torch.nn.Module):
         return m_ij
 
     def get_messages_charges(self, h0, h, rbf, hfvr, vw, q, e_source, e_target):
-        """Build embedding, radial and Hirshfeld edge features; the ``q`` argument is not used."""
+        """Build embedding, radial and Hirshfeld edge features; the ``q`` argument is
+        not used.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -368,7 +376,9 @@ class InducedDipoleMPNN(torch.nn.Module):
             thole_param,
             apply_screening=False,
         ):
-            """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
+            """Convert edge geometry from ångströms to bohr and return distance,
+            displacement, reciprocal distance, T1 and T2.
+            """
             dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
             dR_xyz = dR_xyz_ang / constants.au2ang
             dR = dR_ang / constants.au2ang
@@ -671,7 +681,10 @@ class InducedDipoleMPNN(torch.nn.Module):
             apply_screening=False,
             screening_factors=None,
         ):
-            """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2. Apply learned screening only to the direct field."""
+            """Convert edge geometry from ångströms to bohr and return distance,
+            displacement, reciprocal distance, T1 and T2. Apply learned screening
+            only to the direct field.
+            """
             dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
             dR_xyz = dR_xyz_ang / constants.au2ang
             dR = dR_ang / constants.au2ang
@@ -1049,7 +1062,9 @@ class InducedDipoleMPNN(torch.nn.Module):
 
 
 class InducedDipoleModel:
-    """Train an induced-dipole network and apply it to monomer graphs with full neighbor lists."""
+    """Train an induced-dipole network and apply it to monomer graphs with full neighbor
+    lists.
+    """
     def __init__(
         self,
         dataset=None,
@@ -1076,7 +1091,9 @@ class InducedDipoleModel:
         ds_use_lmdb=False,
         model_save_path=None,
     ):
-        """Construct or restore the frozen-backbone network with optional stored volume ratios and valence widths."""
+        """Construct or restore the frozen-backbone network with optional stored volume
+        ratios and valence widths.
+        """
         # if (
         #     not precompute_hfvr
         #     and atomtype_hfvr_model is None
@@ -1285,7 +1302,9 @@ class InducedDipoleModel:
             print("Setting up dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Select the LMDB, precomputed-property or ordinary monomer dataset, passing ``fp`` as the reprocessing flag."""
+                """Select the LMDB, precomputed-property or ordinary monomer dataset,
+                passing ``fp`` as the reprocessing flag.
+                """
                 if ds_use_lmdb:
                     # Use LMDB-based dataset
                     from apnet_pt.atomic_datasets import (
@@ -1339,7 +1358,9 @@ class InducedDipoleModel:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the monomer training and test datasets in that order, applying ``fp`` to both."""
+                """Return the monomer training and test datasets in that order, applying
+                ``fp`` to both.
+                """
                 return [
                     atomic_module_dataset(
                         root=ds_root,
@@ -1397,7 +1418,9 @@ class InducedDipoleModel:
         return self
 
     def compile_model(self):
-        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -1421,7 +1444,9 @@ class InducedDipoleModel:
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
-        """Partition QCElemental monomers into graph batches for the atomic forward pass."""
+        """Partition QCElemental monomers into graph batches for the atomic forward
+        pass.
+        """
         mol_data = [qcel_mon_to_pyg_data(mol, full_indices=True) for mol in mols]
         batches = []
         for i in range(0, len(mol_data), batch_size):
@@ -1494,7 +1519,9 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
-        """Return total loss and concatenated charge, dipole and quadrupole residuals, in order."""
+        """Return total loss and concatenated charge, dipole and quadrupole residuals,
+        in order.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.eval()
@@ -1533,7 +1560,9 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """Compute initial training and test errors, print the metrics and return test loss."""
+        """Compute initial training and test errors, print the metrics and return test
+        loss.
+        """
         t1 = time.time()
         with torch.no_grad():
             _, charge_errors_t, dipole_errors_t, qpole_errors_t = (
@@ -1566,7 +1595,9 @@ units angstrom
     def pretrain_statistics_ddp(
         self, rank, train_loader, test_loader, criterion, rank_device, world_size
     ):
-        """Evaluate distributed training and test loaders before optimization and return test loss."""
+        """Evaluate distributed training and test loaders before optimization and return
+        test loss.
+        """
         t1 = time.time()
 
         with torch.no_grad():
@@ -1594,7 +1625,9 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three per-component MAEs."""
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three
+        per-component MAEs.
+        """
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -1639,7 +1672,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """Update atomic weights on this rank and reduce loss and three multipole MAEs across ranks."""
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs
+        across ranks.
+        """
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1744,7 +1779,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3 and 9 entries per atom."""
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3
+        and 9 entries per atom.
+        """
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1814,7 +1851,9 @@ units angstrom
         pin_memory,
         num_workers,
     ):
-        """Fit atomic multipoles on one rank using the distributed training and evaluation loaders."""
+        """Fit atomic multipoles on one rank using the distributed training and
+        evaluation loaders.
+        """
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -1969,7 +2008,9 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
-        """Optimize the induced-dipole model on one device and evaluate against held-out multipoles."""
+        """Optimize the induced-dipole model on one device and evaluate against held-out
+        multipoles.
+        """
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -2231,7 +2272,9 @@ units angstrom
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
-        """Return detached CPU multipoles and hidden states, split by molecule unless ``isolate_predictions=False``."""
+        """Return detached CPU multipoles and hidden states, split by molecule unless
+        ``isolate_predictions=False``.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hlistA = self.model(batch)
@@ -2392,7 +2435,9 @@ units angstrom
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """Pass a graph batch to the frozen-backbone model and return charges, dipoles, quadrupoles and hidden states."""
+        """Pass a graph batch to the frozen-backbone model and return charges, dipoles,
+        quadrupoles and hidden states.
+        """
         charge, dipole, qpole, hlist = self.model(data)
         return charge, dipole, qpole, hlist
         return charge, dipole, qpole, hlist

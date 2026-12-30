@@ -17,7 +17,9 @@ ONE_4PI_EPS0 = set_constants()
 
 
 def get_displacements(r_core, r_shell):
-    """Return core minus shell positions, zeroing sites whose shell position is the zero vector."""
+    """Return core minus shell positions, zeroing sites whose shell position is the zero
+    vector.
+    """
     # Compute norm along last dimension and create a boolean mask for nonzero shells
     shell_mask = torch.norm(r_shell, dim=-1) > 0.0
     d = r_core - r_shell
@@ -178,7 +180,9 @@ def drudeOpt(
     """
 
     def Uind_min(Dij):
-        """Evaluate the induction objective at trial shell displacements with all other pair inputs fixed."""
+        """Evaluate the induction objective at trial shell displacements with all other
+        pair inputs fixed.
+        """
         return Uind(Rij, Dij, Qi_shell, Qj_shell, Qi_core, Qj_core, u_scale, k, reshape)
 
     # Use torchmin for minimization (here, method is assumed to be 'BFGS')
@@ -200,7 +204,11 @@ def compute_drude_oscillator_U_ind(
     u_scale,
     k,
 ):
-    """Optimize flattened shell displacements with BFGS and return the final scalar energy."""
+    """Optimize flattened shell displacements with BFGS and return the final scalar
+    energy.
+    """
+    # Get inputs (all arrays are now PyTorch tensors)
+    # Flatten Dij to a 1D tensor for minimization and later reshape it back.
     Dij_flat = Dij.view(-1)
     Dij_opt = drudeOpt(
         Rij,

@@ -1,4 +1,6 @@
-"""Aggregate absolute-error sums and observation counts across ranks before computing MAEs."""
+"""Aggregate absolute-error sums and observation counts across ranks before computing
+MAEs.
+"""
 
 from __future__ import annotations
 

@@ -34,12 +34,16 @@ APNET2_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9})
 
 
 def spec_type_uses_split_files(spec_type):
-    """Test whether this specification uses distinct raw files for training and evaluation."""
+    """Test whether this specification uses distinct raw files for training and
+    evaluation.
+    """
     return spec_type in APNET2_SPLIT_SPEC_TYPES
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
-    """Recognize a two-item molecule collection whose first item is a list as presplit input."""
+    """Recognize a two-item molecule collection whose first item is a list as presplit
+    input.
+    """
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -169,7 +173,9 @@ def apnet2_collate_update_prebatched(batch):
 
 
 def apnet2_collate_update(batch):
-    """Stack targets and concatenate AP-Net2 multipoles and embeddings, renumbering edge-to-dimer IDs in place."""
+    """Stack targets and concatenate AP-Net2 multipoles and embeddings, renumbering
+    edge-to-dimer IDs in place.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -239,7 +245,9 @@ def apnet2_collate_update(batch):
 
 
 def apnet2_collate_update_no_target(batch):
-    """Offset edges independently for A and B and batch predicted atomic properties without labels, replacing input dimer IDs."""
+    """Offset edges independently for A and B and batch predicted atomic properties
+    without labels, replacing input dimer IDs.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -301,7 +309,9 @@ def apnet2_collate_update_no_target(batch):
 
 
 def apnet2_collate_update_no_target_monomer_indices(batch):
-    """Batch unlabeled AP-Net2 graphs and include atom-to-dimer maps ``indA`` and ``indB`` alongside edge IDs."""
+    """Batch unlabeled AP-Net2 graphs and include atom-to-dimer maps ``indA`` and
+    ``indB`` alongside edge IDs.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -376,7 +386,9 @@ def apnet3_collate_update_prebatched(batch):
 
 
 def apnet3_collate_update(batch):
-    """Stack dimer targets and batch multipoles, volume ratios, valence widths and free-atom polarizabilities by side."""
+    """Stack dimer targets and batch multipoles, volume ratios, valence widths and
+    free-atom polarizabilities by side.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -466,7 +478,9 @@ def apnet3_collate_update(batch):
 
 
 def apnet3_collate_update_no_target(batch):
-    """Collate the AP-Net3 atomic properties and offset AA, BB and AB edges without reading a target."""
+    """Collate the AP-Net3 atomic properties and offset AA, BB and AB edges without
+    reading a target.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -703,7 +717,9 @@ class apnet2_module_dataset(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use separate splits for a split-file specification or presplit molecular inputs."""
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -737,7 +753,9 @@ class apnet2_module_dataset(Dataset):
         energy_labels: Optional[List[float]] = None,
         random_seed=42,
     ):
-        """Configure AP-Net2 shard storage, optional prebatching and the atomic prediction source for each dimer."""
+        """Configure AP-Net2 shard storage, optional prebatching and the atomic
+        prediction source for each dimer.
+        """
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 5, 6, 7, 8, 9, None]
@@ -841,7 +859,11 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """Choose raw dimer pickles by specification, falling back to SPLINTER. For a null spec, create a placeholder."""
+        """Choose raw dimer pickles by specification, falling back to SPLINTER. For a
+        null spec, create a placeholder.
+        """
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -881,7 +903,9 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def reprocess_file_names(self):
@@ -926,7 +950,9 @@ class apnet2_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
+        """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -935,7 +961,9 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Cache the shard filename list until the store key changes or processing invalidates it."""
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
+        """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -945,7 +973,9 @@ class apnet2_module_dataset(Dataset):
         return names
 
     def download(self):
-        """Fetch the SPLINTER archives and extract them if the dimer directory is absent. Explicit molecules with labels bypass the download."""
+        """Fetch the SPLINTER archives and extract them if the dimer directory is
+        absent. Explicit molecules with labels bypass the download.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
 
@@ -994,7 +1024,9 @@ class apnet2_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
-        """Compute monomer predictions, assemble AP-Net2 records and optionally collate batches before storage."""
+        """Compute monomer predictions, assemble AP-Net2 records and optionally collate
+        batches before storage.
+        """
         self.data = []
         idx = 0
         data_objects = []
@@ -1270,7 +1302,9 @@ class apnet2_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
-        """Map a record index to an AP-Net2 shard and offset, reusing the last loaded shard."""
+        """Map a record index to an AP-Net2 shard and offset, reusing the last loaded
+        shard.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1297,7 +1331,9 @@ class apnet2_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Read a cached record by index, resolving shard and within-shard offsets for prebatched data."""
+        """Read a cached record by index, resolving shard and within-shard offsets for
+        prebatched data.
+        """
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects
@@ -1307,7 +1343,10 @@ class apnet2_module_dataset(Dataset):
 
 
 class apnet3_module_dataset(Dataset):
-    """Store dimer graphs with precomputed atomic multipoles and Hirshfeld features for AP-Net3."""
+    """Store dimer graphs with precomputed atomic multipoles and Hirshfeld features for
+    AP-Net3.
+    """
+    # class apnet2_module_dataset(torch.utils.data.IterableDataset):
     def __init__(
         self,
         root,
@@ -1332,7 +1371,9 @@ class apnet3_module_dataset(Dataset):
         split="all",  # train, test
         print_level=1,
     ):
-        """Configure AP-Net3 shards, including atomic property prediction and separate intra- and intermolecular cutoffs."""
+        """Configure AP-Net3 shards, including atomic property prediction and separate
+        intra- and intermolecular cutoffs.
+        """
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 5, 6, 7, 8]
@@ -1406,6 +1447,8 @@ class apnet3_module_dataset(Dataset):
     @property
     def raw_file_names(self):
         """Choose raw dimer pickles by specification, falling back to SPLINTER."""
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1477,7 +1520,9 @@ class apnet3_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
+        """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -1486,7 +1531,9 @@ class apnet3_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Cache the shard filename list until the store key changes or processing invalidates it."""
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
+        """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -1496,7 +1543,9 @@ class apnet3_module_dataset(Dataset):
         return names
 
     def download(self):
-        """Fetch the SPLINTER archives and extract them if the dimer directory is absent."""
+        """Fetch the SPLINTER archives and extract them if the dimer directory is
+        absent.
+        """
         print(
             "Downloading Splinter dataset of ~1.6M Dimers. This might take a while..."
         )
@@ -1542,7 +1591,9 @@ class apnet3_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
-        """Write AP-Net3 graphs with monomer properties as individual records or collated batches in numbered shards."""
+        """Write AP-Net3 graphs with monomer properties as individual records or
+        collated batches in numbered shards.
+        """
         idx = 0
         batch_size = self.atomic_batch_size
         if self.spec_type in [1, 2, 7]:
@@ -1790,7 +1841,9 @@ class apnet3_module_dataset(Dataset):
         return
 
     def len(self):
-        """Infer the disk record count from full shards and the length of the last shard."""
+        """Infer the disk record count from full shards and the length of the last
+        shard.
+        """
         d = torch.load(
             osp.join(self.processed_dir, self.processed_file_names[-1]),
             weights_only=False,
@@ -1804,7 +1857,9 @@ class apnet3_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
-        """Map a record index to an AP-Net3 shard and offset, reusing the last loaded shard."""
+        """Map a record index to an AP-Net3 shard and offset, reusing the last loaded
+        shard.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:

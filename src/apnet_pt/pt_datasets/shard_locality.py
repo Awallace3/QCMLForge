@@ -38,7 +38,9 @@ def shard_ids_for_dataset(dataset, shard_size: int) -> np.ndarray:
 
 
 def _wrapped_ranges(lo: int, count: int, n: int) -> List[Tuple[int, int]]:
-    """Split a cyclic run of ``count`` indices from ``lo`` into half-open intervals modulo ``n``; nonpositive sizes give an empty list."""
+    """Split a cyclic run of ``count`` indices from ``lo`` into half-open intervals
+    modulo ``n``; nonpositive sizes give an empty list.
+    """
     if n <= 0 or count <= 0:
         return []
     ranges: List[Tuple[int, int]] = []
@@ -103,7 +105,9 @@ class ShardBlockSampler(Sampler):
         rank: int | None = None,
         drop_last: bool = False,
     ) -> None:
-        """Group dataset positions stably by shard and calculate the per-rank epoch length."""
+        """Group dataset positions stably by shard and calculate the per-rank epoch
+        length.
+        """
         self.shard_size = max(1, int(shard_size))
         self.batch_size = max(1, int(batch_size))
         self.block_shards = max(1, int(block_shards))
@@ -139,7 +143,9 @@ class ShardBlockSampler(Sampler):
             self.num_samples = self.n_items
 
     def set_epoch(self, epoch: int) -> None:
-        """Select the integer epoch used to seed the next iteration; this does not consume any indices."""
+        """Select the integer epoch used to seed the next iteration; this does not
+        consume any indices.
+        """
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
@@ -147,7 +153,9 @@ class ShardBlockSampler(Sampler):
         return self.num_samples
 
     def _rank_parts(self, shard_perm: np.ndarray) -> List[np.ndarray]:
-        """Slice permuted shards at this rank's item boundaries, wrapping into the first shards for distributed padding."""
+        """Slice permuted shards at this rank's item boundaries, wrapping into the first
+        shards for distributed padding.
+        """
         sizes = self._group_sizes[shard_perm]
         ends = np.cumsum(sizes)
         starts = ends - sizes
@@ -166,7 +174,9 @@ class ShardBlockSampler(Sampler):
         return parts
 
     def _epoch_indices(self) -> List[int]:
-        """Construct this rank's epoch order, accounting for worker blocks and the incomplete tail."""
+        """Construct this rank's epoch order, accounting for worker blocks and the
+        incomplete tail.
+        """
         if not self.n_shards:
             return []
         rng = np.random.default_rng([self.seed, self.epoch])

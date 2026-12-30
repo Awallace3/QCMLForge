@@ -16,7 +16,9 @@ def load_coeffs(
     restricted: bool
     ) -> pd.DataFrame:
 
-    """Read the bundled polynomial table indexed by method; ``restricted`` does not change the file."""
+    """Read the bundled polynomial table indexed by method; ``restricted`` does not
+    change the file.
+    """
     un = "" if restricted else "un"
     ref_path = resources.files("qcml_mcp.data").joinpath(
         f"polynomial_coefficients.pkl"
@@ -234,7 +236,9 @@ def build_inference_table(
 def predict_ie_errors_batch(
     df: pd.DataFrame,
 ) -> None:
-    """Add signed kcal/mol errors in place by level block, writing NaNs for failed blocks."""
+    """Add signed kcal/mol errors in place by level block, writing NaNs for failed
+    blocks.
+    """
     errors = []
 
     for idx in sorted(df.index.unique()):
@@ -270,6 +274,8 @@ def predict_timing(
     The substring ``aug`` selects the augmented fit, falling back to
     the method's all-data coefficients when no matching fit exists.
     """
+    # if uhf_ref and (method == "FNO-CCSD" or method == "FNO-CCSD(T)"):
+    #     raise ValueError(f"Polynomial expressions for unrestricted {method} not implemented yet")
     if method not in polynomial_expressions:
         print("No timing model is available for the requested method")
         return np.nan

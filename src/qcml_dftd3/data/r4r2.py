@@ -26,7 +26,9 @@ import torch
 def R4R2(
     dtype: torch.dtype | None = None, device: torch.device | None = None
 ) -> torch.Tensor:
-    """Return ``sqrt(0.5 * (r⁴/r²) * sqrt(Z))`` indexed by atomic number, with zero for padding."""
+    """Return ``sqrt(0.5 * (r⁴/r²) * sqrt(Z))`` indexed by atomic number, with zero for
+    padding.
+    """
 
     # Actually calculated r⁴ over r² expectation values
     # fmt: off
@@ -68,7 +70,9 @@ def R4R2(
 def R4R2_alt(
     dtype: torch.dtype | None = None, device: torch.device | None = None
 ) -> torch.Tensor:
-    """Apply the same atomic-number scaling as :func:`R4R2` to the alternative expectation table."""
+    """Apply the same atomic-number scaling as :func:`R4R2` to the alternative
+    expectation table.
+    """
 
     # Actually calculated r⁴ over r² expectation values
     # fmt: off

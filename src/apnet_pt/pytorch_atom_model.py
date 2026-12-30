@@ -1,4 +1,6 @@
-"""Incomplete dictionary-input prototype; the working AP-Net2 implementation is in ``AtomModels.ap2_atom_model``."""
+"""Incomplete dictionary-input prototype; the working AP-Net2 implementation is in
+``AtomModels.ap2_atom_model``.
+"""
 
 import os
 import torch
@@ -25,7 +27,9 @@ def get_distances(RA, RB, e_source, e_target):
     return dR, dR_xyz
 
 def get_messages(h0, h, rbf, e_source, e_target):
-    """Concatenate endpoint features, their flattened radial products and the radial features."""
+    """Concatenate endpoint features, their flattened radial products and the radial
+    features.
+    """
     nedge = e_source.shape[0]
 
     h0_source = h0[e_source]
@@ -41,9 +45,13 @@ def get_messages(h0, h, rbf, e_source, e_target):
 
 class PyTorchAtomModel(nn.Module):
 
-    """Prototype atomic network with an unfinished message reduction and no fitted readout path."""
+    """Prototype atomic network with an unfinished message reduction and no fitted
+    readout path.
+    """
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
-        """Initialize the element lookup tables and message-specific charge, dipole and quadrupole layers."""
+        """Initialize the element lookup tables and message-specific charge, dipole and
+        quadrupole layers.
+        """
         super(PyTorchAtomModel, self).__init__()
 
         self.n_message = n_message
@@ -80,7 +88,10 @@ class PyTorchAtomModel(nn.Module):
             self.qpole_readout_layers.append(nn.Linear(layer_nodes_readout[-2], 1))
 
     def forward(self, inputs):
-        """Build edge messages from a tensor dictionary; the message loop calls an unavailable reduction."""
+        """Build edge messages from a tensor dictionary; the message loop calls an
+        unavailable reduction.
+        """
+        # Unpack the inputs (assuming inputs is a dictionary as in the TensorFlow code)
         Z = inputs['Z']
         R = inputs['R']
         e_source = inputs['e_source']
@@ -118,6 +129,7 @@ class PyTorchAtomModel(nn.Module):
 
     def get_config(self):
         """Unimplemented in this prototype; returns None."""
+        # This method is specific to TensorFlow's Keras. In PyTorch, you might manually implement configuration saving/loading.
         pass
 
 if __name__ == "__main__":

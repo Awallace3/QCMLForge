@@ -81,7 +81,9 @@ Group = str | Callable[[pd.DataFrame], Sequence]
 
 
 def _monomer_names(numbers: pd.Series, charges: pd.Series) -> list[str]:
-    """Build formula-and-charge labels from element counts, ignoring atom order and connectivity."""
+    """Build formula-and-charge labels from element counts, ignoring atom order and
+    connectivity.
+    """
     names = []
     for z, charge in zip(numbers, charges):
         counts = Counter(np.asarray(z).tolist())
@@ -176,7 +178,9 @@ def by_group(group: Group) -> Splitter:
     """
 
     def splitter(df, fractions, existing, seed):
-        """Assign whole groups to test then validation, respecting existing assignments and leaving the remaining rows for training."""
+        """Assign whole groups to test then validation, respecting existing assignments
+        and leaving the remaining rows for training.
+        """
         keys, entries = group_keys(df, group), _entries(df)
         held_out = [name for name in ("test", "val") if name in fractions]
         sizes = _target_sizes(len(np.unique(entries)), fractions, held_out, not existing)
@@ -196,17 +200,23 @@ def by_group(group: Group) -> Splitter:
         n_free = {key: len(rows) for key, rows in rows_of.items()}
 
         def free_rows(key: str) -> tuple[list[int], int]:
-            """Return the group's unassigned rows and the number of distinct entries they represent."""
+            """Return the group's unassigned rows and the number of distinct entries
+            they represent.
+            """
             rows = [row for row in rows_of[key] if labels[row] == "train"]
             return rows, len(np.unique(entries[rows]))
 
         def emptied_by(rows: list[int]) -> list[str]:
-            """Identify groups that would lose all remaining candidates if these rows were selected."""
+            """Identify groups that would lose all remaining candidates if these rows
+            were selected.
+            """
             taken = Counter(key for row in rows for key in keys[row] if key in n_free)
             return [key for key, count in taken.items() if n_free[key] == count]
 
         def take(rows: list[int], name: str) -> None:
-            """Label the selected rows and decrement the remaining counts of every group they touch."""
+            """Label the selected rows and decrement the remaining counts of every group
+            they touch.
+            """
             labels[rows] = name
             for row in rows:
                 for key in keys[row]:
@@ -307,7 +317,9 @@ def _describe(parts: Splits) -> str:
 
 
 def _warn_if_far(parts: Splits, fractions: dict[str, float]) -> None:
-    """Warn when an observed entry share differs from the requested fraction by more than five percentage points."""
+    """Warn when an observed entry share differs from the requested fraction by more
+    than five percentage points.
+    """
     counts = {name: _count_entries(part) for name, part in parts.items()}
     total = sum(counts.values())
     far = [
@@ -483,7 +495,9 @@ def split_like(df: pd.DataFrame, existing: Splits, group: Group) -> Splits:
 
 
 def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
-    """Drop known entries after checking row counts and shared identity columns for conflicts."""
+    """Drop known entries after checking row counts and shared identity columns for
+    conflicts.
+    """
     named = [part for part in old.values() if "entry_name" in part]
     if "entry_name" not in new or not named:
         return new.reset_index(drop=True)
@@ -519,7 +533,9 @@ def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
 
 
 def _same(a, b) -> bool:
-    """Compare strings exactly and same-shaped numeric arrays exactly or within NumPy tolerance."""
+    """Compare strings exactly and same-shaped numeric arrays exactly or within NumPy
+    tolerance.
+    """
     if isinstance(a, str) or isinstance(b, str):
         return a == b
     a, b = np.asarray(a), np.asarray(b)

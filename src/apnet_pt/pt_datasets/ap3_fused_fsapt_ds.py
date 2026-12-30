@@ -119,7 +119,9 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap3_fused_fsapt_collate_update(batch):
-    """Stack F-SAPT targets and retain fragment indices alongside the two atomic graph batches."""
+    """Stack F-SAPT targets and retain fragment indices alongside the two atomic graph
+    batches.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -734,7 +736,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use split stores for a split-file spec or explicit train/test molecule collections."""
+        """Use split stores for a split-file spec or explicit train/test molecule
+        collections.
+        """
         return fsapt_spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -922,7 +926,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         )
 
     def _init_lmdb(self):
-        """Open the graph store and recover the stored length and processing cursor from metadata."""
+        """Open the graph store and recover the stored length and processing cursor from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1008,7 +1014,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select F-SAPT train/test pickles by numeric spec or local QCArchive files by split."""
+        """Select F-SAPT train/test pickles by numeric spec or local QCArchive files by
+        split.
+        """
         if self.spec_type == 5:
             return [
                 "fsapt_train_data.pkl",
@@ -1034,7 +1042,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """Return a store name for positive metadata length, or a placeholder to request processing."""
+        """Return a store name for positive metadata length, or a placeholder to request
+        processing.
+        """
         if self.force_reprocess:
             return ["file"]
 
@@ -1094,7 +1104,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         )
 
     def _process_dimer_batch(self, batch_data_list):
-        """Attach classical electrostatic and induction predictions to the input graphs on CPU."""
+        """Attach classical electrostatic and induction predictions to the input graphs
+        on CPU.
+        """
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_fsapt_collate_update(batch_data_list)
@@ -1148,7 +1160,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 data.E_classical_ind = E_ind_dimer[j].cpu()
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Commit pickled graphs and the raw input cursor together, keeping the cursor distinct from the retained record count."""
+        """Commit pickled graphs and the raw input cursor together, keeping the cursor
+        distinct from the retained record count.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -1354,7 +1368,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         print(f"Processing complete. Total time: {time() - t1:.2f}s")
 
     def len(self):
-        """Read the stored length once from LMDB metadata, returning zero if unavailable."""
+        """Read the stored length once from LMDB metadata, returning zero if
+        unavailable.
+        """
         if self._length is not None:
             return self._length
 
@@ -1374,7 +1390,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Reopen the environment and clear the record cache when the loader worker ID changes."""
+        """Reopen the environment and clear the record cache when the loader worker ID
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -1429,7 +1447,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return data
 
     def prefetch(self, indices):
-        """Populate the bounded graph cache in one read transaction, skipping absent keys."""
+        """Populate the bounded graph cache in one read transaction, skipping absent
+        keys.
+        """
         import pickle
 
         if self.lmdb_env is None:

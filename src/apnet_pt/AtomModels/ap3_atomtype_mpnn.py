@@ -44,7 +44,9 @@ class NoisyConstantEmbedding(nn.Embedding):
     3 and standard deviation 0.01.
     """
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
-        """Add Gaussian noise to a scalar mean or a list with one value or one value per embedding row."""
+        """Add Gaussian noise to a scalar mean or a list with one value or one value per
+        embedding row.
+        """
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
             if isinstance(mean, (list, tuple)):
@@ -67,7 +69,9 @@ class NoisyConstantEmbedding(nn.Embedding):
 
 
 class AtomTypeParamMPNN(nn.Module):
-    """Refine element-specific parameter guesses using separate message updates for each property."""
+    """Refine element-specific parameter guesses using separate message updates for each
+    property.
+    """
     def __init__(
         self,
         n_message=3,
@@ -79,7 +83,9 @@ class AtomTypeParamMPNN(nn.Module):
         param_start_std=0.01,
         n_params=1,
     ):
-        """Create separate element embeddings, initial guesses and message readouts for each of ``n_params`` channels."""
+        """Create separate element embeddings, initial guesses and message readouts for
+        each of ``n_params`` channels.
+        """
         super().__init__()
         self.n_message = n_message
         self.n_neuron = n_neuron
@@ -161,14 +167,18 @@ class AtomTypeParamMPNN(nn.Module):
                 )
 
     def set_weights_excluding_guess(self, value=0.01):
-        """Fill every state tensor whose name lacks ``guess_layer`` with ``value`` (default 0.01), in place."""
+        """Fill every state tensor whose name lacks ``guess_layer`` with ``value``
+        (default 0.01), in place.
+        """
         with torch.no_grad():
             for name, param in self.state_dict().items():
                 if "guess_layer" not in name:
                     param.fill_(value)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
-        """Combine initial and current endpoint embeddings, radial outer products and basis channels for each edge."""
+        """Combine initial and current endpoint embeddings, radial outer products and
+        basis channels for each edge.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -189,7 +199,9 @@ class AtomTypeParamMPNN(nn.Module):
         return m_ij
 
     def _make_layers(self, layer_nodes, activations):
-        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -292,7 +304,9 @@ class AtomTypeParamModel:
         model_save_path=None,
         monomer_eval_type="hirshfeld_volume_ratio__valence_width",
     ):
-        """Initialize the parameter network or restore its state from ``pre_trained_model_path`` and configure the data source separately."""
+        """Initialize the parameter network or restore its state from
+        ``pre_trained_model_path`` and configure the data source separately.
+        """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -358,7 +372,9 @@ class AtomTypeParamModel:
         return
 
     def set_pretrained_model(self, model_path):
-        """Load a local checkpoint into the current parameter network in place and return None."""
+        """Load a local checkpoint into the current parameter network in place and
+        return None.
+        """
         checkpoint = torch.load(model_path)
         if "_orig_mod" not in list(self.model.state_dict().keys())[0]:
             model_state_dict = {
@@ -371,7 +387,9 @@ class AtomTypeParamModel:
         return
 
     def compile_model(self):
-        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -442,7 +460,9 @@ class AtomTypeParamModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
-        """Return summed loss followed by signed residual tensors for volume ratio and valence width, in that order."""
+        """Return summed loss followed by signed residual tensors for volume ratio and
+        valence width, in that order.
+        """
         hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -484,7 +504,9 @@ class AtomTypeParamModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """Print train and evaluation errors before optimization and return the evaluation loss."""
+        """Print train and evaluation errors before optimization and return the
+        evaluation loss.
+        """
         t1 = time.time()
         with torch.no_grad():
             (
@@ -525,7 +547,9 @@ class AtomTypeParamModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """Update the model and return summed batch loss followed by local MAEs for volume ratio and valence width."""
+        """Update the model and return summed batch loss followed by local MAEs for
+        volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -563,7 +587,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """Apply optimizer steps on this rank and return reduced loss and global MAEs for volume ratio and valence width."""
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs
+        for volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -615,7 +641,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
-        """Evaluate without updates and return local loss and MAEs for volume ratio and valence width."""
+        """Evaluate without updates and return local loss and MAEs for volume ratio and
+        valence width.
+        """
         self.model.eval()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -651,7 +679,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """Combine evaluation losses and absolute errors across ranks for volume ratio and valence width."""
+        """Combine evaluation losses and absolute errors across ranks for volume ratio
+        and valence width.
+        """
         self.model.eval()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -716,7 +746,10 @@ class AtomTypeParamModel:
         pin_memory,
         num_workers,
     ):
-        """Run the distributed Adam loop on one rank, fitting volume ratio and valence width."""
+        """Run the distributed Adam loop on one rank, fitting volume ratio and valence
+        width.
+        """
+        # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -1215,7 +1248,9 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """Unpack a six-output graph model into three multipoles, volume ratios, valence widths and hidden states."""
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence
+        widths and hidden states.
+        """
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )

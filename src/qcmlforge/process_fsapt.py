@@ -10,7 +10,9 @@ from glob import glob
 
 
 def gather_input_qcel_molecule(input_file_path: str) -> qcel.models.Molecule:
-    """Parse the first literal ``mol{...}`` block in a Psi4 input file as a QCElemental molecule."""
+    """Parse the first literal ``mol{...}`` block in a Psi4 input file as a QCElemental
+    molecule.
+    """
     with open(input_file_path, "r") as f:
         input_data = f.read()
     # split out mol definition until end of {} block
@@ -28,7 +30,9 @@ def gather_fsapt_data(dirname: str) -> pd.DataFrame:
 
 
 def fsapt_data(base_dir: str) -> pd.DataFrame:
-    """Read ``fsapt/`` and repeat the molecule from ``input_file.in`` for each result row."""
+    """Read ``fsapt/`` and repeat the molecule from ``input_file.in`` for each result
+    row.
+    """
     df = gather_fsapt_data(f"{base_dir}/fsapt")
     mol = gather_input_qcel_molecule(f"{base_dir}/input_file.in")
     df["qcel_molecule"] = [mol for i in range(len(df))]
@@ -36,7 +40,9 @@ def fsapt_data(base_dir: str) -> pd.DataFrame:
 
 
 def main():
-    """Process only the first ``pbd_dir`` match and write combined induction labels to ``fsapt_data.pkl``."""
+    """Process only the first ``pbd_dir`` match and write combined induction labels to
+    ``fsapt_data.pkl``.
+    """
     frames = []
     for d in glob("./pbd_dir/*"):
         print(f"Processing directory: {d}")

@@ -67,7 +67,9 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
     """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
-        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each base rate."""
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each
+        base rate.
+        """
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -83,7 +85,9 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
-    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr /
+    initial_lr``.
+    """
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
@@ -111,7 +115,9 @@ def compute_component_mse_loss(preds, labels, loss_fn=None, include_total_mse=Fa
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
     """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
-        """Store the decay coefficient and initialize scheduler state from ``last_epoch``."""
+        """Store the decay coefficient and initialize scheduler state from
+        ``last_epoch``.
+        """
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
@@ -138,6 +144,7 @@ class Envelope(nn.Module):
 
     def forward(self, inputs):
         """Evaluate at positive scaled distances, returning zero at and beyond one."""
+        # Envelope function divided by r
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -152,7 +159,9 @@ class DistanceLayer(nn.Module):
     """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
-        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -170,6 +179,7 @@ class DistanceLayer(nn.Module):
         Distances must be positive and in the same units as ``r_cut``.
         An edge vector of length E gives shape ``(E, num_radial)``.
         """
+        # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -192,7 +202,10 @@ class APNet2_MPNN(nn.Module):
         elst_include_uQ_QQ=False,
         parameter_initialization="pytorch",
     ):
-        """Configure the radial layers, directional readouts and multipole convention for AP-Net2; cutoffs are in ångströms."""
+        """Configure the radial layers, directional readouts and multipole convention
+        for AP-Net2; cutoffs are in ångströms.
+        """
+        # super().__init__(aggr="add")
         super().__init__()
         # self.atom_model = atom_model
 
@@ -265,7 +278,9 @@ class APNet2_MPNN(nn.Module):
             self.apply(initialize_tensorflow_defaults)
 
     def get_config(self) -> dict:
-        """Return network dimensions, cutoffs, electrostatic settings and initialization mode."""
+        """Return network dimensions, cutoffs, electrostatic settings and initialization
+        mode.
+        """
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -279,7 +294,9 @@ class APNet2_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Describe shared monomer updates, component outputs and initialized parameter counts."""
+        """Describe shared monomer updates, component outputs and initialized parameter
+        counts.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -300,7 +317,9 @@ class APNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
-        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim.
         layers.append(
@@ -928,7 +947,9 @@ class APNet2Model:
         if not ignore_database_null and self.dataset is None and not ds_split_db:
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one AP-Net2 dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one AP-Net2 dataset, overriding the configured reprocessing flag
+                when ``fp`` is supplied.
+                """
                 return apnet2_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -961,7 +982,9 @@ class APNet2Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the AP-Net2 training and test datasets in that order, applying ``fp`` to both."""
+                """Return the AP-Net2 training and test datasets in that order, applying
+                ``fp`` to both.
+                """
                 return [
                     apnet2_module_dataset(
                         root=ds_root,
@@ -1020,7 +1043,9 @@ class APNet2Model:
         return
 
     def get_model_info(self):
-        """Describe the atom and pair networks, counting the twice-used atom model only once."""
+        """Describe the atom and pair networks, counting the twice-used atom model only
+        once.
+        """
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         atom_info = get_model_info(self.atom_model)
@@ -1040,7 +1065,9 @@ class APNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
-        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding predictions."""
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1057,7 +1084,9 @@ class APNet2Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """Materialize lazy layers on an example batch and fill the pair network parameters."""
+        """Materialize lazy layers on an example batch and fill the pair network
+        parameters.
+        """
         batch = self.example_input()
         batch.to(self.device)
         self.model(**batch)
@@ -1226,7 +1255,9 @@ class APNet2Model:
         embed_atom_model: bool = True,
         metadata: dict = None,
     ) -> None:
-        """Write a v2 pair checkpoint with optional metadata, embedding atom weights by default."""
+        """Write a v2 pair checkpoint with optional metadata, embedding atom weights by
+        default.
+        """
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,
@@ -1238,7 +1269,9 @@ class APNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
-        """Unpack both monomers, their multipoles and the four edge sets into the pair network."""
+        """Unpack both monomers, their multipoles and the four edge sets into the pair
+        network.
+        """
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -1273,7 +1306,9 @@ class APNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         for i in range(0, len(mol_data), batch_size):
             batch_mol_data = mol_data[i : i + batch_size]
@@ -1422,7 +1457,9 @@ class APNet2Model:
         E_elst_sr,
         E_elst_lr,
     ):
-        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix per dimer."""
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix
+        per dimer.
+        """
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1823,7 +1860,9 @@ class APNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if
+        ``mol`` is omitted.
+        """
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -1868,7 +1907,9 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
-        """Optimize a local epoch and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics,
+        exchange, induction and dispersion order.
+        """
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1905,7 +1946,9 @@ units angstrom
     def __evaluate_batches_single_proc(
         self, dataloader, loss_fn, rank_device, include_total_mse=False
     ):
-        """Evaluate without optimizer steps and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Evaluate without optimizer steps and return loss followed by total,
+        electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1933,7 +1976,9 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Optimize against total-energy labels and return epoch loss and total MAE, without component metrics."""
+        """Optimize against total-energy labels and return epoch loss and total MAE,
+        without component metrics.
+        """
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1998,7 +2043,9 @@ units angstrom
         scheduler,
         include_total_mse=False,
     ):
-        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -2053,7 +2100,9 @@ units angstrom
     def __evaluate_batches(
         self, rank, dataloader, loss_fn, rank_device, include_total_mse=False
     ):
-        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -2115,7 +2164,9 @@ units angstrom
         adam_eps=1e-8,
         checkpoint_metric="component_mse",
     ):
-        """Train one distributed rank on component labels and select checkpoints on rank zero."""
+        """Train one distributed rank on component labels and select checkpoints on rank
+        zero.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2308,7 +2359,10 @@ units angstrom
         checkpoint_metric="component_mse",
         random_seed=42,
     ):
-        """Run Adam on one device, retaining the best validation model after the final epoch."""
+        """Run Adam on one device, retaining the best validation model after the final
+        epoch.
+        """
+        # (1) Compile Model
         rank_device = self.device
         # self.model.to(rank_device)
         batch = self.example_input()

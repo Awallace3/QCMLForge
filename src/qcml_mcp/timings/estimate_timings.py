@@ -92,7 +92,9 @@ def predict_timing(method, input_values):
 
     # Evaluate the polynomial combination
     def evaluate_polynomial_combination(coeffs_list, X_values, degrees, operators):
-        """Evaluate coefficients in ascending powers, then combine variable polynomials from left to right in log-time space."""
+        """Evaluate coefficients in ascending powers, then combine variable polynomials
+        from left to right in log-time space.
+        """
         prediction = 0.0
 
         for i, (X_val, degree, poly_coeffs) in enumerate(
@@ -233,7 +235,9 @@ def main():
     # example_usage()
     # return
 
-    """Print example monomer and dimer timing estimates using the built-in water geometries."""
+    """Print example monomer and dimer timing estimates using the built-in water
+    geometries.
+    """
     monA = qcel.models.Molecule.from_data("""
     0 1
     O 0.000000 0.000000  0.000000

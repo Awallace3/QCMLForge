@@ -20,7 +20,9 @@ CHECKPOINT_VERSION = 2
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:
-    """Return ``model.module`` if present, otherwise the original model; unwrap only one level."""
+    """Return ``model.module`` if present, otherwise the original model; unwrap only one
+    level.
+    """
     if hasattr(model, "module"):
         return model.module
     return model
@@ -29,7 +31,9 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 def strip_prefix_from_state_dict(
     state_dict: dict[str, Any], prefix: str = "_orig_mod."
 ) -> dict[str, Any]:
-    """Copy a state mapping, removing one leading occurrence of the prefix from each matching key."""
+    """Copy a state mapping, removing one leading occurrence of the prefix from each
+    matching key.
+    """
     new_state_dict = {}
     for key, value in state_dict.items():
         if key.startswith(prefix):
@@ -137,7 +141,9 @@ def create_submodel_checkpoint(
 
 
 def save_checkpoint(checkpoint: dict[str, Any], path: str) -> None:
-    """Serialize the supplied mapping to ``path`` with ``torch.save`` without validating it."""
+    """Serialize the supplied mapping to ``path`` with ``torch.save`` without validating
+    it.
+    """
     torch.save(checkpoint, path)
 
 
@@ -241,7 +247,9 @@ def warn_submodel_override(
     embedded_type: str | None = None,
     external_path: str | None = None,
 ) -> None:
-    """Issue a UserWarning that the embedded child takes precedence over the external path."""
+    """Issue a UserWarning that the embedded child takes precedence over the external
+    path.
+    """
     msg = f"Checkpoint contains embedded '{submodel_name}' (type: {embedded_type}). "
     if external_path:
         msg += f"Ignoring externally provided path: {external_path}. "

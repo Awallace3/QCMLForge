@@ -74,7 +74,9 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
     """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
-        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each base rate."""
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each
+        base rate.
+        """
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -90,7 +92,9 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
-    """Return a multiplicative exponential schedule factor with a floor of ``min_lr / initial_lr``."""
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr /
+    initial_lr``.
+    """
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
@@ -98,7 +102,9 @@ def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
     """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
-        """Store the decay coefficient and initialize scheduler state from ``last_epoch``."""
+        """Store the decay coefficient and initialize scheduler state from
+        ``last_epoch``.
+        """
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
@@ -125,6 +131,7 @@ class Envelope(nn.Module):
 
     def forward(self, inputs):
         """Evaluate at positive scaled distances, returning zero at and beyond one."""
+        # Envelope function divided by r
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -139,7 +146,9 @@ class DistanceLayer(nn.Module):
     """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
-        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -157,6 +166,7 @@ class DistanceLayer(nn.Module):
         Distances must be positive and in the same units as ``r_cut``.
         An edge vector of length E gives shape ``(E, num_radial)``.
         """
+        # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
         d_cutoff = self.envelope(d_scaled)
@@ -164,7 +174,9 @@ class DistanceLayer(nn.Module):
 
 
 class APNet3_AtomType_MPNN(nn.Module):
-    """Read atom-type properties from fused monomer graphs and form directional interaction features."""
+    """Read atom-type properties from fused monomer graphs and form directional
+    interaction features.
+    """
     def __init__(
         self,
         dimer_prop_model: DimerProp,
@@ -180,7 +192,9 @@ class APNet3_AtomType_MPNN(nn.Module):
         freeze_dimer_prop_model=True,
     ):
         # super().__init__(aggr="add")
-        """Combine the dimer property model with directional energy readouts and optionally expose hidden features."""
+        """Combine the dimer property model with directional energy readouts and
+        optionally expose hidden features.
+        """
         super().__init__()
         self.dimer_prop_model = dimer_prop_model
         self.n_message = n_message
@@ -261,7 +275,9 @@ class APNet3_AtomType_MPNN(nn.Module):
             )
 
     def _make_layers(self, layer_nodes, activations):
-        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -273,7 +289,9 @@ class APNet3_AtomType_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """Return architecture dimensions, ångström cutoffs and flags controlling atomic features and classical evaluation."""
+        """Return architecture dimensions, ångström cutoffs and flags controlling atomic
+        features and classical evaluation.
+        """
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -287,7 +305,9 @@ class APNet3_AtomType_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Describe the learned short-range readout and its trainable and total parameter counts."""
+        """Describe the learned short-range readout and its trainable and total
+        parameter counts.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -409,7 +429,9 @@ class APNet3_AtomType_MPNN(nn.Module):
 
     # @torch.compile
     def readouts(self, H):
-        """Concatenate electrostatics, exchange, induction and dispersion predictions columnwise."""
+        """Concatenate electrostatics, exchange, induction and dispersion predictions
+        columnwise.
+        """
         return torch.cat(
             [
                 self.readout_layer_elst(H),
@@ -872,7 +894,9 @@ class APNet3_AtomType_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one AP-Net3 fused dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one AP-Net3 fused dataset, overriding the configured
+                reprocessing flag when ``fp`` is supplied.
+                """
                 if use_precomputed_classical:
                     return self.dataset_class(
                         root=ds_root,
@@ -929,7 +953,9 @@ class APNet3_AtomType_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the AP-Net3 fused training and selection datasets in that order, applying ``fp`` to both."""
+                """Return the AP-Net3 fused training and selection datasets in that
+                order, applying ``fp`` to both.
+                """
                 if use_precomputed_classical or ds_type == "fsapt_energies":
                     return [
                         self.dataset_class(
@@ -1036,11 +1062,15 @@ class APNet3_AtomType_Model:
         return
 
     def get_model_info(self):
-        """Summarize shared atomic calls, classical terms and the learned dimer correction as a ModelInfo tree."""
+        """Summarize shared atomic calls, classical terms and the learned dimer
+        correction as a ModelInfo tree.
+        """
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         def _mark_dual_monomer_calls(info):
-            """Annotate the shared model as called twice without duplicating its parameter count."""
+            """Annotate the shared model as called twice without duplicating its
+            parameter count.
+            """
             info.n_calls = 2
             info.call_note = (
                 "run separately for monomer A and monomer B (shared weights)"
@@ -1048,7 +1078,9 @@ class APNet3_AtomType_Model:
             return info
 
         def _subtract_counts(info, child_info):
-            """Deduct child parameters from both parent counts in place, clamping each count at zero."""
+            """Deduct child parameters from both parent counts in place, clamping each
+            count at zero.
+            """
             info.n_params = max(0, info.n_params - child_info.n_params)
             info.n_params_total = max(
                 0, info.n_params_total - child_info.n_params_total
@@ -1117,7 +1149,9 @@ class APNet3_AtomType_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
-        """Run stored batches through the network in evaluation mode without collecting predictions."""
+        """Run stored batches through the network in evaluation mode without collecting
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1125,7 +1159,9 @@ class APNet3_AtomType_Model:
         return
 
     def compile_model(self):
-        """Move the model to the harness device and compile it with dynamic shapes enabled."""
+        """Move the model to the harness device and compile it with dynamic shapes
+        enabled.
+        """
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1135,7 +1171,9 @@ class APNet3_AtomType_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """Run an example to initialize lazy layers, then fill model parameters in place."""
+        """Run an example to initialize lazy layers, then fill model parameters in
+        place.
+        """
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -1173,7 +1211,9 @@ class APNet3_AtomType_Model:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """Collect pair weights and metadata, embedding the classical property model if it exposes a state dictionary."""
+        """Collect pair weights and metadata, embedding the classical property model if
+        it exposes a state dictionary.
+        """
         # Get model on CPU for saving
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
@@ -1218,7 +1258,9 @@ class APNet3_AtomType_Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """Write the harness checkpoint with optional metadata and print the destination path."""
+        """Write the harness checkpoint with optional metadata and print the destination
+        path.
+        """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
@@ -1274,7 +1316,9 @@ class APNet3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         dimer_batch = ap3_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -1427,7 +1471,9 @@ class APNet3_AtomType_Model:
         E_elst_mtp,
         E_ind_mtp,
     ):
-        """Split classical contributions into lists of electrostatic and induction matrices indexed by A then B."""
+        """Split classical contributions into lists of electrostatic and induction
+        matrices indexed by A then B.
+        """
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1628,7 +1674,9 @@ class APNet3_AtomType_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Build a single-dimer input with cutoffs in ångströms, using two waters if ``mol`` is omitted."""
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if
+        ``mol`` is omitted.
+        """
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -1667,7 +1715,9 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Optimize a local epoch and return loss and MAEs in total, electrostatics, exchange, induction and dispersion order."""
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics,
+        exchange, induction and dispersion order.
+        """
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1706,7 +1756,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
-        """Evaluate without optimizer steps and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Evaluate without optimizer steps and return loss followed by total,
+        electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1801,7 +1853,9 @@ units angstrom
     def __train_batches_fsapt_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Update weights and return loss and fragment MAEs for the total and four SAPT components."""
+        """Update weights and return loss and fragment MAEs for the total and four SAPT
+        components.
+        """
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1826,7 +1880,9 @@ units angstrom
         return (total_loss, *fragment_maes(torch.cat(comp_errors_t, dim=0)))
 
     def __evaluate_batches_fsapt_single_proc(self, dataloader, loss_fn, rank_device):
-        """Evaluate without optimizer steps and return loss and fragment MAEs for the total and four SAPT components."""
+        """Evaluate without optimizer steps and return loss and fragment MAEs for the
+        total and four SAPT components.
+        """
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1852,7 +1908,9 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1912,7 +1970,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
-        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs."""
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -2497,7 +2557,9 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """Enable gradients only for readouts in top-level elst, exch, indu and disp blocks."""
+        """Enable gradients only for readouts in top-level elst, exch, indu and disp
+        blocks.
+        """
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
             if "readout" in name and term[-4:] in ["elst", "exch", "indu", "disp"]:
@@ -2507,7 +2569,9 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """Enable gradients on every model parameter, including previously frozen submodules."""
+        """Enable gradients on every model parameter, including previously frozen
+        submodules.
+        """
         for name, param in self.model.named_parameters():
             param.requires_grad = True
         return

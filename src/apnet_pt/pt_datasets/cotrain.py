@@ -94,7 +94,9 @@ def _digest(path: Path) -> str:
 def _read_arrays(
     root: Path, manifest: dict, schema: dict, verify: bool
 ) -> dict[str, np.ndarray]:
-    """Load arrays with required shapes and dtype kinds, optionally verifying byte counts and SHA-256 digests."""
+    """Load arrays with required shapes and dtype kinds, optionally verifying byte
+    counts and SHA-256 digests.
+    """
     arrays = {}
     for name, (shape, kinds) in schema.items():
         path = root / f"{name}.npy"
@@ -113,7 +115,9 @@ def _read_arrays(
 
 
 class _Split:
-    """Shared manifest reader, row packer and continuous-coordinate graph builder for the two training stores."""
+    """Shared manifest reader, row packer and continuous-coordinate graph builder for
+    the two training stores.
+    """
 
     def _load(
         self,
@@ -127,7 +131,9 @@ class _Split:
         limit,
         forces=False,
     ) -> tuple[dict, dict]:
-        """Validate the split manifest and atom offsets, then expose the requested prefix of rows and atoms."""
+        """Validate the split manifest and atom offsets, then expose the requested
+        prefix of rows and atoms.
+        """
         self.root = Path(root) / split
         self.split = split
         path = self.root / "manifest.json"
@@ -178,7 +184,9 @@ class _Split:
         return self.n
 
     def _ids(self, ids, *, allow_empty=False) -> np.ndarray:
-        """Validate one-dimensional row indices and convert them to int64, allowing empty input only on request."""
+        """Validate one-dimensional row indices and convert them to int64, allowing
+        empty input only on request.
+        """
         ids = np.asarray(ids)
         if ids.ndim != 1 or (not ids.size and not allow_empty):
             raise ValueError("expected a nonempty vector of row indices")
@@ -191,7 +199,9 @@ class _Split:
     def _pack(
         self, ids, max_atoms, max_pairs, count, bucketed, rng, size_jitter, shuffle
     ):
-        """Greedily pack rows under record, atom and pair budgets; an oversized row forms a singleton batch."""
+        """Greedily pack rows under record, atom and pair budgets; an oversized row
+        forms a singleton batch.
+        """
         if min(max_atoms, max_pairs, count) <= 0 or not 0 <= size_jitter < 1:
             raise ValueError("expected positive budgets and jitter in [0, 1)")
         ids = self._ids(ids, allow_empty=True)
@@ -224,7 +234,9 @@ class _Split:
         return batches
 
     def _graph(self, ids, charges, r_cut):
-        """Return the CPU graph and source atom indices, with float64 coordinates and edges in both directions below the cutoff."""
+        """Return the CPU graph and source atom indices, with float64 coordinates and
+        edges in both directions below the cutoff.
+        """
         if not math.isfinite(r_cut) or r_cut <= 0:
             raise ValueError("r_cut must be finite and positive")
         counts = torch.from_numpy(self._sizes[ids])
@@ -256,7 +268,9 @@ class _Split:
 
 
 class MinimalDimerStore(_Split):
-    """Read two-fragment structures and targets from a split manifest and construct dimer and monomer layouts on demand."""
+    """Read two-fragment structures and targets from a split manifest and construct
+    dimer and monomer layouts on demand.
+    """
 
     def __init__(
         self,
@@ -267,7 +281,9 @@ class MinimalDimerStore(_Split):
         expect_manifest_sha256: str | None = None,
         limit: int | None = None,
     ) -> None:
-        """Open a dimer split with manifest checks and expose charges and targets as float64 arrays."""
+        """Open a dimer split with manifest checks and expose charges and targets as
+        float64 arrays.
+        """
         _, rows = self._load(
             root,
             split,
@@ -292,7 +308,9 @@ class MinimalDimerStore(_Split):
         size_jitter: float = 0.15,
         shuffle_batches: bool = True,
     ) -> list[np.ndarray]:
-        """Pack row indices under atom, unordered-pair and dimer budgets, preserving input order unless bucketing is enabled."""
+        """Pack row indices under atom, unordered-pair and dimer budgets, preserving
+        input order unless bucketing is enabled.
+        """
         return self._pack(
             ids,
             max_atoms,
@@ -335,7 +353,9 @@ class MinimalDimerStore(_Split):
 
 
 class CompactTEStore(_Split):
-    """Read total energies, forces and dipoles with group-specific atomic reference energies for joint training."""
+    """Read total energies, forces and dipoles with group-specific atomic reference
+    energies for joint training.
+    """
 
     def __init__(
         self,
@@ -348,7 +368,9 @@ class CompactTEStore(_Split):
         expect_manifest_sha256: str | None = None,
         limit: int | None = None,
     ) -> None:
-        """Map the split's local group labels to global indices and build a float64 table of element reference energies."""
+        """Map the split's local group labels to global indices and build a float64
+        table of element reference energies.
+        """
         manifest, rows = self._load(
             root,
             split,
@@ -408,7 +430,9 @@ class CompactTEStore(_Split):
         size_jitter: float = 0.15,
         shuffle_batches: bool = True,
     ) -> list[np.ndarray]:
-        """Pack total-energy rows by size within atom, unordered-pair and structure budgets, bucketing by default."""
+        """Pack total-energy rows by size within atom, unordered-pair and structure
+        budgets, bucketing by default.
+        """
         return self._pack(
             ids,
             max_atoms,

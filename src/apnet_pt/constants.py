@@ -1,4 +1,6 @@
-"""Unit conversions, element identifiers and atomic polarizability lookups used by AP-Net."""
+"""Unit conversions, element identifiers and atomic polarizability lookups used by
+AP-Net.
+"""
 
 import qcelemental as qcel
 import pandas as pd

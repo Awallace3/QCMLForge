@@ -62,7 +62,9 @@ COMPONENT_COLUMNS = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]
 
 
 def _complete_records(ds, specification_name, n_fragments, entry_names):
-    """Yield complete records without ghost atoms, reporting skipped fragment counts and ghost centers."""
+    """Yield complete records without ghost atoms, reporting skipped fragment counts and
+    ghost centers.
+    """
     if specification_name not in ds.specification_names:
         raise ValueError(
             f"{ds.name!r} has no specification {specification_name!r}; "
@@ -86,12 +88,16 @@ def _complete_records(ds, specification_name, n_fragments, entry_names):
 
 
 def _table(rows: list[dict]) -> pd.DataFrame:
-    """Build an entry-name-sorted table, preserving fragment row order within each entry."""
+    """Build an entry-name-sorted table, preserving fragment row order within each
+    entry.
+    """
     return pd.DataFrame(sorted(rows, key=lambda row: row["entry_name"]))
 
 
 def _monomers(molecule) -> dict:
-    """Split coordinates in ångströms, int64 atomic numbers and rounded total charges by fragment."""
+    """Split coordinates in ångströms, int64 atomic numbers and rounded total charges by
+    fragment.
+    """
     geometry = np.asarray(molecule.geometry).reshape(-1, 3) * BOHR_TO_ANGSTROM
     numbers = np.asarray(molecule.atomic_numbers, dtype=np.int64)
     row = {}
@@ -306,7 +312,9 @@ def functional_group_fragments(molecule) -> dict:
 
 
 def _connected(start: int, bonded: dict, without: int | None = None) -> set:
-    """Find reachable atoms, optionally omitting one outgoing edge from the starting atom."""
+    """Find reachable atoms, optionally omitting one outgoing edge from the starting
+    atom.
+    """
     seen, stack = {start}, [start]
     while stack:
         atom = stack.pop()
@@ -464,7 +472,9 @@ def _sums_to_sapt(total, properties: dict) -> bool:
 def split_by_entry(
     df: pd.DataFrame, test_fraction: float = 0.1, seed: int = 42
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Return train and test frames grouped by entry name, targeting 10% test by default."""
+    """Return train and test frames grouped by entry name, targeting 10% test by
+    default.
+    """
     parts = splits.split(
         df, "entry", {"train": 1 - test_fraction, "test": test_fraction}, seed
     )
@@ -486,7 +496,9 @@ def _check_not_open(caches: list[Path]) -> None:
 
 
 def _write(frames, names, processed, root) -> list[Path]:
-    """Stage nonempty frames in raw, replace their pickles and delete matching processed caches."""
+    """Stage nonempty frames in raw, replace their pickles and delete matching processed
+    caches.
+    """
     # Do every check first, so a rejected write leaves the old files alone.
     for frame, name in zip(frames, names):
         if frame.empty:
@@ -541,7 +553,9 @@ def _split_path(root: str | Path, kind: str, split: str) -> Path:
 
 
 def read_split(root: str | Path, kind: str = "dimers") -> splits.Splits:
-    """Load existing split pickles into a name-to-frame mapping or raise FileNotFoundError if none exist."""
+    """Load existing split pickles into a name-to-frame mapping or raise
+    FileNotFoundError if none exist.
+    """
     paths = {name: _split_path(root, kind, name) for name in splits.SPLITS}
     parts = {name: pd.read_pickle(p) for name, p in paths.items() if p.exists()}
     if not parts:
@@ -577,7 +591,9 @@ def write_dimers(
     root: str | Path,
     val: pd.DataFrame | None = None,
 ) -> list[Path]:
-    """Write nonempty SAPT splits, remove matching fused AP-Net2/3 caches and return the raw paths."""
+    """Write nonempty SAPT splits, remove matching fused AP-Net2/3 caches and return the
+    raw paths.
+    """
     # "lmdb_ap3_fused*_spec_qca" would also match the F-SAPT caches.
     ap3_lmdb = [
         f"lmdb_ap3_fused{split}_spec_qca" for split in ("", "_train", "_val", "_test")
@@ -613,7 +629,9 @@ def write_fsapt_fragments(
 def _write_store(
     folder: Path, format_name: str, arrays: dict[str, np.ndarray], **extra
 ) -> Path:
-    """Replace NumPy arrays and publish their sizes and SHA-256 digests in the manifest last."""
+    """Replace NumPy arrays and publish their sizes and SHA-256 digests in the manifest
+    last.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     manifest_path = folder / "manifest.json"
     manifest_path.unlink(missing_ok=True)
@@ -642,7 +660,9 @@ def _write_store(
 
 
 def _cotrain_parts(train, test, val, root) -> dict[str, pd.DataFrame]:
-    """Validate nonempty train and test frames and prevent dropping an existing validation split."""
+    """Validate nonempty train and test frames and prevent dropping an existing
+    validation split.
+    """
     parts = {"train": train, "test": test}
     if val is not None:
         parts["val"] = val

@@ -58,7 +58,9 @@ def unsorted_segment_sum_2d(data, segment_ids, num_segments):
 
 
 def unsorted_segment_sum_3d(data, segment_ids, num_segments):
-    """Sum ``(N, D, F)`` edge features into ``(num_segments, D, F)`` by first-axis index."""
+    """Sum ``(N, D, F)`` edge features into ``(num_segments, D, F)`` by first-axis
+    index.
+    """
     N, D, F = data.size()
     result = torch.zeros((num_segments, D, F), dtype=data.dtype, device=data.device)
     segment_ids = segment_ids.unsqueeze(-1).unsqueeze(-1).expand(-1, D, F)
@@ -67,7 +69,9 @@ def unsorted_segment_sum_3d(data, segment_ids, num_segments):
 
 
 def make_quad(flat_quad):
-    """Expand xx, xy, xz, yy, yz, zz rows to traceless symmetric matrices on the input device."""
+    """Expand xx, xy, xz, yy, yz, zz rows to traceless symmetric matrices on the input
+    device.
+    """
     natom = flat_quad.size()[0]
     full_quad = torch.zeros(
         (natom, 3, 3), device=flat_quad.device, dtype=flat_quad.dtype
@@ -124,6 +128,7 @@ class Envelope(nn.Module):
 
     def forward(self, inputs):
         """Evaluate at positive scaled distances, returning zero at and beyond one."""
+        # Envelope function divided by r
         env_val = (
             1 / inputs
             + self.a * inputs ** (self.p - 1)
@@ -140,7 +145,9 @@ class DistanceLayer(nn.Module):
     """Expand distances in a trainable sine basis with a finite cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
-        """Store the inverse cutoff and initialize trainable radial frequencies at positive multiples of π."""
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1 / r_cut
@@ -158,6 +165,7 @@ class DistanceLayer(nn.Module):
         Distances must be positive and in the same units as ``r_cut``.
         An edge vector of length E gives shape ``(E, num_radial)``.
         """
+        # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         # # print(d_scaled[:10], np.load(f"tf_outputs/am/am__d_scaled.npy")[:10])
         # assert np.allclose(d_scaled.detach().numpy(), np.load(f"tf_outputs/am/am__d_scaled.npy"))
@@ -186,7 +194,9 @@ class AtomMPNN(MessagePassing):
         Radial cutoff in ångströms, default 5. Supply a matching edge list.
     """
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
-        """Build element embeddings, charge guesses and separate multipole update and readout layers for each message step."""
+        """Build element embeddings, charge guesses and separate multipole update and
+        readout layers for each message step.
+        """
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -268,7 +278,9 @@ class AtomMPNN(MessagePassing):
         }
 
     def get_model_info(self):
-        """Describe the four outputs and count initialized trainable and total parameters."""
+        """Describe the four outputs and count initialized trainable and total
+        parameters.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -291,7 +303,9 @@ class AtomMPNN(MessagePassing):
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
-        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -300,7 +314,9 @@ class AtomMPNN(MessagePassing):
         return nn.Sequential(*layers)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
-        """Concatenate endpoint embeddings, their outer products with the radial basis, and that basis."""
+        """Concatenate endpoint embeddings, their outer products with the radial basis,
+        and that basis.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -348,6 +364,7 @@ class AtomMPNN(MessagePassing):
             Shape ``(N, n_message + 1, n_embed)`` including step zero.
             All outputs preserve input atom order; moments use atomic units.
         """
+        # Extract variables from batch
         x = batch.x
         edge_index = batch.edge_index
         R = batch.R
@@ -471,12 +488,16 @@ class AtomMPNN(MessagePassing):
 
 
 def unwrap_model(model):
-    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
 def isolate_atomic_property_predictions(batch, output):
-    """Slice the first four outputs into four lists using contiguous ``batch.natom_per_mol`` counts."""
+    """Slice the first four outputs into four lists using contiguous
+    ``batch.natom_per_mol`` counts.
+    """
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -497,7 +518,9 @@ def isolate_atomic_property_predictions(batch, output):
 
 
 def isolate_atomic_property_predictions_q_mu_theta_hlist_hfvr_vw(batch, output):
-    """Split charges, dipoles, quadrupoles and hidden states only; subsequent outputs are ignored."""
+    """Split charges, dipoles, quadrupoles and hidden states only; subsequent outputs
+    are ignored.
+    """
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -606,7 +629,9 @@ class AtomModel:
             print("Setting up dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one multipole dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one multipole dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return atomic_module_dataset(
                     root=ds_root,
                     testing=ds_testing,
@@ -626,7 +651,9 @@ class AtomModel:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the multipole training and selection datasets in that order, applying ``fp`` to both."""
+                """Return the multipole training and selection datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     atomic_module_dataset(
                         root=ds_root,
@@ -726,7 +753,9 @@ class AtomModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """Return a v2 AtomMPNN checkpoint with configuration from the unwrapped module and optional metadata."""
+        """Return a v2 AtomMPNN checkpoint with configuration from the unwrapped module
+        and optional metadata.
+        """
         return model_io.create_checkpoint(
             model=self.model,
             config=model_io.unwrap_model(self.model).get_config(),
@@ -735,12 +764,16 @@ class AtomModel:
         )
 
     def save_model(self, path: str, metadata: dict | None = None) -> None:
-        """Write a versioned state dictionary and architecture to ``path`` with optional metadata."""
+        """Write a versioned state dictionary and architecture to ``path`` with optional
+        metadata.
+        """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
-        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -759,7 +792,9 @@ class AtomModel:
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
-        """Partition QCElemental monomers into graph batches for the atomic forward pass."""
+        """Partition QCElemental monomers into graph batches for the atomic forward
+        pass.
+        """
         mol_data = [qcel_mon_to_pyg_data(mol) for mol in mols]
         batches = []
         for i in range(0, len(mol_data), batch_size):
@@ -873,7 +908,9 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """Print last-batch train and test MAEs and return the summed test loss; ``criterion`` is unused."""
+        """Print last-batch train and test MAEs and return the summed test loss;
+        ``criterion`` is unused.
+        """
         t1 = time.time()
         with torch.no_grad():
             _, charge_errors_t, dipole_errors_t, qpole_errors_t = (
@@ -907,7 +944,9 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three per-component MAEs."""
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three
+        per-component MAEs.
+        """
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -948,7 +987,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """Update atomic weights on this rank and reduce loss and three multipole MAEs across ranks."""
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs
+        across ranks.
+        """
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1035,7 +1076,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3 and 9 entries per atom."""
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3
+        and 9 entries per atom.
+        """
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1087,7 +1130,10 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
-        """Fit atomic moments on one distributed rank; only rank zero writes validation checkpoints."""
+        """Fit atomic moments on one distributed rank; only rank zero writes validation
+        checkpoints.
+        """
+        # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -1221,7 +1267,9 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
-        """Optimize the sum of three atomic MSEs with Adam, saving improvements when a path is configured."""
+        """Optimize the sum of three atomic MSEs with Adam, saving improvements when a
+        path is configured.
+        """
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -1666,7 +1714,9 @@ units angstrom
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """Legacy unpacked-tensor call; use ``predict_multipoles_batch`` for the single-graph-argument network."""
+        """Legacy unpacked-tensor call; use ``predict_multipoles_batch`` for the
+        single-graph-argument network.
+        """
         charge, dipole, qpole, hlist = self.model(
             data.x,
             data.edge_index,

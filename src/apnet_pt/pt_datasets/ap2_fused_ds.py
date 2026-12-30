@@ -32,24 +32,32 @@ AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
-    """Test whether this specification uses distinct raw files for training and evaluation."""
+    """Test whether this specification uses distinct raw files for training and
+    evaluation.
+    """
     return spec_type in AP2_FUSED_SPLIT_SPEC_TYPES
 
 
 def reads_raw_file(raw_path, split, spec_type):
-    """Accept any raw file for a combined QCA split, otherwise match the split in the filename stem."""
+    """Accept any raw file for a combined QCA split, otherwise match the split in the
+    filename stem.
+    """
     if spec_type == "qca" and split == "all":
         return True
     return split in Path(raw_path).stem
 
 
 def remaining_rows(max_size, n_loaded):
-    """Return the nonnegative difference from the row cap, or None for unlimited loading."""
+    """Return the nonnegative difference from the row cap, or None for unlimited
+    loading.
+    """
     return None if max_size is None else max(0, max_size - n_loaded)
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
-    """Recognize a two-item molecule collection whose first item is a list as presplit input."""
+    """Recognize a two-item molecule collection whose first item is a list as presplit
+    input.
+    """
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -279,7 +287,9 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap2_fused_collate_update(batch):
-    """Stack dimer targets, renumber edge IDs in place and construct separate atomic batches for A and B."""
+    """Stack dimer targets, renumber edge IDs in place and construct separate atomic
+    batches for A and B.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -516,7 +526,9 @@ def ap2_fused_collate_update_no_target(batch):
 
 
 def ap2_fused_collate_update_no_target_monomer_indices(batch):
-    """Batch cached multipoles and embeddings with atomic graphs and per-atom dimer IDs, omitting labels."""
+    """Batch cached multipoles and embeddings with atomic graphs and per-atom dimer IDs,
+    omitting labels.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -617,7 +629,9 @@ def ap2_fused_collate_update_no_target_monomer_indices(batch):
 
 
 def ap3_fused_collate_update(batch):
-    """Stack targets and build atomic batches, retaining both short/long and combined AB edges for AP-Net3."""
+    """Stack targets and build atomic batches, retaining both short/long and combined AB
+    edges for AP-Net3.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -970,7 +984,9 @@ class ap2_fused_module_dataset(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use separate splits for a split-file specification or presplit molecular inputs."""
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1121,12 +1137,18 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     @property
     def raw_file_names(self):
-        """Select split pickles or local QCArchive files; a null specification creates a placeholder."""
+        """Select split pickles or local QCArchive files; a null specification creates a
+        placeholder.
+        """
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1172,7 +1194,9 @@ class ap2_fused_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
-        """Discover split-specific fused shards or supply a placeholder to trigger processing."""
+        """Discover split-specific fused shards or supply a placeholder to trigger
+        processing.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1201,16 +1225,22 @@ class ap2_fused_module_dataset(Dataset):
                 return [f"dimer_missing{self.file_extension}"]
 
     def _invalidate_store_listing(self):
-        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
+        """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
-        """Include the split name, forced-processing state and size limit in the listing cache key."""
+        """Include the split name, forced-processing state and size limit in the listing
+        cache key.
+        """
         return (bool(self.force_reprocess), self.MAX_SIZE, self.split_name)
 
     @property
     def processed_file_names(self):
-        """Cache the shard filename list until the store key changes or processing invalidates it."""
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
+        """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -1435,7 +1465,9 @@ class ap2_fused_module_dataset(Dataset):
         return
 
     def len(self):
-        """Count stored records, not necessarily dimers, caching disk length from the shard listing and final shard size."""
+        """Count stored records, not necessarily dimers, caching disk length from the
+        shard listing and final shard size.
+        """
         if self.in_memory:
             return len(self.data)
 
@@ -1458,7 +1490,9 @@ class ap2_fused_module_dataset(Dataset):
         return length
 
     def _load_shard(self, datapath: str):
-        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its graph objects."""
+        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its
+        graph objects.
+        """
         if self.storage_type == "h5":
             return load_hdf5_data_objects(datapath)
         return torch.load(datapath, weights_only=False)
@@ -1491,7 +1525,9 @@ class ap2_fused_module_dataset(Dataset):
         return self
 
     def get(self, idx):
-        """Read one stored record by shard and offset, reusing the active shard or optional LRU cache."""
+        """Read one stored record by shard and offset, reusing the active shard or
+        optional LRU cache.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1543,7 +1579,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use separate splits for a split-file specification or presplit molecular inputs."""
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1693,11 +1731,15 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @property
     def split_name(self):
-        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
-        """Open the fused store and recover its output length and raw input cursor from metadata."""
+        """Open the fused store and recover its output length and raw input cursor from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1760,7 +1802,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """Report the LMDB store only for positive metadata length, otherwise a processing placeholder."""
+        """Report the LMDB store only for positive metadata length, otherwise a
+        processing placeholder.
+        """
         if self.force_reprocess:
             return ["file"]
         if not hasattr(self, "lmdb_path") or self.lmdb_path is None:
@@ -1792,11 +1836,15 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """Delegate SPLINTER retrieval and local QCArchive file checks to the sharded dataset."""
+        """Delegate SPLINTER retrieval and local QCArchive file checks to the sharded
+        dataset.
+        """
         return ap2_fused_module_dataset.download(self)
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Commit consecutive pickled graphs with metadata recording the next raw input position."""
+        """Commit consecutive pickled graphs with metadata recording the next raw input
+        position.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -1817,7 +1865,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
-        """Build CPU dimer graphs from supplied or file-backed inputs and write filtered records to LMDB."""
+        """Build CPU dimer graphs from supplied or file-backed inputs and write filtered
+        records to LMDB.
+        """
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
             self._raw_cursor if self.skip_processed and self._raw_cursor else 0
@@ -1910,7 +1960,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._store_to_lmdb([], stored_idx, processed_raw_cursor)
 
     def len(self):
-        """Read the stored length once from LMDB metadata, returning zero if unavailable."""
+        """Read the stored length once from LMDB metadata, returning zero if
+        unavailable.
+        """
         if self._length is not None:
             return self._length
         if self.lmdb_env is None:
@@ -1927,7 +1979,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Reopen the store and discard cached records when the data-loader worker changes."""
+        """Reopen the store and discard cached records when the data-loader worker
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()

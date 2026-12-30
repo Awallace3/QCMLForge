@@ -91,7 +91,9 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
-        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -103,7 +105,9 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """Return message depth, basis and layer widths and both cutoffs, excluding the AP-Net2 weights."""
+        """Return message depth, basis and layer widths and both cutoffs, excluding the
+        AP-Net2 weights.
+        """
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -232,7 +236,9 @@ class dAPNet2_MPNN(nn.Module):
         self,
         n_neuron=128,
     ):
-        """Initialize the scalar readout with a lazy input projection for cached pair features."""
+        """Initialize the scalar readout with a lazy input projection for cached pair
+        features.
+        """
         super().__init__()
 
         self.n_neuron = n_neuron
@@ -254,7 +260,9 @@ class dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
-        """Infer the input width lazily, then connect successive readout widths with the requested activations."""
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -348,7 +356,9 @@ class APNet2_dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """Attach the required AP-Net2 network and optional atomic model to the combined correction harness."""
+        """Attach the required AP-Net2 network and optional atomic model to the combined
+        correction harness.
+        """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -428,7 +438,9 @@ class APNet2_dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one delta graph dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one delta graph dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return dapnet2_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -459,7 +471,9 @@ class APNet2_dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the delta graph training and test datasets in that order, applying ``fp`` to both."""
+                """Return the delta graph training and test datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     dapnet2_module_dataset(
                         root=ds_root,
@@ -514,7 +528,9 @@ class APNet2_dAPNet2Model:
         return
 
     def get_model_info(self):
-        """Group the atomic, backbone and correction summaries under the name ``dAPNet2Model``."""
+        """Group the atomic, backbone and correction summaries under the name
+        ``dAPNet2Model``.
+        """
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         children = []
@@ -545,7 +561,9 @@ class APNet2_dAPNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
-        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding predictions."""
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -554,6 +572,7 @@ class APNet2_dAPNet2Model:
 
     def compile_model(self):
         """Configure Dynamo capture and compile the combined model in place."""
+        # self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
         torch._dynamo.config.capture_scalar_outputs = False
@@ -611,7 +630,9 @@ class APNet2_dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """Collect combined-model weights with separate AP-Net2 and atomic submodel entries when available."""
+        """Collect combined-model weights with separate AP-Net2 and atomic submodel
+        entries when available.
+        """
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
 
@@ -667,7 +688,9 @@ class APNet2_dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """Write the harness checkpoint with optional metadata and print the destination path."""
+        """Write the harness checkpoint with optional metadata and print the destination
+        path.
+        """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
@@ -676,7 +699,9 @@ class APNet2_dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
-        """Pass graph edges and monomer properties to the combined backbone and delta readout."""
+        """Pass graph edges and monomer properties to the combined backbone and delta
+        readout.
+        """
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -711,7 +736,9 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         for i in range(0, len(mol_data), batch_size):
             batch_mol_data = mol_data[i : i + batch_size]
@@ -797,7 +824,9 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Return a float64 delta column of shape ``(N, 1)`` for N dimers using graph cutoffs in ångströms."""
+        """Return a float64 delta column of shape ``(N, 1)`` for N dimers using graph
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         predictions = np.zeros((len(mol_data), 1))
         for i in range(0, len(mol_data), batch_size):
@@ -983,7 +1012,10 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs. This legacy loop indexes four error
+        columns, unlike the scalar delta readout.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1043,7 +1075,10 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
-        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs. This legacy
+        loop indexes four error columns, unlike the scalar delta readout.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -1109,7 +1144,9 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
-        """Run the legacy distributed loop, whose four-component metric indexing is incompatible with scalar delta labels."""
+        """Run the legacy distributed loop, whose four-component metric indexing is
+        incompatible with scalar delta labels.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1268,7 +1305,10 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
-        """Optimize the combined delta model on one device and restore the selected model."""
+        """Optimize the combined delta model on one device and restore the selected
+        model.
+        """
+        # (1) Compile Model
         rank_device = self.device
         self.model.to(rank_device)
         batch = self.example_input()
@@ -1528,7 +1568,9 @@ units angstrom
 
 
 class dAPNet2Model:
-    """Fit scalar energy differences from cached pair features or obtain them from an AP-Net2 harness."""
+    """Fit scalar energy differences from cached pair features or obtain them from an
+    AP-Net2 harness.
+    """
     def __init__(
         self,
         apnet2_model=None,
@@ -1557,7 +1599,9 @@ class dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """Configure the scalar readout and optional AP-Net2 harness for generating directional features."""
+        """Configure the scalar readout and optional AP-Net2 harness for generating
+        directional features.
+        """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -1624,7 +1668,9 @@ class dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one cached feature dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one cached feature dataset, overriding the configured
+                reprocessing flag when ``fp`` is supplied.
+                """
                 return dapnet2_module_dataset_apnetStored(
                     root=ds_root,
                     r_cut=r_cut,
@@ -1655,7 +1701,9 @@ class dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the cached feature training and test datasets in that order, applying ``fp`` to both."""
+                """Return the cached feature training and test datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     dapnet2_module_dataset_apnetStored(
                         root=ds_root,
@@ -1800,7 +1848,9 @@ class dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """Package the scalar readout, adding backbone and atomic weights when attached to the harness."""
+        """Package the scalar readout, adding backbone and atomic weights when attached
+        to the harness.
+        """
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
 
@@ -1862,7 +1912,9 @@ class dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """Write the harness checkpoint with optional metadata and print the destination path."""
+        """Write the harness checkpoint with optional metadata and print the destination
+        path.
+        """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
         print(f"Model saved to {path}")
@@ -1871,7 +1923,9 @@ class dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
-        """Forward cached directional features, pair weights, dimer indices and count to the delta network."""
+        """Forward cached directional features, pair weights, dimer indices and count to
+        the delta network.
+        """
         return self.model(
             h_AB=batch.h_AB,
             h_BA=batch.h_BA,
@@ -1887,7 +1941,9 @@ class dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
-        """Prepare a dimer batch for the model device using intra- and intermolecular cutoffs in ångströms."""
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         dimers = []
         for i in range(0, len(mols) + len(mols) % batch_size + 1, batch_size):
             upper_bound = min(i + batch_size, len(mols))
@@ -1992,7 +2048,9 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Optimize scalar errors from cached pair features and return epoch loss and delta MAE."""
+        """Optimize scalar errors from cached pair features and return epoch loss and
+        delta MAE.
+        """
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -2056,7 +2114,10 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """Update weights across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs. This legacy loop indexes four error
+        columns, unlike the scalar delta readout.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -2116,7 +2177,10 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
-        """Evaluate without optimizer steps across ranks and return loss followed by total, electrostatic, exchange, induction and dispersion MAEs. This legacy loop indexes four error columns, unlike the scalar delta readout."""
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs. This legacy
+        loop indexes four error columns, unlike the scalar delta readout.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -2182,7 +2246,9 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
-        """Run the legacy distributed loop, whose four-component metric indexing is incompatible with scalar delta labels."""
+        """Run the legacy distributed loop, whose four-component metric indexing is
+        incompatible with scalar delta labels.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2341,7 +2407,10 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
-        """Fit the scalar readout on stored directional features with one Adam optimizer."""
+        """Fit the scalar readout on stored directional features with one Adam
+        optimizer.
+        """
+        # (1) Compile Model
         rank_device = self.device
         self.model.to(rank_device)
         batch = self.example_input()

@@ -66,7 +66,9 @@ def dapnet2_collate_update_no_target(batch):
 
 
 def dapnet2_collate_update(batch):
-    """Pack the same pair fields as :func:`dapnet2_collate_update_no_target` and stack ``y`` on a new leading axis."""
+    """Pack the same pair fields as :func:`dapnet2_collate_update_no_target` and stack
+    ``y`` on a new leading axis.
+    """
     y = torch.stack([data.y for data in batch], dim=0)
     batched_data = Data(
         y=y,
@@ -80,7 +82,9 @@ def dapnet2_collate_update(batch):
 
 
 class dapnet2_module_dataset(Dataset):
-    """Prepare delta records from supplied labels or differences of the m1 and m2 table columns."""
+    """Prepare delta records from supplied labels or differences of the m1 and m2 table
+    columns.
+    """
     def __init__(
         self,
         root,
@@ -109,7 +113,9 @@ class dapnet2_module_dataset(Dataset):
         qcel_molecules: Optional[List[qcel.models.Molecule]] = None,
         energy_labels: Optional[List[float]] = None,
     ):
-        """Configure delta-labeled graphs under ``processed_delta``; spec 1 selects the BFDBext train/test files."""
+        """Configure delta-labeled graphs under ``processed_delta``; spec 1 selects the
+        BFDBext train/test files.
+        """
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 8]
@@ -183,7 +189,11 @@ class dapnet2_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select the raw BFDBext, DES370K, validation or fallback SPLINTER pickle names."""
+        """Select the raw BFDBext, DES370K, validation or fallback SPLINTER pickle
+        names.
+        """
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 1:
             return [
                 # 0.4 Train / 0.6 Test
@@ -237,11 +247,15 @@ class dapnet2_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Rescan the delta shard listing on each access, including any processing placeholder."""
+        """Rescan the delta shard listing on each access, including any processing
+        placeholder.
+        """
         return self.reprocess_file_names()
 
     def download(self):
-        """Raise RuntimeError unless both labels and molecules are supplied; no remote data are fetched."""
+        """Raise RuntimeError unless both labels and molecules are supplied; no remote
+        data are fetched.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         raise RuntimeError(
@@ -250,7 +264,9 @@ class dapnet2_module_dataset(Dataset):
         return
 
     def process(self):
-        """Assemble labeled dimer graphs with atomic predictions and retain them in memory or write shards."""
+        """Assemble labeled dimer graphs with atomic predictions and retain them in
+        memory or write shards.
+        """
         self.data = []
         idx = 0
         atomic_batch_size = self.atomic_batch_size
@@ -519,7 +535,9 @@ class dapnet2_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
-        """Load a CPU shard and return the delta graph or batch at the requested record offset."""
+        """Load a CPU shard and return the delta graph or batch at the requested record
+        offset.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         # issue is with 'train' split having only 3 data points each for some reason...
@@ -543,7 +561,9 @@ class dapnet2_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Read a cached record by index, resolving shard and within-shard offsets for prebatched data."""
+        """Read a cached record by index, resolving shard and within-shard offsets for
+        prebatched data.
+        """
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects
@@ -585,7 +605,9 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         qcel_molecules: Optional[List[qcel.models.Molecule]] = None,
         energy_labels: Optional[List[float]] = None,
     ):
-        """Configure cached AP-Net2 features and the two target columns used to form signed differences."""
+        """Configure cached AP-Net2 features and the two target columns used to form
+        signed differences.
+        """
         self.print_level = print_level
         try:
             assert spec_type in [1, 2, 8, None]
@@ -693,7 +715,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select the raw BFDBext, DES370K, validation or fallback SPLINTER pickle names."""
+        """Select the raw BFDBext, DES370K, validation or fallback SPLINTER pickle
+        names.
+        """
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 1:
             return [
                 # 0.4 Train / 0.6 Test
@@ -750,11 +776,15 @@ class dapnet2_module_dataset_apnetStored(Dataset):
 
     @property
     def processed_file_names(self):
-        """Rescan the delta shard listing on each access, including any processing placeholder."""
+        """Rescan the delta shard listing on each access, including any processing
+        placeholder.
+        """
         return self.reprocess_file_names()
 
     def download(self):
-        """Raise RuntimeError unless both labels and molecules are supplied; no remote data are fetched."""
+        """Raise RuntimeError unless both labels and molecules are supplied; no remote
+        data are fetched.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         raise RuntimeError(
@@ -812,7 +842,9 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         return
 
     def process(self):
-        """Cache AP-Net2 directional features, cutoffs, dimer indices and counts separately from targets."""
+        """Cache AP-Net2 directional features, cutoffs, dimer indices and counts
+        separately from targets.
+        """
         self.data = []
         idx = 0
         data_objects = []
@@ -932,7 +964,9 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
-        """Load a CPU feature batch and attach the target at global index ``idx`` as ``y``."""
+        """Load a CPU feature batch and attach the target at global index ``idx`` as
+        ``y``.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         split_name = ""
@@ -958,7 +992,9 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Index a stored block and offset in prebatched mode, otherwise index the in-memory records directly."""
+        """Index a stored block and offset in prebatched mode, otherwise index the
+        in-memory records directly.
+        """
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects

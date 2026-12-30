@@ -118,7 +118,9 @@ def _get_reference_c6(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
 
 
 def get_distances(RA, RB, e_source, e_target):
-    """Gather B-minus-A vectors by edge and return lengths (minimum ``1e-5``) followed by vectors."""
+    """Gather B-minus-A vectors by edge and return lengths (minimum ``1e-5``) followed
+    by vectors.
+    """
     RA_source = RA.index_select(0, e_source)
     RB_target = RB.index_select(0, e_target)
     dR_xyz = RB_target - RA_source
@@ -134,7 +136,9 @@ def exp_count(
     cov_r: torch.Tensor,
 ) -> torch.Tensor:
 
-    """Return the logistic coordination contribution using distances and summed radii in like units."""
+    """Return the logistic coordination contribution using distances and summed radii in
+    like units.
+    """
     k2 = 4.0 / 3.0  # ad hoc factor so the cn is reasonable for molecules
     k1 = 16  # large so distant atoms are not counted so CN does not depend on size of system
 

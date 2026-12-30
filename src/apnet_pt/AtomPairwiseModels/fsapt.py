@@ -1,4 +1,6 @@
-"""Sum atom-pair terms over selected fragments and score only available F-SAPT component labels."""
+"""Sum atom-pair terms over selected fragments and score only available F-SAPT component
+labels.
+"""
 
 import torch
 
@@ -24,7 +26,9 @@ def sum_fragment_edges(batch, energies, source, target, dimer_ind):
 
 
 def sum_fragment_components(batch, E_sr, E_elst, E_ind, E_disp=None, n_comp=4):
-    """Combine selected short-range edges with full-edge electrostatics, induction and optional dispersion."""
+    """Combine selected short-range edges with full-edge electrostatics, induction and
+    optional dispersion.
+    """
     classical = E_sr.new_zeros((E_elst.size(0), n_comp))
     classical[:, 0] = E_elst
     classical[:, 2] = E_ind
@@ -68,6 +72,8 @@ def fragment_component_loss(preds, labels, loss_fn=None, include_total_mse=False
 
 
 def fragment_maes(errors):
-    """Return total and component MAEs, ignoring NaNs and padding missing trailing metrics with zeros."""
+    """Return total and component MAEs, ignoring NaNs and padding missing trailing
+    metrics with zeros.
+    """
     maes = [errors.sum(dim=1).abs().nanmean(), *errors.abs().nanmean(dim=0)]
     return (*maes, *[torch.tensor(0.0)] * (5 - len(maes)))

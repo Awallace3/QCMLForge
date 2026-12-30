@@ -47,7 +47,9 @@ def proc_molden(name):
 
 
 def make_quad_np(flat_quad):
-    """Expand ``(n, 6)`` upper triangles to float64 symmetric traceless ``(n, 3, 3)`` arrays."""
+    """Expand ``(n, 6)`` upper triangles to float64 symmetric traceless ``(n, 3, 3)``
+    arrays.
+    """
     natom = flat_quad.shape[0]
     full_quad = np.zeros((natom, 3, 3))
     full_quad[:, 0, 0] = flat_quad[:, 0]  # xx
@@ -70,7 +72,9 @@ def make_quad_np(flat_quad):
 
 
 def qpole_redundant(unique):
-    """Mirror six upper-triangle entries into a float64 matrix without removing the trace."""
+    """Mirror six upper-triangle entries into a float64 matrix without removing the
+    trace.
+    """
     assert len(unique) == 6
     redundant = np.zeros((3, 3))
 
@@ -87,7 +91,10 @@ def qpole_redundant(unique):
 
 
 def ensure_traceless_qpole(qpole):
-    """Subtract one third of each trace from the diagonal of an ``(n, 3, 3)`` tensor out of place."""
+    """Subtract one third of each trace from the diagonal of an ``(n, 3, 3)`` tensor out
+    of place.
+    """
+    # get device of qpole
     qpole_mask = torch.tensor(
         [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
         dtype=qpole.dtype,
@@ -155,7 +162,9 @@ def qpole_expand_and_traceless(qpole):
 
 
 def ensure_traceless_qpole_torch(qpole):
-    """Return nonempty compact quadrupole rows after trace removal via NumPy and PyTorch."""
+    """Return nonempty compact quadrupole rows after trace removal via NumPy and
+    PyTorch.
+    """
     qpoles = []
     for i in range(qpole.shape[0]):
         qpoles.append(qpole_expand_and_traceless(qpole[i]).view(3, 3))
@@ -214,7 +223,9 @@ def T_cart_Z_MTP(RA, RB, alpha_j=None):
 
 
 def T_cart(RA, RB, alpha_i=None, alpha_j=None):
-    """Return ranks zero through four for two sites, damping only when both exponents are supplied."""
+    """Return ranks zero through four for two sites, damping only when both exponents
+    are supplied.
+    """
     lam_1, lam_3, lam_5, lam_7, lam_9 = (1.0, 1.0, 1.0, 1.0, 1.0)
 
     dR = RB - RA
@@ -395,7 +406,9 @@ def elst_damping_z_mtp(alpha_j, r):
 
 
 def T_cart_Thole_damping(RA, RB, alpha_i, alpha_j, a, damping_term="mutual"):
-    """Build ranks 0–4 using ``direct`` or ``mutual`` damping; other names raise ValueError."""
+    """Build ranks 0–4 using ``direct`` or ``mutual`` damping; other names raise
+    ValueError.
+    """
     dR = RB - RA
     R = np.linalg.norm(dR)
 
@@ -812,7 +825,9 @@ def eval_interaction_individual_components(
 
 
 def interaction_tensor(coord1, coord2, cell=None):
-    """Build the 13-by-13 charge, dipole and full quadrupole interaction matrix, using ``cell.pbc_distance`` if supplied."""
+    """Build the 13-by-13 charge, dipole and full quadrupole interaction matrix, using
+    ``cell.pbc_distance`` if supplied.
+    """
     # Indices for MTP moments:
     # 00  01  02  03  04  05  06  07  08  09  10  11  12
     #  .,  x,  y,  z, xx, xy, xz, yx, yy, yz, zx, zy, zz
@@ -916,7 +931,9 @@ def interaction_tensor(coord1, coord2, cell=None):
 
 
 def eval_interaction(RA, qA, muA, thetaA, RB, qB, muB, thetaB, traceless=False):
-    """Sum :func:`eval_interaction_individual` terms in hartree with the same in-place trace convention."""
+    """Sum :func:`eval_interaction_individual` terms in hartree with the same in-place
+    trace convention.
+    """
     T0, T1, T2, T3, T4 = T_cart(RA, RB)
 
     # Most inputs will already be traceless, but we can ensure this is the case
@@ -954,7 +971,9 @@ def eval_interaction(RA, qA, muA, thetaA, RB, qB, muB, thetaB, traceless=False):
 
 
 def eval_dimer2(RA, RB, ZA, ZB, QA, QB):
-    """Return total kcal/mol for ångström geometries and compact multipoles after filtering atoms with Z below one."""
+    """Return total kcal/mol for ångström geometries and compact multipoles after
+    filtering atoms with Z below one.
+    """
     maskA = ZA >= 1
     maskB = ZB >= 1
 
@@ -1015,6 +1034,7 @@ def eval_dimer(RA, RB, ZA, ZB, QA, QB):
     units; expanded quadrupoles are scaled by 3/2. Zero atomic numbers
     must be trailing padding because the matrix uses uncompressed indices.
     """
+    # Keep R in a.u. (molden convention)
     RA_temp = RA * 1.88973
     RB_temp = RB * 1.88973
 
@@ -1545,7 +1565,9 @@ def dimer_induced_dipole_torch(
 
     # Note: need to include Thole damping here...
     def distance_tensors(Ri, Rj, e_source, e_target, alpha_A=None, alpha_B=None):
-        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
+        """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -2066,7 +2088,9 @@ def monomer_induced_dipole_torch(
     def distance_tensors(
         Ri, Rj, e_source, e_target, alpha_i, alpha_j, thole_param, apply_screening=False
     ):
-        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
+        """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang

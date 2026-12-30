@@ -1,4 +1,6 @@
-"""FastMCP tools for QCElemental geometry strings, pretrained predictions and Psi4 timing."""
+"""FastMCP tools for QCElemental geometry strings, pretrained predictions and Psi4
+timing.
+"""
 
 import numpy as np
 import qcelemental as qcel

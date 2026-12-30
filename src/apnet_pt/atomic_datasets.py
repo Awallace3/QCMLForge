@@ -32,7 +32,9 @@ import json
 
 
 def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
-    """Convert bohr to ångströms and forward graph options to :func:`create_atomic_data`."""
+    """Convert bohr to ångströms and forward graph options to
+    :func:`create_atomic_data`.
+    """
     return create_atomic_data(
         monomer.atomic_numbers,
         monomer.geometry * constants.au2ang,
@@ -120,6 +122,7 @@ def edge_function_system(R, r_c):
 
 def edge_function_system_index_only(R, r_c):
     """Build a directed pair list from a coordinate tensor and a strict cutoff."""
+    # dis_matrix = distance_matrix(R)
     dis_matrix = distance_matrix_torch(R)
     return vec_func_index_only(dis_matrix, R_c=r_c)
 
@@ -133,7 +136,9 @@ def atomic_collate_update_prebatched(batch):
 
 
 def atomic_collate_update(batch):
-    """Batch graphs as in :func:`atomic_collate_update_no_target`, also stacking multipoles along the atom axis."""
+    """Batch graphs as in :func:`atomic_collate_update_no_target`, also stacking
+    multipoles along the atom axis.
+    """
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -335,7 +340,9 @@ class Collater:
         self.exclude_keys = exclude_keys
 
     def __call__(self, batch: List[Any]) -> Any:
-        """Batch nonempty homogeneous inputs recursively, dispatching on the first item and rejecting unsupported types with TypeError."""
+        """Batch nonempty homogeneous inputs recursively, dispatching on the first item
+        and rejecting unsupported types with TypeError.
+        """
         elem = batch[0]
         if isinstance(elem, BaseData):
             return Batch.from_data_list(
@@ -586,7 +593,9 @@ def create_atomic_data(
 
 
 def qca_raw_files(raw_dir, kind, split="all"):
-    """List train, optional validation and test filenames; requesting val forces its inclusion."""
+    """List train, optional validation and test filenames; requesting val forces its
+    inclusion.
+    """
     names = [f"{kind}_qca_{name}.pkl" for name in ("train", "val", "test")]
     # val is optional: list it only if it was written or is asked for.
     if split != "val" and not osp.exists(osp.join(raw_dir, names[1])):
@@ -595,7 +604,9 @@ def qca_raw_files(raw_dir, kind, split="all"):
 
 
 def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
-    """Select validation only for a QCA root with a matching raw validation file; otherwise test."""
+    """Select validation only for a QCA root with a matching raw validation file;
+    otherwise test.
+    """
     kind = {
         "total_component_energies": "dimers",
         "fsapt_energies": "fsapt",
@@ -623,7 +634,9 @@ class atomic_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """Select the raw specification and split, optionally forcing PyG to regenerate the monomer files."""
+        """Select the raw specification and split, optionally forcing PyG to regenerate
+        the monomer files.
+        """
         try:
             assert spec_type in [1, 2, 3, 4, 6, 9, 10, 11, 12, "qca"]
         except Exception:
@@ -675,7 +688,9 @@ class atomic_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """Return an underscore-prefixed split for spec 7 or ``'qca'`` unless reading all records; otherwise return an empty string."""
+        """Return an underscore-prefixed split for spec 7 or ``'qca'`` unless reading
+        all records; otherwise return an empty string.
+        """
         has_split_files = self.spec_type in [7, "qca"] and self.split != "all"
         return f"_{self.split}" if has_split_files else ""
 
@@ -891,7 +906,9 @@ class atomic_module_dataset(Dataset):
         return len(self.processed_file_names)
 
     def get(self, idx):
-        """Load the trusted graph file for a zero-based monomer index in the active split."""
+        """Load the trusted graph file for a zero-based monomer index in the active
+        split.
+        """
         if self.testing:
             return torch.load(
                 osp.join(self.processed_dir, f"data_{idx}.pt"), weights_only=False
@@ -912,7 +929,9 @@ class atomic_module_dataset(Dataset):
         return self.data[idx]
 
     def train_test_loaders(self):
-        """Randomly partition indices 90:10 and return training and test loaders, shuffling only training batches."""
+        """Randomly partition indices 90:10 and return training and test loaders,
+        shuffling only training batches.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -934,7 +953,9 @@ class atomic_module_dataset(Dataset):
 
 
 class atomic_hirshfeld_module_dataset(Dataset):
-    """Store multipoles, Hirshfeld volume ratios and valence widths alongside each monomer graph."""
+    """Store multipoles, Hirshfeld volume ratios and valence widths alongside each
+    monomer graph.
+    """
     def __init__(
         self,
         root,
@@ -948,7 +969,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """Set up the file-backed joint multipole and Hirshfeld dataset with a 5 Å default neighbor cutoff."""
+        """Set up the file-backed joint multipole and Hirshfeld dataset with a 5 Å
+        default neighbor cutoff.
+        """
         try:
             assert spec_type in [1, 5, 10, 11, 12]
         except Exception:
@@ -988,7 +1011,10 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise ValueError."""
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise
+        ValueError.
+        """
+        # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         if self.spec_type in [1, 5]:
             print(
                 f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl",
@@ -1007,7 +1033,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """List naturally sorted AP-Net3 monomer files or a placeholder when processing is required."""
+        """List naturally sorted AP-Net3 monomer files or a placeholder when processing
+        is required.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1024,7 +1052,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
-        """Report required raw files and raise ValueError because no download route is provided."""
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -1102,7 +1132,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
         return self.data[idx]
 
     def train_test_loaders(self):
-        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -1124,7 +1156,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
 
 class atomic_induced_dipole_precomputed_dataset(Dataset):
-    """Precompute volume ratios and widths once per graph so the induced-dipole model can train without a live atom-type network."""
+    """Precompute volume ratios and widths once per graph so the induced-dipole model
+    can train without a live atom-type network.
+    """
 
     def __init__(
         self,
@@ -1140,7 +1174,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """Attach the atom-type model used to compute volume ratios and widths during graph processing."""
+        """Attach the atom-type model used to compute volume ratios and widths during
+        graph processing.
+        """
         # Validate spec_type supports Hirshfeld properties
         try:
             assert spec_type in [5, 9, 10, 11, 12]
@@ -1216,7 +1252,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """List precomputed monomer files in natural order or supply a processing placeholder."""
+        """List precomputed monomer files in natural order or supply a processing
+        placeholder.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1232,7 +1270,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
-        """Report required raw files and raise ValueError because no download route is provided."""
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
@@ -1320,7 +1360,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         return len(self.processed_file_names)
 
     def get(self, idx):
-        """Deserialize the indexed monomer graph and predicted properties from a trusted PyTorch file."""
+        """Deserialize the indexed monomer graph and predicted properties from a trusted
+        PyTorch file.
+        """
         return torch.load(
             osp.join(
                 self.processed_dir,
@@ -1334,7 +1376,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         return self.data[idx]
 
     def train_test_loaders(self):
-        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -1356,7 +1400,9 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
 
 class atomic_module_dataset_lmdb(Dataset):
-    """Store full and cutoff monomer graphs with multipoles and either predicted or file-backed volume ratios and widths."""
+    """Store full and cutoff monomer graphs with multipoles and either predicted or
+    file-backed volume ratios and widths.
+    """
 
     def __init__(
         self,
@@ -1375,7 +1421,9 @@ class atomic_module_dataset_lmdb(Dataset):
         cache_size=1000,
         atomtype_hfvr_model=None,
     ):
-        """Configure the induced-dipole monomer store and optional atom-type prediction route for the selected spec."""
+        """Configure the induced-dipole monomer store and optional atom-type prediction
+        route for the selected spec.
+        """
         try:
             assert spec_type in [5, 9, 10, 11, 12]
         except Exception:
@@ -1448,13 +1496,17 @@ class atomic_module_dataset_lmdb(Dataset):
             self.get = self.get_in_memory
 
     def _init_lmdb_path(self, root):
-        """Select a spec-specific induced-dipole database under the root's processed directory."""
+        """Select a spec-specific induced-dipole database under the root's processed
+        directory.
+        """
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_atomic_induced_dipole_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """Open or create the monomer store and load its metadata length, leaving a null handle and zero length on open failure."""
+        """Open or create the monomer store and load its metadata length, leaving a null
+        handle and zero length on open failure.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1509,7 +1561,9 @@ class atomic_module_dataset_lmdb(Dataset):
             pass
 
     def __getstate__(self):
-        """Release the live environment and omit handles, cached graphs and worker identity from pickled state."""
+        """Release the live environment and omit handles, cached graphs and worker
+        identity from pickled state.
+        """
         state = self.__dict__.copy()
         # Close LMDB environment before pickling
         if "lmdb_env" in state and state["lmdb_env"] is not None:
@@ -1526,7 +1580,9 @@ class atomic_module_dataset_lmdb(Dataset):
         return state
 
     def __setstate__(self, state):
-        """Restore the pickled dataset attributes and reopen the environment in the receiving process."""
+        """Restore the pickled dataset attributes and reopen the environment in the
+        receiving process.
+        """
         self.__dict__.update(state)
         # Reinitialize LMDB in the new process
         self._init_lmdb()
@@ -1550,7 +1606,9 @@ class atomic_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """Return a store name for positive metadata length, or a placeholder to request processing."""
+        """Return a store name for positive metadata length, or a placeholder to request
+        processing.
+        """
         if self.force_reprocess:
             return ["file"]
 
@@ -1586,12 +1644,16 @@ class atomic_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """Report required raw files and raise ValueError because no download route is provided."""
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """Write consecutive decimal keys and length, cutoff and spec metadata in a single transaction."""
+        """Write consecutive decimal keys and length, cutoff and spec metadata in a
+        single transaction.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -1702,7 +1764,9 @@ class atomic_module_dataset_lmdb(Dataset):
         return
 
     def len(self):
-        """Read and cache the metadata length; return zero if neither a cache nor a handle is available."""
+        """Read and cache the metadata length; return zero if neither a cache nor a
+        handle is available.
+        """
         if self._length is not None:
             return self._length
 
@@ -1784,7 +1848,9 @@ class atomic_module_dataset_lmdb(Dataset):
         return self.data[idx]
 
     def train_test_loaders(self):
-        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -1823,7 +1889,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         lmdb_readonly=False,
         cache_size=1000,
     ):
-        """Set up the LMDB store for monomer volume ratios and valence widths using the selected raw spec."""
+        """Set up the LMDB store for monomer volume ratios and valence widths using the
+        selected raw spec.
+        """
 
         try:
             assert spec_type in [1, 5, 10]
@@ -1894,7 +1962,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         )
 
     def _init_lmdb(self):
-        """Open the monomer environment and recover the number of stored records from metadata."""
+        """Open the monomer environment and recover the number of stored records from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1950,7 +2020,10 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise ValueError."""
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise
+        ValueError.
+        """
+        # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         if self.spec_type in [1, 5]:
             print(
                 f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl",
@@ -1969,7 +2042,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Report an existing store with positive metadata length or a placeholder requesting graph processing."""
+        """Report an existing store with positive metadata length or a placeholder
+        requesting graph processing.
+        """
         if self.force_reprocess:
             return ["file"]
 
@@ -2004,12 +2079,16 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """Report required raw files and raise ValueError because no download route is provided."""
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """Write consecutive graph records and their updated length, cutoff and spec in one transaction."""
+        """Write consecutive graph records and their updated length, cutoff and spec in
+        one transaction.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -2032,7 +2111,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         self._length = start_idx + len(data_objects)
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """Store filtered monomers with float32 volume ratios and valence widths, skipping NaN ratios; the cutoff defaults to 5 Å."""
+        """Store filtered monomers with float32 volume ratios and valence widths,
+        skipping NaN ratios; the cutoff defaults to 5 Å.
+        """
         idx = 0
         data_objects = []
         batch_size = 256  # Store in batches for efficiency
@@ -2094,7 +2175,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return
 
     def len(self):
-        """Return the cached or stored record count, falling back to zero if the store is unavailable."""
+        """Return the cached or stored record count, falling back to zero if the store
+        is unavailable.
+        """
         if self._length is not None:
             return self._length
 
@@ -2112,7 +2195,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Reopen the environment and clear the record cache when the loader worker ID changes."""
+        """Reopen the environment and clear the record cache when the loader worker ID
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -2171,7 +2256,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return self.data[idx]
 
     def prefetch(self, indices):
-        """Populate the bounded graph cache in one read transaction, skipping absent keys."""
+        """Populate the bounded graph cache in one read transaction, skipping absent
+        keys.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -2192,7 +2279,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             del self._cache[oldest_key]
 
     def train_test_loaders(self):
-        """Randomly split records 90/10 and return two loaders using the Hirshfeld collator."""
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]

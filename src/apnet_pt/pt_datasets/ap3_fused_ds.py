@@ -32,12 +32,16 @@ AP3_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
-    """Test whether this specification uses distinct raw files for training and evaluation."""
+    """Test whether this specification uses distinct raw files for training and
+    evaluation.
+    """
     return spec_type in AP3_FUSED_SPLIT_SPEC_TYPES
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
-    """Recognize a two-item molecule collection whose first item is a list as presplit input."""
+    """Recognize a two-item molecule collection whose first item is a list as presplit
+    input.
+    """
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -269,7 +273,9 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap3_fused_collate_update(batch):
-    """Stack dimer targets and build A and B atomic batches with atom and edge indices into the dimer batch."""
+    """Stack dimer targets and build A and B atomic batches with atom and edge indices
+    into the dimer batch.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -843,7 +849,9 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
 
 
 def save_hdf5_data_objects(data_objects, filepath):
-    """Overwrite the destination with numbered graph groups containing selected tensor datasets and scalar attributes."""
+    """Overwrite the destination with numbered graph groups containing selected tensor
+    datasets and scalar attributes.
+    """
     with h5py.File(filepath, "w") as f:
         for i, data_obj in enumerate(data_objects):
             group = f.create_group(f"data_{i}")
@@ -887,7 +895,9 @@ def save_hdf5_data_objects(data_objects, filepath):
 
 
 def load_hdf5_data_objects(filepath):  # type: ignore
-    """Read graph datasets and scalar attributes in lexicographic group order, so ``data_10`` precedes ``data_2``."""
+    """Read graph datasets and scalar attributes in lexicographic group order, so
+    ``data_10`` precedes ``data_2``.
+    """
     data_objects = []
     with h5py.File(filepath, "r") as f:
         for key in sorted(f.keys()):
@@ -915,7 +925,9 @@ class ap3_fused_module_dataset(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use separate splits for a split-file specification or presplit molecular inputs."""
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1089,12 +1101,19 @@ class ap3_fused_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     @property
     def raw_file_names(self):
-        """Select split pickles or local QCArchive files; a null specification creates a placeholder."""
+        """Select split pickles or local QCArchive files; a null specification creates a
+        placeholder.
+        """
+        # TODO: enable users to specify data source via QCArchive, url, or local file
+        # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
+        # spec 10 SAPT(PBE0)-D4(I)/aug-cc-pVDZ
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1168,7 +1187,9 @@ class ap3_fused_module_dataset(Dataset):
                 return [f"dimer_missing{self.file_extension}"]
 
     def _invalidate_store_listing(self):
-        """Discard the cached shard filenames and derived length so the next lookup rescans the store."""
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
+        """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
@@ -1177,7 +1198,9 @@ class ap3_fused_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Cache the shard filename list until the store key changes or processing invalidates it."""
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
+        """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
         if cached is not None and cached["key"] == key:
@@ -1228,7 +1251,9 @@ class ap3_fused_module_dataset(Dataset):
         return
 
     def _process_dimer_batch(self, batch_data_list):
-        """Attach CPU electrostatic, induction and dispersion predictions to each dimer graph in place."""
+        """Attach CPU electrostatic, induction and dispersion predictions to each dimer
+        graph in place.
+        """
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_collate_update(batch_data_list)
@@ -1319,7 +1344,9 @@ class ap3_fused_module_dataset(Dataset):
             self._invalidate_store_listing()
 
     def _process_shards(self):
-        """Build fused graphs, optionally precompute classical terms and group retained records into storage shards."""
+        """Build fused graphs, optionally precompute classical terms and group retained
+        records into storage shards.
+        """
         self.data = []
         idx = 0
         data_objects = []
@@ -1500,7 +1527,9 @@ class ap3_fused_module_dataset(Dataset):
         return
 
     def len(self):
-        """Count stored records, not necessarily dimers, caching disk length from the shard listing and final shard size."""
+        """Count stored records, not necessarily dimers, caching disk length from the
+        shard listing and final shard size.
+        """
         if self.in_memory:
             return len(self.data)
 
@@ -1523,7 +1552,9 @@ class ap3_fused_module_dataset(Dataset):
         return length
 
     def _load_shard(self, datapath: str):
-        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its graph objects."""
+        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its
+        graph objects.
+        """
         if self.storage_type == "h5":
             return load_hdf5_data_objects(datapath)
         return torch.load(datapath, weights_only=False)
@@ -1556,7 +1587,9 @@ class ap3_fused_module_dataset(Dataset):
         return self
 
     def get(self, idx):
-        """Read one stored record by shard and offset, reusing the active shard or optional LRU cache."""
+        """Read one stored record by shard and offset, reusing the active shard or
+        optional LRU cache.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1605,7 +1638,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
-        """Use separate splits for a split-file specification or presplit molecular inputs."""
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1786,11 +1821,15 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @property
     def split_name(self):
-        """Return the underscored split suffix, or an empty string for unsplit or combined inputs."""
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
-        """Open the graph store and recover the stored length and processing cursor from metadata."""
+        """Open the graph store and recover the stored length and processing cursor from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1849,7 +1888,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """Select spec and split inputs, including local QCArchive dimers or the explicit-input placeholder."""
+        """Select spec and split inputs, including local QCArchive dimers or the
+        explicit-input placeholder.
+        """
         if self.spec_type == 2:
             return [
                 "1600K_train_dimers-fixed.pkl",
@@ -1896,7 +1937,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """Report an existing store with positive metadata length or a placeholder requesting graph processing."""
+        """Report an existing store with positive metadata length or a placeholder
+        requesting graph processing.
+        """
         if self.force_reprocess:
             return ["file"]
 
@@ -1984,7 +2027,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
                     tar.extractall(self.raw_dir)
 
     def _process_dimer_batch(self, batch_data_list):
-        """Attach electrostatic, induction and dispersion predictions to the input graphs on CPU."""
+        """Attach electrostatic, induction and dispersion predictions to the input
+        graphs on CPU.
+        """
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_collate_update(batch_data_list)
@@ -2059,7 +2104,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
                 data.E_classical_disp = E_disp_dimer[j].cpu()
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Commit pickled graphs and the raw input cursor together, keeping the cursor distinct from the retained record count."""
+        """Commit pickled graphs and the raw input cursor together, keeping the cursor
+        distinct from the retained record count.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -2085,7 +2132,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
-        """Build fused graphs with optional classical predictions and save the raw cursor even when the last inputs are filtered out."""
+        """Build fused graphs with optional classical predictions and save the raw
+        cursor even when the last inputs are filtered out.
+        """
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
             self._raw_cursor if self.skip_processed and self._raw_cursor else 0
@@ -2238,7 +2287,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         print(f"Processing complete. Total time: {time() - t1:.2f}s")
 
     def len(self):
-        """Read the stored length once from LMDB metadata, returning zero if unavailable."""
+        """Read the stored length once from LMDB metadata, returning zero if
+        unavailable.
+        """
         if self._length is not None:
             return self._length
 
@@ -2258,7 +2309,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Reopen the environment and clear the record cache when the loader worker ID changes."""
+        """Reopen the environment and clear the record cache when the loader worker ID
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -2313,7 +2366,9 @@ class ap3_fused_module_dataset_lmdb(Dataset):
         return data
 
     def prefetch(self, indices):
-        """Populate the bounded graph cache in one read transaction, skipping absent keys."""
+        """Populate the bounded graph cache in one read transaction, skipping absent
+        keys.
+        """
         import pickle
 
         if self.lmdb_env is None:

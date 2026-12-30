@@ -16,7 +16,9 @@ from qcelemental.models import Molecule
 
 
 def _safe(name: str) -> str:
-    """Replace runs of unsuitable filename characters with underscores and trim outer underscores."""
+    """Replace runs of unsuitable filename characters with underscores and trim outer
+    underscores.
+    """
     return re.sub(r"[^\w.-]+", "_", name).strip("_")
 
 
@@ -67,7 +69,9 @@ def save_dataset(ds, data_dir: str | Path, specification_name: str) -> Path:
 
 
 class QCSchemaFolder:
-    """Expose completed local results through a read-only subset of the single-point dataset interface."""
+    """Expose completed local results through a read-only subset of the single-point
+    dataset interface.
+    """
 
     def __init__(self, name: str, entries: list[SimpleNamespace]) -> None:
         """Keep the directory name and supplied entries in their original order."""
@@ -93,7 +97,9 @@ class QCSchemaFolder:
     def iterate_records(
         self, entry_names=None, specification_names=None, status=None
     ) -> Iterator[tuple[str, str, SimpleNamespace]]:
-        """Yield entry name, specification and record after name filtering; ``status`` is ignored."""
+        """Yield entry name, specification and record after name filtering; ``status``
+        is ignored.
+        """
         for entry in self.iterate_entries(entry_names):
             if (
                 specification_names is None
@@ -103,7 +109,9 @@ class QCSchemaFolder:
 
 
 def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
-    """Extract a successful result and normalized keyword string, skipping invalid JSON and unfinished jobs."""
+    """Extract a successful result and normalized keyword string, skipping invalid JSON
+    and unfinished jobs.
+    """
     try:
         result = json.loads(path.read_text())
     except json.JSONDecodeError:  # such as a file cut off when a job was killed

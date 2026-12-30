@@ -65,14 +65,20 @@ def _polarizability_table_on_device(
     polarizability_table: torch.Tensor,
     device: torch.device,
 ) -> torch.Tensor:
-    """Place the atomic polarizability lookup tensor on the device used for element indices."""
+    """Place the atomic polarizability lookup tensor on the device used for element
+    indices.
+    """
     return polarizability_table.to(device=device)
 
 
 class NoisyConstantEmbedding(nn.Embedding):
-    """Sample embedding rows around a common or element-specific mean with Gaussian noise."""
+    """Sample embedding rows around a common or element-specific mean with Gaussian
+    noise.
+    """
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
-        """Add Gaussian noise to a scalar mean or a list with one value or one value per embedding row."""
+        """Add Gaussian noise to a scalar mean or a list with one value or one value per
+        embedding row.
+        """
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
             if isinstance(mean, (list, tuple)):
@@ -95,7 +101,9 @@ class NoisyConstantEmbedding(nn.Embedding):
 
 
 class DimerProp(nn.Module):
-    """Dispatch classical pair calculations using the selected atomic-property model and interaction terms."""
+    """Dispatch classical pair calculations using the selected atomic-property model and
+    interaction terms.
+    """
     def __init__(
         self,
         ATParam,
@@ -104,7 +112,9 @@ class DimerProp(nn.Module):
         d3_damping_parameters=None,
         freeze_atom_model=True,
     ):
-        """Select the interaction evaluator and D3 damping settings, freezing the underlying atom model by default."""
+        """Select the interaction evaluator and D3 damping settings, freezing the
+        underlying atom model by default.
+        """
         super().__init__()
         self.AtomTypeParam = ATParam
         if freeze_atom_model:
@@ -115,7 +125,9 @@ class DimerProp(nn.Module):
         return
 
     def set_d3_damping_parameters(self, d3_damping_parameters=None):
-        """Replace the stored D3 parameter mapping with a resolved named set or default-based overrides."""
+        """Replace the stored D3 parameter mapping with a resolved named set or
+        default-based overrides.
+        """
         self.d3_damping_parameters = resolve_d3_damping_parameters(
             d3_damping_parameters
         )
@@ -164,10 +176,14 @@ class DimerProp(nn.Module):
             raise ValueError(f"Unknown dimer_eval: {dimer_eval}")
 
     def get_config(self) -> dict:
-        """Collect the bound evaluator name, damping settings and available nested model configurations, including the atomic cutoff."""
+        """Collect the bound evaluator name, damping settings and available nested model
+        configurations, including the atomic cutoff.
+        """
 
         def _infer_nested_r_cut(model):
-            """Follow nested atom models to the first cutoff or return None if none is exposed."""
+            """Follow nested atom models to the first cutoff or return None if none is
+            exposed.
+            """
             current = model
             while current is not None:
                 if hasattr(current, "r_cut"):
@@ -208,7 +224,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Evaluate pair electrostatics with the configured damping law and retain both monomer outputs."""
+        """Evaluate pair electrostatics with the configured damping law and retain both
+        monomer outputs.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Ka = torch.abs(v_A[-1])
@@ -244,7 +262,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Return AMOEBA-damped electrostatic contributions followed by A and B properties."""
+        """Return AMOEBA-damped electrostatic contributions followed by A and B
+        properties.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Ka = torch.abs(v_A[-1])
@@ -298,7 +318,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Return only short-range electrostatics and monomer predictions, despite the induction suffix."""
+        """Return only short-range electrostatics and monomer predictions, despite the
+        induction suffix.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[-1] =}")
@@ -322,7 +344,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Evaluate induction using the final atomic outputs as overlap parameters; retain both monomer predictions."""
+        """Evaluate induction using the final atomic outputs as overlap parameters;
+        retain both monomer predictions.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[3] =}")
@@ -365,7 +389,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Use predicted site parameters in the iterative induction calculation and return energies and both property sets."""
+        """Use predicted site parameters in the iterative induction calculation and
+        return energies and both property sets.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # Ka = torch.tensor([1.8398, 2.4643, 2.5112, 1.8398, 2.4643, 2.5112], requires_grad=True)
@@ -414,7 +440,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Return per-pair electrostatics and induction as two columns, then monomer properties for A and B."""
+        """Return per-pair electrostatics and induction as two columns, then monomer
+        properties for A and B.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -494,7 +522,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Stack damped electrostatics before induction and return both AP-Net3 atomic outputs alongside the energies."""
+        """Stack damped electrostatics before induction and return both AP-Net3 atomic
+        outputs alongside the energies.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -565,7 +595,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Predict A and B atomic properties without evaluating any classical energy terms."""
+        """Predict A and B atomic properties without evaluating any classical energy
+        terms.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
 
@@ -575,7 +607,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Return dispersion contributions followed by atomic prediction tuples for A and B."""
+        """Return dispersion contributions followed by atomic prediction tuples for A
+        and B.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
 
@@ -586,7 +620,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """Return electrostatics, induction and dispersion as three columns followed by A and B atomic outputs."""
+        """Return electrostatics, induction and dispersion as three columns followed by
+        A and B atomic outputs.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -654,7 +690,9 @@ class DimerProp(nn.Module):
 
 
 def _substate_dict(state_dict: dict, prefix: str) -> dict:
-    """Select checkpoint keys beginning with the supplied prefix and strip that prefix from the result."""
+    """Select checkpoint keys beginning with the supplied prefix and strip that prefix
+    from the result.
+    """
     return {
         key[len(prefix) :]: value
         for key, value in state_dict.items()
@@ -663,7 +701,9 @@ def _substate_dict(state_dict: dict, prefix: str) -> dict:
 
 
 def _infer_max_index(state_dict: dict, pattern: str) -> int | None:
-    """Return the largest index captured by the key pattern, or None when no key matches."""
+    """Return the largest index captured by the key pattern, or None when no key
+    matches.
+    """
     matches = []
     regex = re.compile(pattern)
     for key in state_dict:
@@ -679,7 +719,9 @@ def _infer_atommpnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
-    """Infer atom-network dimensions from checkpoint tensors and construct the corresponding AtomMPNN."""
+    """Infer atom-network dimensions from checkpoint tensors and construct the
+    corresponding AtomMPNN.
+    """
     n_message_max = _infer_max_index(
         state_dict,
         r"^charge_update_layers\.(\d+)\.0\.weight$",
@@ -701,7 +743,9 @@ def _infer_atomtypeparamnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
-    """Recover the parameter-network architecture around the atom model from checkpoint keys and shapes."""
+    """Recover the parameter-network architecture around the atom model from checkpoint
+    keys and shapes.
+    """
     nested_atom_type = any(
         key.startswith("atom_model.param_readout_layers.") for key in state_dict
     )
@@ -804,7 +848,9 @@ class AtomTypeParamNN(nn.Module):
         n_params=1,
         freeze_atom_model=True,
     ):
-        """Wrap an atomic model with element-specific parameter guesses and message-dependent corrections."""
+        """Wrap an atomic model with element-specific parameter guesses and
+        message-dependent corrections.
+        """
         super().__init__()
         self.atom_model = atom_model
         if freeze_atom_model:
@@ -873,14 +919,18 @@ class AtomTypeParamNN(nn.Module):
                 )
 
     def set_weights_excluding_guess(self, value=0.01):
-        """Fill every state tensor whose name lacks ``guess_layer`` with ``value`` (default 0.01), in place."""
+        """Fill every state tensor whose name lacks ``guess_layer`` with ``value``
+        (default 0.01), in place.
+        """
         with torch.no_grad():
             for name, param in self.state_dict().items():
                 if "guess_layer" not in name:
                     param.fill_(value)
 
     def _make_layers(self, layer_nodes, activations):
-        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -890,7 +940,9 @@ class AtomTypeParamNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """Return the message and embedding dimensions and the initialization settings for the parameter channels."""
+        """Return the message and embedding dimensions and the initialization settings
+        for the parameter channels.
+        """
         return {
             "n_message": self.n_message,
             "n_neuron": self.n_neuron,
@@ -901,7 +953,9 @@ class AtomTypeParamNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Describe the site-parameter readout and include the supplied atomic network as a child when present."""
+        """Describe the site-parameter readout and include the supplied atomic network
+        as a child when present.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel, get_model_info
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -1829,7 +1883,9 @@ def monomer_induced_dipole_torch(
         thole_param,
         thole_type="direct",
     ):
-        """Convert edge geometry from ångströms to bohr and return distance, displacement, reciprocal distance, T1 and T2."""
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
+        """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -2348,7 +2404,9 @@ def induced_dipole(
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
 ) -> float:
-    """Iterate a monomer response for the supplied AA edges but discard the result and return None."""
+    """Iterate a monomer response for the supplied AA edges but discard the result and
+    return None.
+    """
 
     delta = torch.eye(3, device=qA.device)
     h2kcalmol = constants.h2kcalmol  # Hartree to kcal/mol conversion factor
@@ -2459,7 +2517,9 @@ def isolate_atom_parameter_predictions(batch, output):
 
 
 def isolate_atom_parameter_predictions_ap3(batch, output):
-    """Split charge, dipole, quadrupole, hidden states, volume ratio, width and parameters into seven molecule lists."""
+    """Split charge, dipole, quadrupole, hidden states, volume ratio, width and
+    parameters into seven molecule lists.
+    """
     batch_size = batch.natom_per_mol.size(0)
     q = output[0]
     mu = output[1]
@@ -2527,7 +2587,9 @@ class AM_DimerParam_Model:
         elst_damping_type="CLIFF",
         freeze_atom_model=True,
     ):
-        """Configure atomic parameter prediction, classical dimer evaluation and optional training data from models or checkpoint paths."""
+        """Configure atomic parameter prediction, classical dimer evaluation and
+        optional training data from models or checkpoint paths.
+        """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -2740,7 +2802,9 @@ class AM_DimerParam_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
-                """Open one fused dimer dataset, overriding the configured reprocessing flag when ``fp`` is supplied."""
+                """Open one fused dimer dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return ap2_fused_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -2777,7 +2841,9 @@ class AM_DimerParam_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
-                """Return the fused dimer training and selection datasets in that order, applying ``fp`` to both."""
+                """Return the fused dimer training and selection datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     ap2_fused_module_dataset(
                         root=ds_root,
@@ -2844,7 +2910,9 @@ class AM_DimerParam_Model:
         return
 
     def compile_model(self):
-        """Move the model to the harness device and compile it with dynamic shapes enabled."""
+        """Move the model to the harness device and compile it with dynamic shapes
+        enabled.
+        """
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -2854,7 +2922,9 @@ class AM_DimerParam_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """Run an example to initialize lazy layers, then fill model parameters in place."""
+        """Run an example to initialize lazy layers, then fill model parameters in
+        place.
+        """
         batch = self.example_input()
         batch.to(self.device)
         self.model(batch)
@@ -2868,7 +2938,9 @@ class AM_DimerParam_Model:
         model_id=None,
         ap2_fused: bool = False,
     ):
-        """Load pair weights by path or legacy member index, optionally restore atom weights, and return self."""
+        """Load pair weights by path or legacy member index, optionally restore atom
+        weights, and return self.
+        """
         if model_id is not None:
             ensemble_prefix = "ap2-fused_ensemble" if ap2_fused else "ap2_ensemble"
             ap2_model_path = resolve_pretrained_path(
@@ -2896,7 +2968,9 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """Collect the model state, configuration and metadata, optionally including the underlying atomic network as a submodel."""
+        """Collect the model state, configuration and metadata, optionally including the
+        underlying atomic network as a submodel.
+        """
         if model is None:
             model = self.model
         if atom_model is None:
@@ -2953,7 +3027,9 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by default when available."""
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by
+        default when available.
+        """
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,
@@ -2966,7 +3042,9 @@ class AM_DimerParam_Model:
         batch_size=1,
         r_cut=5,
     ):
-        """Extract the A-side atomic batch from a list of dimers and move it to the model device."""
+        """Extract the A-side atomic batch from a list of dimers and move it to the
+        model device.
+        """
         dimer_batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -3067,7 +3145,9 @@ class AM_DimerParam_Model:
         E_elst_sr,
         E_elst_lr,
     ):
-        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix per dimer."""
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix
+        per dimer.
+        """
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -3419,7 +3499,9 @@ units angstrom
         skip_compile=False,
     ):
         # (1) Compile Model
-        """Fit one classical interaction mode, saving improved checkpoints; unknown evaluation modes raise ValueError."""
+        """Fit one classical interaction mode, saving improved checkpoints; unknown
+        evaluation modes raise ValueError.
+        """
         rank_device = self.device
         # self.model.to(rank_device)
         batch = self.example_input()
@@ -3754,7 +3836,9 @@ class AtomTypeParamModel:
         monomer_eval_type="hirshfeld_volume_ratio__valence_width",
         freeze_atom_model=True,
     ):
-        """Construct the selected atomic backbone and parameter network, rejecting unknown ``atom_model_type`` names with ValueError."""
+        """Construct the selected atomic backbone and parameter network, rejecting
+        unknown ``atom_model_type`` names with ValueError.
+        """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
             print("running on the GPU")
@@ -3871,7 +3955,9 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """Collect the model state, configuration and metadata, optionally including the underlying atomic network as a submodel."""
+        """Collect the model state, configuration and metadata, optionally including the
+        underlying atomic network as a submodel.
+        """
         if model is None:
             model = self.model
         if atom_model is None:
@@ -3929,7 +4015,9 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by default when available."""
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by
+        default when available.
+        """
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
             metadata=metadata,
@@ -3937,7 +4025,9 @@ class AtomTypeParamModel:
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
-        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -4008,7 +4098,9 @@ class AtomTypeParamModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
-        """Return summed loss followed by signed residual tensors for volume ratio and valence width, in that order."""
+        """Return summed loss followed by signed residual tensors for volume ratio and
+        valence width, in that order.
+        """
         hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -4050,7 +4142,9 @@ class AtomTypeParamModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """Print train and evaluation errors before optimization and return the evaluation loss."""
+        """Print train and evaluation errors before optimization and return the
+        evaluation loss.
+        """
         t1 = time.time()
         with torch.no_grad():
             (
@@ -4091,7 +4185,9 @@ class AtomTypeParamModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """Update the model and return summed batch loss followed by local MAEs for volume ratio and valence width."""
+        """Update the model and return summed batch loss followed by local MAEs for
+        volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4129,7 +4225,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """Apply optimizer steps on this rank and return reduced loss and global MAEs for volume ratio and valence width."""
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs
+        for volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4181,7 +4279,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
-        """Evaluate without updates and return local loss and MAEs for volume ratio and valence width."""
+        """Evaluate without updates and return local loss and MAEs for volume ratio and
+        valence width.
+        """
         self.model.eval()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4217,7 +4317,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """Combine evaluation losses and absolute errors across ranks for volume ratio and valence width."""
+        """Combine evaluation losses and absolute errors across ranks for volume ratio
+        and valence width.
+        """
         self.model.eval()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4282,7 +4384,10 @@ class AtomTypeParamModel:
         pin_memory,
         num_workers,
     ):
-        """Run the distributed Adam loop on one rank, fitting volume ratio and valence width."""
+        """Run the distributed Adam loop on one rank, fitting volume ratio and valence
+        width.
+        """
+        # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -4729,7 +4834,9 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
-        """Collect one tuple per molecule from a network returning multipoles, volume ratios, valence widths and hidden states."""
+        """Collect one tuple per molecule from a network returning multipoles, volume
+        ratios, valence widths and hidden states.
+        """
         output = []
         mol_data = []
         cnt = 0
@@ -4771,7 +4878,9 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """Unpack a six-output graph model into three multipoles, volume ratios, valence widths and hidden states."""
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence
+        widths and hidden states.
+        """
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )

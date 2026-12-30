@@ -43,7 +43,9 @@ class ModelInfo:
 
 
 def get_model_info(model) -> ModelInfo:
-    """Use the model's own description, inspect an nn.Module recursively, or return a type-name node."""
+    """Use the model's own description, inspect an nn.Module recursively, or return a
+    type-name node.
+    """
     if hasattr(model, "get_model_info"):
         return model.get_model_info()
     if isinstance(model, nn.Module):

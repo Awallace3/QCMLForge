@@ -1,4 +1,6 @@
-"""Control AP-Net2 initialization, higher multipole terms and validation checkpoint selection."""
+"""Control AP-Net2 initialization, higher multipole terms and validation checkpoint
+selection.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +17,9 @@ _CHECKPOINT_METRICS = {"component_mse", "total_mae"}
 
 
 def validate_parameter_initialization(value: str) -> ParameterInitialization:
-    """Accept ``pytorch`` or ``tensorflow`` and raise ValueError for any other initialization mode."""
+    """Accept ``pytorch`` or ``tensorflow`` and raise ValueError for any other
+    initialization mode.
+    """
     if value not in _PARAMETER_INITIALIZATIONS:
         raise ValueError(
             "parameter initialization must be one of "
@@ -25,21 +29,27 @@ def validate_parameter_initialization(value: str) -> ParameterInitialization:
 
 
 class APNetLazyLinear(nn.LazyLinear):
-    """Delay input-size inference while keeping the configured PyTorch or TensorFlow initialization policy."""
+    """Delay input-size inference while keeping the configured PyTorch or TensorFlow
+    initialization policy.
+    """
 
     def __init__(
         self,
         out_features: int,
         parameter_initialization: ParameterInitialization,
     ) -> None:
-        """Validate the initialization convention now and infer the input width on first use."""
+        """Validate the initialization convention now and infer the input width on first
+        use.
+        """
         self.parameter_initialization = validate_parameter_initialization(
             parameter_initialization
         )
         super().__init__(out_features)
 
     def reset_parameters(self) -> None:
-        """Apply PyTorch initialization, then Xavier uniform and zero bias for materialized TensorFlow-mode weights."""
+        """Apply PyTorch initialization, then Xavier uniform and zero bias for
+        materialized TensorFlow-mode weights.
+        """
         super().reset_parameters()
         if (
             getattr(self, "parameter_initialization", "pytorch") == "tensorflow"
@@ -51,7 +61,9 @@ class APNetLazyLinear(nn.LazyLinear):
 
 
 def initialize_tensorflow_defaults(module: nn.Module) -> None:
-    """Set a non-lazy linear layer to Xavier uniform or an embedding to uniform values between ±0.05."""
+    """Set a non-lazy linear layer to Xavier uniform or an embedding to uniform values
+    between ±0.05.
+    """
     if isinstance(module, nn.LazyLinear):
         return
     if isinstance(module, nn.Linear):
@@ -125,7 +137,9 @@ def checkpoint_score(
     component_mse: torch.Tensor,
     total_mae: torch.Tensor,
 ) -> torch.Tensor:
-    """Select component MSE or total MAE by metric name, raising ValueError for any other key."""
+    """Select component MSE or total MAE by metric name, raising ValueError for any
+    other key.
+    """
     if metric not in _CHECKPOINT_METRICS:
         raise ValueError(
             f"checkpoint metric must be one of {sorted(_CHECKPOINT_METRICS)}, "

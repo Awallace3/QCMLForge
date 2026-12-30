@@ -43,7 +43,9 @@ from .ap2_atom_model import (
 class AtomHirshfeldMPNN(MessagePassing):
     """Update multipoles and two scalar properties on an atomic graph."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
-        """Extend the multipole architecture with volume-ratio and valence-width updates at each message step."""
+        """Extend the multipole architecture with volume-ratio and valence-width updates
+        at each message step.
+        """
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -144,7 +146,9 @@ class AtomHirshfeldMPNN(MessagePassing):
         }
 
     def get_model_info(self):
-        """Describe the joint multipole, volume-ratio and width readouts and count their parameters."""
+        """Describe the joint multipole, volume-ratio and width readouts and count their
+        parameters.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -170,7 +174,9 @@ class AtomHirshfeldMPNN(MessagePassing):
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
-        """Build a sequential network with one linear map per adjacent width pair and optional activations."""
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -179,7 +185,9 @@ class AtomHirshfeldMPNN(MessagePassing):
         return nn.Sequential(*layers)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
-        """Combine initial and current endpoint embeddings, radial outer products and basis channels for each edge."""
+        """Combine initial and current endpoint embeddings, radial outer products and
+        basis channels for each edge.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -392,7 +400,9 @@ class AtomHirshfeldMPNN(MessagePassing):
 
 
 def unwrap_model(model):
-    """Return the wrapped module for DistributedDataParallel and leave other objects unchanged."""
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
@@ -504,7 +514,9 @@ class AtomHirshfeldModel:
         return
 
     def set_pretrained_model(self, model_path):
-        """Load compatible weights from a local checkpoint into the existing network and return self."""
+        """Load compatible weights from a local checkpoint into the existing network and
+        return self.
+        """
         checkpoint = model_io.load_checkpoint(model_path)
         version = model_io.get_checkpoint_version(checkpoint)
 
@@ -523,7 +535,9 @@ class AtomHirshfeldModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """Return a v2 AtomHirshfeldMPNN checkpoint with the joint network's configuration and optional metadata."""
+        """Return a v2 AtomHirshfeldMPNN checkpoint with the joint network's
+        configuration and optional metadata.
+        """
         return model_io.create_checkpoint(
             model=self.model,
             config=model_io.unwrap_model(self.model).get_config(),
@@ -532,12 +546,16 @@ class AtomHirshfeldModel:
         )
 
     def save_model(self, path: str, metadata: dict | None = None) -> None:
-        """Write a versioned state dictionary and architecture to ``path`` with optional metadata."""
+        """Write a versioned state dictionary and architecture to ``path`` with optional
+        metadata.
+        """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
-        """Enable dynamic Dynamo capture settings and replace the network with a compiled module."""
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -608,7 +626,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
-        """Return summed loss followed by signed residual tensors for charge, dipole, quadrupole, volume ratio and valence width, in that order."""
+        """Return summed loss followed by signed residual tensors for charge, dipole,
+        quadrupole, volume ratio and valence width, in that order.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t, hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -619,7 +639,9 @@ class AtomHirshfeldModel:
         total_loss = 0.0
 
         def _concat_or_empty(error_tensors):
-            """Concatenate residuals along the first axis or return an empty vector if no batches contributed."""
+            """Concatenate residuals along the first axis or return an empty vector if
+            no batches contributed.
+            """
             if error_tensors:
                 return torch.cat(error_tensors)
             return torch.empty(0)
@@ -686,7 +708,9 @@ class AtomHirshfeldModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
-        """Print train and evaluation errors before optimization and return the evaluation loss."""
+        """Print train and evaluation errors before optimization and return the
+        evaluation loss.
+        """
         t1 = time.time()
 
         def _mean_abs(error_tensor):
@@ -752,7 +776,9 @@ class AtomHirshfeldModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """Update the model and return summed batch loss followed by local MAEs for charge, dipole, quadrupole, volume ratio and valence width."""
+        """Update the model and return summed batch loss followed by local MAEs for
+        charge, dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -805,7 +831,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """Apply optimizer steps on this rank and return reduced loss and global MAEs for charge, dipole, quadrupole, volume ratio and valence width."""
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs
+        for charge, dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -884,7 +912,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
-        """Evaluate without updates and return local loss and MAEs for charge, dipole, quadrupole, volume ratio and valence width."""
+        """Evaluate without updates and return local loss and MAEs for charge, dipole,
+        quadrupole, volume ratio and valence width.
+        """
         self.model.eval()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -935,7 +965,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """Combine evaluation losses and absolute errors across ranks for charge, dipole, quadrupole, volume ratio and valence width."""
+        """Combine evaluation losses and absolute errors across ranks for charge,
+        dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1024,7 +1056,10 @@ class AtomHirshfeldModel:
         pin_memory,
         num_workers,
     ):
-        """Run the distributed Adam loop on one rank, fitting charge, dipole, quadrupole, volume ratio and valence width."""
+        """Run the distributed Adam loop on one rank, fitting charge, dipole,
+        quadrupole, volume ratio and valence width.
+        """
+        # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -1181,7 +1216,9 @@ class AtomHirshfeldModel:
         num_workers,
         skip_compile=False,
     ):
-        """Optimize charge, dipole, quadrupole, volume ratio and valence width with Adam on one device."""
+        """Optimize charge, dipole, quadrupole, volume ratio and valence width with Adam
+        on one device.
+        """
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -1542,7 +1579,9 @@ class AtomHirshfeldModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """Unpack a six-output graph model into three multipoles, volume ratios, valence widths and hidden states."""
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence
+        widths and hidden states.
+        """
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )
