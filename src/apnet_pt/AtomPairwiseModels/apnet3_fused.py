@@ -160,6 +160,7 @@ class DistanceLayer(nn.Module):
 
 
 class APNet3_AtomType_MPNN(nn.Module):
+    """Read atom-type properties from fused monomer graphs and form directional interaction features."""
     def __init__(
         self,
         dimer_prop_model: DimerProp,
@@ -657,6 +658,7 @@ class APNet3_AtomType_MPNN(nn.Module):
 
 
 class APNet3_AtomType_Model:
+    """Manage the atom-type and classical submodels used by the AP-Net3 dimer readout."""
     def __init__(
         self,
         dataset=None,
@@ -2161,6 +2163,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Train the fused atom-type readout with Adam on one distributed rank."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"

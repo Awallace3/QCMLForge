@@ -200,6 +200,7 @@ def unwrap_model(model):
 
 
 class APNet3_AtomType_MPNN(nn.Module):
+    """Read atom-type properties from fused monomer graphs and form directional interaction features."""
     def __init__(
         self,
         dimer_prop_model: DimerProp,
@@ -654,6 +655,7 @@ class APNet3_AtomType_MPNN(nn.Module):
 
 
 class APNet3_AtomType_Model:
+    """Manage the atom-type and classical submodels used by the AP-Net3 dimer readout."""
     def __init__(
         self,
         dataset=None,

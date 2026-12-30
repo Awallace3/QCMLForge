@@ -725,7 +725,15 @@ class APNet2_MPNN(nn.Module):
 
 
 class APNet2Model:
-    """Run a shared atom model on each monomer before training or evaluating the pair model."""
+    """Predict dimer energies using a shared atom network and a distinct pair network.
+
+    An ``atom_model`` supplies atomic properties, **not** trained pair
+    weights. Without ``pre_trained_model_path`` the pair network is newly
+    initialized. An embedded atom model in a v2 pair checkpoint takes
+    precedence over an external atom checkpoint. CUDA is used if available
+    unless ``use_GPU=False``. The default ``ignore_database_null=True``
+    permits inference without opening a training dataset.
+    """
     def __init__(
         self,
         dataset=None,
@@ -1235,6 +1243,7 @@ class APNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Unpack both monomers, their multipoles and the four edge sets into the pair network."""
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -2106,6 +2115,7 @@ units angstrom
         adam_eps=1e-8,
         checkpoint_metric="component_mse",
     ):
+        """Train one distributed rank on component labels and select checkpoints on rank zero."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2298,7 +2308,7 @@ units angstrom
         checkpoint_metric="component_mse",
         random_seed=42,
     ):
-        # (1) Compile Model
+        """Run Adam on one device, retaining the best validation model after the final epoch."""
         rank_device = self.device
         # self.model.to(rank_device)
         batch = self.example_input()
@@ -2514,27 +2524,52 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        Train the APNet2Model on a dataset using single-process or multi-process (DDP) execution.
+        """Train a pair model on SAPT components or, in transfer mode, their sum.
 
-        Parameters:
-            dataset (Dataset | list, optional): If provided, overrides the model's dataset. Can be a single dataset or a [train, test] pair.
-            n_epochs (int): Number of training epochs.
-            lr (float): Initial learning rate.
-            split_percent (float): Fraction of `dataset` to use for training when a single dataset is provided (0-1).
-            model_path (str | None): Directory path where training results and checkpoints will be saved.
-            shuffle (bool): Whether to shuffle dataset indices before splitting and batching.
-            dataloader_num_workers (int): Number of worker processes for data loading in DataLoader.
-            world_size (int): Number of processes for distributed training; if >1 runs DDP training via mp.spawn.
-            omp_num_threads_per_process (int): Value to set OMP_NUM_THREADS for each training process.
-            lr_decay (callable | None): Learning rate scheduler or decay configuration passed to training routines (optional).
-            random_seed (int): RNG seed used to initialize numpy permutation for dataset shuffling/splitting.
-            skip_compile (bool): If True, skip optional torch.compile model compilation in single-process training.
-            transfer_learning (bool): If True, run training in transfer-learning mode (alters loss/aggregation behavior).
-            include_total_mse (bool): If True, add an extra MSE term on the total energy in addition to the four component terms.
+        Parameters
+        ----------
+        dataset : Dataset, list or None, optional
+            Override the harness dataset. A list supplies training and evaluation
+            sets. Batch size comes from ``training_batch_size`` on the training
+            set; prebatched loading uses one record per step.
+        n_epochs : int, optional
+            Training epochs, default 50.
+        lr : float, optional
+            Initial Adam learning rate, default 0.0005.
+        split_percent : float, optional
+            Fraction of a single dataset used for training, default 0.9.
+        model_path : path-like or None, optional
+            Output path for an improved validation checkpoint.
+        shuffle : bool, optional
+            Permute dataset indices, default True.
+        dataloader_num_workers : int, optional
+            Loader workers per process, default 4.
+        world_size : int, optional
+            Number of training processes, default 1.
+        omp_num_threads_per_process : int, optional
+            OpenMP threads per process, default 6.
+        lr_decay : float or None, optional
+            Enable inverse-time decay with a nonzero rate.
+        random_seed : int, optional
+            NumPy seed for splitting and single-process loader seed, default 42.
+        skip_compile : bool, optional
+            Skip compilation on the single-process route.
+        transfer_learning : bool, optional
+            Train on scalar totals instead of four labels in single-process mode.
+        include_total_mse : bool, optional
+            Add an MSE on component sums when training on component labels.
+        adam_eps : float, optional
+            Adam denominator epsilon, default ``1e-8``.
+        checkpoint_metric : str, optional
+            ``"component_mse"`` selects validation loss; ``"total_mae"``
+            selects the mean absolute total error.
+        wandb_config : WandbConfig or None, optional
+            Optional tracking configuration for the primary process.
 
-        Returns:
-            None
+        Raises
+        ------
+        ValueError
+            If no dataset is available or checkpoint scoring rejects the metric.
         """
         if dataset is not None:
             self.dataset = dataset

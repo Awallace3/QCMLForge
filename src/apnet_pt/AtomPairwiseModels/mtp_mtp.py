@@ -69,6 +69,7 @@ def _polarizability_table_on_device(
 
 
 class NoisyConstantEmbedding(nn.Embedding):
+    """Sample embedding rows around a common or element-specific mean with Gaussian noise."""
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
@@ -92,6 +93,7 @@ class NoisyConstantEmbedding(nn.Embedding):
 
 
 class DimerProp(nn.Module):
+    """Dispatch classical pair calculations using the selected atomic-property model and interaction terms."""
     def __init__(
         self,
         ATParam,
@@ -118,6 +120,7 @@ class DimerProp(nn.Module):
         return
 
     def set_d3_damping_parameters(self, d3_damping_parameters=None):
+        """Replace the stored D3 parameter mapping with a resolved named set or default-based overrides."""
         self.d3_damping_parameters = resolve_d3_damping_parameters(
             d3_damping_parameters
         )
@@ -823,6 +826,7 @@ def load_dimer_prop_from_checkpoint(
 
 
 class AtomTypeParamNN(nn.Module):
+    """Append learned per-atom parameters to the outputs of a supplied atomic network."""
     def __init__(
         self,
         atom_model: AtomMPNN = AtomMPNN(),
@@ -1017,6 +1021,7 @@ class AtomTypeParamNN(nn.Module):
 
 
 def get_distances(RA, RB, e_source, e_target):
+    """Return clamped pair distances and the original B-minus-A displacement vectors."""
     RA_source = RA.index_select(0, e_source)
     RB_target = RB.index_select(0, e_target)
     dR_xyz = RB_target - RA_source
@@ -1325,6 +1330,12 @@ def mtp_elst(
     e_AB_target,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
 ):
+    """Compute per-edge electrostatics in kcal/mol for ångström geometries.
+
+    Nuclear charges are subtracted from ``qA`` and ``qB`` **in place**.
+    The final sum includes the corresponding nuclear terms. Pass copies
+    to preserve original atomic charges.
+    """
     dR_ang, dR_xyz_ang = get_distances(RA, RB, e_AB_source, e_AB_target)
     dR = dR_ang / constants.au2ang
     dR_xyz = dR_xyz_ang / constants.au2ang
@@ -2731,6 +2742,7 @@ def isolate_atom_parameter_predictions(batch, output):
 
 
 def isolate_atom_parameter_predictions_ap3(batch, output):
+    """Split charge, dipole, quadrupole, hidden states, volume ratio, width and parameters into seven molecule lists."""
     batch_size = batch.natom_per_mol.size(0)
     q = output[0]
     mu = output[1]
@@ -2760,6 +2772,7 @@ def isolate_atom_parameter_predictions_ap3(batch, output):
 
 
 class AM_DimerParam_Model:
+    """Fit atomic parameters against classical dimer interaction targets."""
     def __init__(
         self,
         dataset=None,
@@ -3151,6 +3164,7 @@ class AM_DimerParam_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Evaluate the model on stored batches without collecting outputs."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -3182,6 +3196,7 @@ class AM_DimerParam_Model:
         model_id=None,
         ap2_fused: bool = False,
     ):
+        """Load pair weights by path or legacy member index, optionally restore atom weights, and return self."""
         if model_id is not None:
             ensemble_prefix = "ap2-fused_ensemble" if ap2_fused else "ap2_ensemble"
             ap2_model_path = resolve_pretrained_path(
@@ -3515,6 +3530,13 @@ class AM_DimerParam_Model:
         verbose=False,
         model_type="atom_model",
     ):
+        """Return separate lists of monomer A and B property tuples in dimer order.
+
+        ``am_type`` selects five fields for ``ap2`` or seven for ``ap3``.
+        The model selection controls cutoff lookup and device placement;
+        both forward calls use ``self.model``. Supply an explicit ångström
+        cutoff if none is defined. Unknown atom types raise ValueError.
+        """
         output_A = []
         output_B = []
         if model_type == "atom_model":
@@ -3584,6 +3606,7 @@ class AM_DimerParam_Model:
         mol=None,
         r_cut=5.0,
     ):
+        """Build one example dimer input with a 5 Å default cutoff."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -3954,6 +3977,12 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Train classical dimer parameters in one process.
+
+        Batch size comes from the training dataset. The learning-rate decay
+        argument is not implemented. ``world_size`` above one raises
+        NotImplementedError.
+        """
         print("NOTE: lr_decay is not implemented.")
         if dataset is not None:
             self.dataset = dataset
@@ -4056,6 +4085,7 @@ units angstrom
 
 ### Atom Type Model Wrapper ####
 class AtomTypeParamModel:
+    """Fit volume ratios and valence widths with an atomic parameter model."""
     def __init__(
         self,
         dataset=None,
@@ -4193,6 +4223,7 @@ class AtomTypeParamModel:
         return
 
     def set_pretrained_model(self, model_path):
+        """Restore a local state dictionary and return the updated harness."""
         checkpoint = model_io.load_checkpoint(model_path, map_location=self.device)
         model_state_dict = model_io.load_state_dict_from_checkpoint(checkpoint)
         self.model.load_state_dict(model_state_dict)
@@ -4346,6 +4377,7 @@ class AtomTypeParamModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
+        """Return summed loss followed by signed residual tensors for volume ratio and valence width, in that order."""
         hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -4387,6 +4419,7 @@ class AtomTypeParamModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
+        """Print train and evaluation errors before optimization and return the evaluation loss."""
         t1 = time.time()
         with torch.no_grad():
             (
@@ -4427,6 +4460,7 @@ class AtomTypeParamModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Update the model and return summed batch loss followed by local MAEs for volume ratio and valence width."""
         self.model.train()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4464,6 +4498,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs for volume ratio and valence width."""
         self.model.train()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4515,6 +4550,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Evaluate without updates and return local loss and MAEs for volume ratio and valence width."""
         self.model.eval()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4550,6 +4586,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Combine evaluation losses and absolute errors across ranks for volume ratio and valence width."""
         self.model.eval()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4614,7 +4651,7 @@ class AtomTypeParamModel:
         pin_memory,
         num_workers,
     ):
-        # print(f"{self.device.type = }")
+        """Run the distributed Adam loop on one rank, fitting volume ratio and valence width."""
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -4744,6 +4781,7 @@ class AtomTypeParamModel:
         num_workers,
         skip_compile=False,
     ):
+        """Optimize volume ratio and valence width with Adam on one device."""
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -4858,6 +4896,12 @@ class AtomTypeParamModel:
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit volume ratio and valence width from labeled graphs.
+
+        An explicit dataset replaces the harness dataset. A single dataset is
+        partitioned using ``split_percent``. ``world_size`` above one selects
+        distributed training. Missing data raises ValueError.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -4976,6 +5020,12 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Run the six-output model adapter and detach predictions to CPU.
+
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states. By default the adapter splits predictions by
+        molecule. Requires a network returning all six fields.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hfvrA, vwA, hlistA = self.model_predict(batch)
@@ -5001,6 +5051,12 @@ class AtomTypeParamModel:
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group six-output model predictions by batch and molecule.
+
+        The final batch may contain empty molecule slots. Hidden states stay
+        batched. The loader ignores ``dataloader_num_workers`` and multiple
+        processes raise NotImplementedError.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
@@ -5042,6 +5098,7 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
+        """Collect one tuple per molecule from a network returning multipoles, volume ratios, valence widths and hidden states."""
         output = []
         mol_data = []
         cnt = 0
@@ -5083,20 +5140,7 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """
-        Run the atom-level model on a batch and return predicted per-atom multipole parameters and related atom properties.
-
-        Parameters:
-            data: A batched graph or input compatible with the wrapped atom model containing node features and batch indices.
-
-        Returns:
-            charge: Per-atom monopole (charge) tensor.
-            dipole: Per-atom dipole tensor.
-            qpole: Per-atom quadrupole (or higher multipole) tensor.
-            hirshfeld_volume_ratios: Per-atom Hirshfeld volume ratio tensor used for scaling polarizabilities.
-            valence_widths: Per-atom valence-width tensor used in overlap/width corrections.
-            hlist: Internal per-atom feature list (message-passing hidden states) used by downstream readouts.
-        """
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence widths and hidden states."""
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )

@@ -1509,6 +1509,7 @@ class APNet3D3_AtomType_Model:
         print(model_tree_string(self, unicode=True))
 
     def compile_model(self):
+        """Prepare an example on the target device and replace the network with a dynamic compiled module."""
         self.model.to(self.device)
         batch = self.example_input()
         batch.to(self.device)
@@ -1532,6 +1533,12 @@ class APNet3D3_AtomType_Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
+        """Load a compatible state dictionary into the current network and return self.
+
+        A ``model_id`` overrides the path and looks up an **AP-Net2 fused**
+        filename, not a dedicated AP-Net3-D3 ensemble. ``am_model_path`` is
+        unused. Omitting both the index and ``ap2_model_path`` raises ValueError.
+        """
         if model_id is not None:
             ap2_model_path = resolve_pretrained_path(
                 f"ap2-fused_ensemble/ap2_{model_id}.pt"
@@ -2183,6 +2190,17 @@ class APNet3D3_AtomType_Model:
         r_cut_im=None,
         verbose=False,
     ):
+        """Inspect both submodels and energy decompositions for QCElemental dimers.
+
+        This diagnostic recomputes classical and atomic predictions. In the
+        returned dictionary, ``predictions`` holds the four dimer components
+        in kcal/mol and ``pairwise_energies`` the atom-pair decompositions.
+        ``classical_components`` separates electrostatics, induction and
+        dispersion. ``submodel_properties`` holds A and B per-molecule
+        records, including multipoles and hidden states. The AB and BA
+        features, distance factors, dimer indices and counts are grouped by
+        batch, not molecule.
+        """
         print(
             "Warning: predict_qcel_mols_properties is not for performance; "
             "it recomputes extra submodel outputs to return all properties."
@@ -2837,6 +2855,7 @@ units angstrom
         end_lr=None,
         include_total_mse=False,
     ):
+        """Run the distributed AP-Net3-D3 Adam loop for one rank and evaluate total energy MAE."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -3089,7 +3108,7 @@ units angstrom
         transfer_learning=False,
         include_total_mse=False,
     ):
-        # (1) Compile Model
+        """Fit AP-Net3-D3 on one device and restore the selected model after training."""
         rank_device = self.device
         # self.model.to(rank_device)
         batch = self.example_input()

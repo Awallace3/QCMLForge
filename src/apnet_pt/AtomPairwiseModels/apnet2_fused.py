@@ -432,6 +432,7 @@ class APNet2_AM_MPNN(nn.Module):
 
     @torch.compile
     def readouts(self, H):
+        """Concatenate the four directional readouts in electrostatics, exchange, induction, dispersion order."""
         return torch.cat(
             [
                 self.readout_layer_elst(H),

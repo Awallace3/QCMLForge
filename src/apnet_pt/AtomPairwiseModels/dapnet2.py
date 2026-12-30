@@ -47,6 +47,7 @@ from copy import deepcopy
 
 
 class APNet2_dAPNet2_MPNN(nn.Module):
+    """Evaluate AP-Net2 and a scalar correction readout in the same forward pass."""
     def __init__(
         self,
         apnet2_model: APNet2_MPNN,
@@ -173,31 +174,12 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         quadB,
         hlistB,
     ):
-        """
-        Compute per-dimer energy outputs by running the inner APNet2 model and applying the frozen readout to short-range interaction embeddings.
+        """Return a delta column followed by five AP-Net2 intermediates.
 
-        Parameters:
-            ZA (Tensor): Atomic numbers for monomer A, batched for all dimers.
-            RA (Tensor): Positions for atoms in monomer A.
-            ZB (Tensor): Atomic numbers for monomer B.
-            RB (Tensor): Positions for atoms in monomer B.
-            e_ABsr_source, e_ABsr_target (Tensor): Short-range intermolecular edge index tensors (source and target).
-            dimer_ind (Tensor): Mapping from short-range edge/global entries to dimer indices used for aggregation.
-            e_ABlr_source, e_ABlr_target (Tensor): Long-range intermolecular edge index tensors (source and target).
-            dimer_ind_lr (Tensor): Mapping for long-range entries to dimer indices.
-            e_AA_source, e_AA_target (Tensor): Intramonomer edge indices for monomer A.
-            e_BB_source, e_BB_target (Tensor): Intramonomer edge indices for monomer B.
-            total_charge_A, total_charge_B (Tensor): Total charges for monomer A and B for each dimer.
-            qA, muA, quadA, hlistA (Tensor): Predicted atomic multipole and descriptor arrays for monomer A.
-            qB, muB, quadB, hlistB (Tensor): Predicted atomic multipole and descriptor arrays for monomer B.
-
-        Returns:
-            E_output (Tensor): Per-dimer aggregated energy tensor expanded to match the original number of dimers; shape (ndimer, C) where C is readout output channels.
-            E_sr (Tensor): Short-range energy contributions from the inner APNet2 model prior to readout aggregation.
-            E_elst_sr (Tensor): Short-range electrostatic energy components from the inner APNet2 model.
-            E_elst_lr (Tensor): Long-range electrostatic energy components from the inner APNet2 model.
-            hAB (Tensor): Short-range embedding/features for interactions A->B produced by the inner APNet2 model.
-            hBA (Tensor): Short-range embedding/features for interactions B->A produced by the inner APNet2 model.
+        The first output is the sum of distance-weighted directional readouts
+        per dimer, not the backbone energy plus that sum. It is followed by
+        learned short-range terms, short- and long-range electrostatic terms
+        and the two directional feature matrices.
         """
         E_pairmodel, E_sr, E_elst_sr, E_elst_lr, hAB, hBA, cutoff = self.apnet2_model(
             ZA,
@@ -251,6 +233,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
 
 
 class dAPNet2_MPNN(nn.Module):
+    """Map precomputed directional AP-Net2 features to a scalar delta per dimer."""
     def __init__(
         self,
         n_neuron=128,
@@ -325,18 +308,11 @@ class dAPNet2_MPNN(nn.Module):
         dimer_ind,
         ndimer,
     ):
-        """
-        Compute aggregated per-dimer energy predictions from pairwise readout embeddings.
+        """Sum AB and BA readouts after weighting each pair by ``cutoff``.
 
-        Parameters:
-            h_AB (Tensor): Readout embeddings for AB-directed pairs.
-            h_BA (Tensor): Readout embeddings for BA-directed pairs.
-            cutoff (Tensor or float): Per-pair multiplicative cutoff weights applied to predicted pair energies.
-            dimer_ind (LongTensor): 1D index tensor mapping each pair row to a dimer index for aggregation.
-            ndimer (int): Total number of dimers in the original batch; determines the first dimension of the output.
-
-        Returns:
-            Tensor: Aggregated energy tensor of shape (ndimer, C) where C is the number of output channels from the readout; each row is the sum of scaled pair contributions for that dimer.
+        ``h_AB`` and ``h_BA`` have one row per short-range pair. ``dimer_ind``
+        must be a nonempty vector of zero-based dimer indices. Returns shape
+        ``(ndimer, 1)`` with zero rows for dimers without contributions.
         """
         EAB_sr = self.readout_layer_energy(h_AB)
         EBA_sr = self.readout_layer_energy(h_BA)
@@ -355,6 +331,7 @@ class dAPNet2_MPNN(nn.Module):
 
 
 class APNet2_dAPNet2Model:
+    """Fit or evaluate the combined AP-Net2 backbone and delta readout on dimer graphs."""
     def __init__(
         self,
         apnet2_mpnn,
@@ -591,7 +568,7 @@ class APNet2_dAPNet2Model:
         return
 
     def compile_model(self):
-        # self.model.to(self.device)
+        """Configure Dynamo capture and compile the combined model in place."""
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
         torch._dynamo.config.capture_scalar_outputs = False
@@ -739,6 +716,7 @@ class APNet2_dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Pass graph edges and monomer properties to the combined backbone and delta readout."""
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -858,6 +836,7 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Return a float64 delta column of shape ``(N, 1)`` for N dimers using graph cutoffs in ångströms."""
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         predictions = np.zeros((len(mol_data), 1))
         for i in range(0, len(mol_data), batch_size):
@@ -940,6 +919,7 @@ class APNet2_dAPNet2Model:
         return predictions
 
     def example_input(self):
+        """Prepare a water dimer graph with atomic predictions for the combined model."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -1165,6 +1145,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Fit signed energy differences on one distributed rank using Adam."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1323,7 +1304,7 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
-        # (1) Compile Model
+        """Optimize the combined delta model on one device and restore the selected model."""
         rank_device = self.device
         self.model.to(rank_device)
         batch = self.example_input()
@@ -1579,6 +1560,7 @@ units angstrom
 
 
 class dAPNet2Model:
+    """Fit scalar energy differences from cached pair features or obtain them from an AP-Net2 harness."""
     def __init__(
         self,
         apnet2_model=None,
@@ -1793,6 +1775,7 @@ class dAPNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored feature batches in evaluation mode without retaining predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1811,6 +1794,11 @@ class dAPNet2Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
+        """Load AP-Net2 and atom backbone weights, not delta readout weights.
+
+        Provide both local paths or a legacy ensemble index. The index takes
+        precedence. Returns self after loading state into both backbone objects.
+        """
         if model_id is not None:
             model_paths = resolve_pretrained_paths(
                 [
@@ -1932,6 +1920,7 @@ class dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Forward cached directional features, pair weights, dimer indices and count to the delta network."""
         return self.model(
             h_AB=batch.h_AB,
             h_BA=batch.h_BA,
@@ -2015,6 +2004,7 @@ class dAPNet2Model:
         return predictions
 
     def example_input(self):
+        """Build an example of the cached hidden-feature input from a water dimer."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -2237,6 +2227,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Train the feature-only delta readout with distributed Adam updates on this rank."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2395,7 +2386,7 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
-        # (1) Compile Model
+        """Fit the scalar readout on stored directional features with one Adam optimizer."""
         rank_device = self.device
         self.model.to(rank_device)
         batch = self.example_input()

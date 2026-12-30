@@ -514,7 +514,15 @@ def isolate_atomic_property_predictions_q_mu_theta_hlist_hfvr_vw(batch, output):
 
 
 class AtomModel:
-    """Train an atomic network or predict monomer multipoles from QCElemental molecules."""
+    """Train a monomer network or predict multipoles with a single checkpoint.
+
+    With no checkpoint, the architecture arguments initialize an untrained
+    ``AtomMPNN``. Use ``pre_trained_model_path`` to reconstruct a trained
+    network, or load matching weights with :meth:`set_pretrained_model`.
+    CUDA is used when available unless ``use_GPU=False``. No dataset is
+    built by default; pass one directly or set ``ignore_database_null=False``
+    and configure the dataset root and specification.
+    """
     def __init__(
         self,
         dataset=None,
@@ -903,6 +911,7 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three per-component MAEs."""
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -943,6 +952,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs across ranks."""
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1029,6 +1039,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3 and 9 entries per atom."""
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1080,7 +1091,7 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
-        # print(f"{self.device.type = }")
+        """Fit atomic moments on one distributed rank; only rank zero writes validation checkpoints."""
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -1214,6 +1225,7 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
+        """Optimize the sum of three atomic MSEs with Adam, saving improvements when a path is configured."""
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -1308,6 +1320,43 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit atomic multipoles using Adam and optionally save validation improvements.
+
+        Parameters
+        ----------
+        dataset : Dataset, list or None, optional
+            Override the harness dataset. A list supplies training and evaluation
+            datasets in that order; a single dataset is partitioned by index.
+        n_epochs : int, optional
+            Epoch count, default 500.
+        batch_size : int, optional
+            Molecules per loader batch, default 16.
+        lr : float, optional
+            Initial Adam learning rate, default 0.0005.
+        split_percent : float, optional
+            Fraction allocated to training for an unsplit dataset, default 0.9.
+        model_path : path-like or None, optional
+            Destination for improved checkpoints. None disables that file.
+        skip_compile : bool, optional
+            Bypass model compilation, default False.
+        shuffle : bool, optional
+            Permute indices before selection, default True.
+        dataloader_num_workers : int, optional
+            Data loading workers per process, default zero.
+        world_size : int, optional
+            Use one process by default; larger values spawn distributed workers.
+        omp_num_threads_per_process : int or None, optional
+            Written to ``OMP_NUM_THREADS`` as a string.
+        random_seed : int, optional
+            Seed NumPy and PyTorch when nonzero, default 42.
+        wandb_config : WandbConfig or None, optional
+            Optional run tracking configuration.
+
+        Raises
+        ------
+        ValueError
+            If neither the harness nor the call supplies a dataset.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -1468,6 +1517,14 @@ units angstrom
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group multipoles into batches, then by molecule within each batch.
+
+        The last batch can contain empty trailing molecule slots. Hidden
+        states are not regrouped. ``world_size`` above one raises
+        NotImplementedError and ``dataloader_num_workers`` is not forwarded.
+        This legacy route calls ``model_predict`` rather than the batch
+        prediction interface.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:

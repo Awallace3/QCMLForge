@@ -166,6 +166,7 @@ class AtomTypeParamMPNN(nn.Module):
                     param.fill_(value)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Combine initial and current endpoint embeddings, radial outer products and basis channels for each edge."""
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -359,6 +360,7 @@ class AtomTypeParamModel:
         return
 
     def set_pretrained_model(self, model_path):
+        """Load a local checkpoint into the current parameter network in place and return None."""
         checkpoint = torch.load(model_path)
         if "_orig_mod" not in list(self.model.state_dict().keys())[0]:
             model_state_dict = {
@@ -442,6 +444,7 @@ class AtomTypeParamModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
+        """Return summed loss followed by signed residual tensors for volume ratio and valence width, in that order."""
         hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -483,6 +486,7 @@ class AtomTypeParamModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
+        """Print train and evaluation errors before optimization and return the evaluation loss."""
         t1 = time.time()
         with torch.no_grad():
             (
@@ -523,6 +527,7 @@ class AtomTypeParamModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Update the model and return summed batch loss followed by local MAEs for volume ratio and valence width."""
         self.model.train()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -560,6 +565,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs for volume ratio and valence width."""
         self.model.train()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -611,6 +617,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Evaluate without updates and return local loss and MAEs for volume ratio and valence width."""
         self.model.eval()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -646,6 +653,7 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Combine evaluation losses and absolute errors across ranks for volume ratio and valence width."""
         self.model.eval()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -710,7 +718,7 @@ class AtomTypeParamModel:
         pin_memory,
         num_workers,
     ):
-        # print(f"{self.device.type = }")
+        """Run the distributed Adam loop on one rank, fitting volume ratio and valence width."""
         if self.device.type == "cpu":
             # rank = "cpu"
             rank_device = "cpu"
@@ -846,6 +854,7 @@ class AtomTypeParamModel:
         num_workers,
         skip_compile=False,
     ):
+        """Optimize volume ratio and valence width with Adam on one device."""
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -966,6 +975,12 @@ class AtomTypeParamModel:
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit volume ratio and valence width from labeled graphs.
+
+        An explicit dataset replaces the harness dataset. A single dataset is
+        partitioned using ``split_percent``. ``world_size`` above one selects
+        distributed training. Missing data raises ValueError.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -1079,6 +1094,12 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Run the six-output model adapter and detach predictions to CPU.
+
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states. By default the adapter splits predictions by
+        molecule. Requires a network returning all six fields.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hfvrA, vwA, hlistA = self.model_predict(batch)
@@ -1104,6 +1125,12 @@ class AtomTypeParamModel:
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group six-output model predictions by batch and molecule.
+
+        The final batch may contain empty molecule slots. Hidden states stay
+        batched. The loader ignores ``dataloader_num_workers`` and multiple
+        processes raise NotImplementedError.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
@@ -1190,6 +1217,7 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence widths and hidden states."""
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )

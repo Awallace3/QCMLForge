@@ -46,6 +46,7 @@ warnings.filterwarnings("ignore")
 
 
 class InducedDipoleMPNN(torch.nn.Module):
+    """Add an intramolecular polarization response to learned permanent atomic dipoles."""
     def __init__(
         self,
         atomtype_hfvr_model=AtomTypeParamMPNN(),
@@ -1185,6 +1186,7 @@ class InducedDipoleMPNN(torch.nn.Module):
 
 
 class InducedDipoleModel:
+    """Train an induced-dipole network and apply it to monomer graphs with full neighbor lists."""
     def __init__(
         self,
         dataset=None,
@@ -1853,24 +1855,7 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """
-        Perform a single-process training loop over `dataloader`, update model parameters, and compute mean absolute errors.
-
-        Processes each batch by moving it to `rank_device`, running a forward pass, computing per-property MSE losses (charges, dipoles, quadrupoles), backpropagating the sum loss, and applying an optimizer step. Tracks cumulative loss and absolute errors to produce per-atom mean absolute errors for charge, dipole, and quadrupole predictions.
-
-        Parameters:
-            rank (int): Process rank (unused for control flow but retained for API consistency).
-            dataloader (Iterable): Iterator that yields batches compatible with the model; each batch must provide `.to(device)` and contain `charges`, `dipoles`, and `quadrupoles` targets.
-            criterion: Loss function placeholder (not used; kept for API compatibility).
-            optimizer (torch.optim.Optimizer): Optimizer used for parameter updates.
-            rank_device (torch.device): Device to place batches and intermediate tensors on.
-
-        Returns:
-            total_loss (float): Sum of the per-batch losses accumulated over the dataloader.
-            charge_mae (float): Mean absolute error per atom for charges.
-            dipole_mae (float): Mean absolute error per atomic dipole component (averaged over 3 components).
-            qpole_mae (float): Mean absolute error per atomic quadrupole component (averaged over 9 components).
-        """
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three per-component MAEs."""
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -1915,22 +1900,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
-        """
-        Run one training epoch over `dataloader`, performing gradient updates and aggregating mean absolute errors.
-
-        Parameters:
-            rank (int): Process rank used for distributed reduction.
-            dataloader (Iterable): Yields batches compatible with the model; each batch must provide `.to(device)`, `.charges`, `.dipoles`, and `.quadrupoles`.
-            criterion: (ignored) Present for API compatibility but not used; loss is computed as sum of MSE on charges, dipoles, and quadrupoles.
-            optimizer (torch.optim.Optimizer): Optimizer used for parameter updates.
-            rank_device (torch.device): Device on which tensors and all-reduce operations are performed.
-
-        Returns:
-            total_loss (float): Sum of per-batch losses accumulated on this process (before cross-process reduction).
-            charge_mae (float): Global mean absolute error for charges (per-atom).
-            dipole_mae (float): Global mean absolute error for dipoles (per-atom, averaged over 3 components).
-            qpole_mae (float): Global mean absolute error for quadrupoles (per-atom, averaged over 9 components).
-        """
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs across ranks."""
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -2035,23 +2005,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
-        """
-        Evaluate the model on a dataloader and aggregate per-atom multipole errors across distributed ranks.
-
-        This runs the model in evaluation mode over all batches from `dataloader`, accumulates mean-squared losses and absolute errors for charges, dipoles, and quadrupoles, and uses distributed all-reduce to sum errors and loss across processes before computing final mean absolute errors.
-
-        Parameters:
-            rank (int): MPI/worker rank of the current process.
-            dataloader (Iterable): An iterable yielding batches compatible with the model.
-            criterion (callable): Optional loss function (not used by this evaluator; retained for API compatibility).
-            rank_device (torch.device): Device to place intermediate tensors for reduction (e.g., CUDA device for this rank).
-
-        Returns:
-            total_loss (torch.Tensor): Sum-reduced loss across all processes (tensor placed on `rank_device`).
-            charge_mae (float): Mean absolute error of atomic charges (per-atom).
-            dipole_mae (float): Mean absolute error of atomic dipoles (per-atom per-component; averaged over 3 components).
-            qpole_mae (float): Mean absolute error of atomic quadrupoles (per-atom per-component; averaged over 9 components).
-        """
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3 and 9 entries per atom."""
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -2443,23 +2397,11 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        Train the model on a dataset with optional splitting, single- or multi-process execution, and configurable hyperparameters.
+        """Fit permanent and induced atomic properties from a dataset or a train/test list.
 
-        Parameters:
-            dataset (Dataset or list, optional): Dataset to use for training. If omitted, uses self.dataset. If a list of two datasets is provided, the first is used for training and the second for testing.
-            n_epochs (int): Number of training epochs.
-            batch_size (int): Batch size for training.
-            lr (float): Learning rate.
-            split_percent (float): Fraction of `dataset` used for training when a single dataset is provided; the remainder is used for testing.
-            model_path (str, optional): Path where the model will be saved; stored to self.model_save_path if provided.
-            skip_compile (bool): If True, enables certain runtime settings to skip compile-time optimizations.
-            shuffle (bool): If True, shuffle datasets before splitting or sampling.
-            dataloader_num_workers (int): Number of worker processes for data loading in single-process mode.
-            world_size (int): Number of processes to use for training; values > 1 enable multi-process (distributed) training.
-            omp_num_threads_per_process (int or None): Number of OpenMP threads to set per process.
-            random_seed (int or None): Seed for NumPy and PyTorch RNGs; if falsy, deterministic seeding is not applied.
-
+        An explicit dataset overrides the harness source. ``split_percent``
+        partitions a single dataset. ``world_size`` above one launches
+        distributed training. Missing data raises ValueError.
         """
         self.model_save_path = model_path
         if self.model_save_path is not None:
@@ -2591,17 +2533,7 @@ units angstrom
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
-        """
-        Run the model on a single batch and return predicted atomic charges, dipoles, quadrupoles, and hidden states.
-
-        Parameters:
-            batch: A batched data object (molecule batch) suitable for the model's forward pass.
-            isolate_predictions (bool): If `True`, convert and return per-atom / per-molecule predictions using isolate_atomic_property_predictions; if `False`, return raw detached CPU tensors.
-
-        Returns:
-            If `isolate_predictions` is `True`: the value returned by isolate_atomic_property_predictions(batch, (qA, muA, thA, hlistA)) — isolated per-atom/per-molecule predictions.
-            If `isolate_predictions` is `False`: a tuple (qA, muA, thA, hlistA) of detached CPU tensors containing predicted charges, dipoles, quadrupoles, and hidden-state tensors, respectively.
-        """
+        """Return detached CPU multipoles and hidden states, split by molecule unless ``isolate_predictions=False``."""
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hlistA = self.model(batch)
@@ -2623,25 +2555,13 @@ units angstrom
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
-        """
-        Predict multipole outputs for the entire dataset in batch-sized chunks.
+        """Group multipoles into batches, then by molecule within each batch.
 
-        For each processed batch this returns a tuple of per-molecule collections:
-        - mol_charges: list of length `batch_size` where each element is a list of per-atom charge tensors for that molecule.
-        - mol_dipoles: list of length `batch_size` where each element is a list of per-atom dipole tensors for that molecule.
-        - mol_qpoles: list of length `batch_size` where each element is a list of per-atom quadrupole tensors for that molecule.
-        - hlists: the model's hidden-state outputs for the batch as returned by `model_predict`.
-
-        Parameters:
-            batch_size (int): Number of examples per batch used for prediction.
-            dataloader_num_workers (int): Number of workers passed to the data loader (unused by current AtomicDataLoader).
-            world_size (int): Number of processes to use; multi-process prediction is not implemented.
-
-        Raises:
-            NotImplementedError: If `world_size > 1` (multi-process output merging is not implemented).
-
-        Returns:
-            list: A list (one entry per batch) of tuples (mol_charges, mol_dipoles, mol_qpoles, hlists) described above.
+        The last batch can contain empty trailing molecule slots. Hidden
+        states are not regrouped. ``world_size`` above one raises
+        NotImplementedError and ``dataloader_num_workers`` is not forwarded.
+        This legacy route calls ``model_predict`` rather than the batch
+        prediction interface.
         """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)

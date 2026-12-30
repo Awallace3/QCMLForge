@@ -253,6 +253,7 @@ class APNet3_MPNN(nn.Module):
         dR_ang,
         dR_xyz_ang,
     ):
+        """Return per-edge charge, dipole and charge–quadrupole electrostatics in kcal/mol from ångström distances."""
         dR = dR_ang / constants.au2ang
         dR_xyz = dR_xyz_ang / constants.au2ang
         oodR = 1.0 / dR
@@ -296,10 +297,7 @@ class APNet3_MPNN(nn.Module):
         return E_elst
 
     def valence_width_exch(self, e_source, e_target, vwA, vwB, r_ij):
-        # TODO: Implement valence width exchange;
-        # vwA and vwB are the valence widths of monomer A and B,
-        # respectively. r_ij is the interatomic distance between atoms i
-        # and j. Use distance matrix to compute r_ij.
+        """Evaluate the exponential overlap polynomial from indexed valence widths and pair distances."""
         vwA = torch.where(vwA > 0.1, vwA, 0.1)
         vwB = torch.where(vwB > 0.1, vwB, 0.1)
         sigma_A_source = vwA.index_select(0, e_source)
@@ -346,8 +344,7 @@ class APNet3_MPNN(nn.Module):
         omega=0.7,
         smearing=0.39,
     ):
-        # TODO: Implement induced dipole induction
-        # https://github.com/jeffschriber/cliff/blob/660871c3949fcea5d907fe8cbe54352fd071e841/cliff/components/induction_calc.py#L122
+        """Print distance and polarizability diagnostics; this incomplete path returns None, not an induction energy."""
         print(f"{RA.size() = }, {RB.size() = }")
         print(f"{e_AB_source_all = }")
         print(f"{e_AB_target_all = }")
@@ -964,6 +961,7 @@ class APNet3Model:
         return
 
     def set_pretrained_model(self, ap3_model_path, am_model_path):
+        """Load trusted local AP-Net3 and atom checkpoints in place; unlike AP-Net2, this returns None."""
         checkpoint = torch.load(ap3_model_path, weights_only=False)
         if "_orig_mod" not in list(self.model.state_dict().keys())[0]:
             model_state_dict = {
@@ -988,6 +986,7 @@ class APNet3Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Unpack the graph batch, including monomer Hirshfeld properties, for the pair forward pass."""
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -1313,6 +1312,7 @@ class APNet3Model:
         return predictions
 
     def example_input(self):
+        """Prepare a water dimer batch with the monomer properties required by AP-Net3."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -1540,6 +1540,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Optimize AP-Net3 on one distributed rank and report total interaction-energy errors."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1710,7 +1711,7 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
-        # (1) Compile Model
+        """Train AP-Net3 with Adam on a single device, optionally skipping compilation."""
         rank_device = self.device
         self.model.to(rank_device)
         batch = self.example_input()

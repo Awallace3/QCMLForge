@@ -48,6 +48,7 @@ warnings.filterwarnings("ignore")
 
 
 class AtomInducedDipoleMPNN(torch.nn.Module):
+    """Add an intramolecular polarization response to learned permanent atomic dipoles."""
     def __init__(
         self,
         atomtype_hfvr_model=AtomTypeParamMPNN(),
@@ -1066,6 +1067,7 @@ class AtomInducedDipoleMPNN(torch.nn.Module):
 
 
 class AtomInducedDipoleModel:
+    """Train an induced-dipole network and apply it to monomer graphs with full neighbor lists."""
     def __init__(
         self,
         dataset=None,
@@ -1661,24 +1663,7 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
-        """
-        Train the model for one epoch using the provided dataloader in a single-process context.
-
-        Iterates over batches, runs the model in training mode, computes per-batch mean-squared losses for atomic charges, dipoles, and quadrupoles, backpropagates the summed loss, and steps the optimizer. Accumulates absolute errors to compute mean absolute errors (MAE) per atomic component.
-
-        Parameters:
-            rank (int): Process rank (used for logging/compatibility).
-            dataloader (Iterable): Yields batched graph/data objects with ground-truth attributes `charges`, `dipoles`, and `quadrupoles`.
-            criterion (callable): Included for API compatibility but not used by this implementation.
-            optimizer (torch.optim.Optimizer): Optimizer used for parameter updates.
-            rank_device (torch.device): Device where tensors and model are placed for this rank.
-
-        Returns:
-            total_loss (float): Sum of per-batch losses (charge + dipole + qpole) accumulated over the epoch.
-            charge_mae (float): Mean absolute error per atomic charge.
-            dipole_mae (float): Mean absolute error per atomic dipole component (averaged per atom over 3 components).
-            qpole_mae (float): Mean absolute error per atomic quadrupole component (averaged per atom over 9 components).
-        """
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three per-component MAEs."""
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -1721,6 +1706,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs across ranks."""
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1825,6 +1811,7 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3 and 9 entries per atom."""
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -2164,6 +2151,12 @@ units angstrom
         _external_rank: int | None = None,
         _external_local_rank: int | None = None,
     ):
+        """Fit permanent and induced atomic properties from a dataset or a train/test list.
+
+        An explicit dataset overrides the harness source. ``split_percent``
+        partitions a single dataset. ``world_size`` above one launches
+        distributed training. Missing data raises ValueError.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -2328,6 +2321,7 @@ units angstrom
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Return detached CPU multipoles and hidden states, split by molecule unless ``isolate_predictions=False``."""
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hlistA = self.model(batch)
@@ -2349,6 +2343,14 @@ units angstrom
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group multipoles into batches, then by molecule within each batch.
+
+        The last batch can contain empty trailing molecule slots. Hidden
+        states are not regrouped. ``world_size`` above one raises
+        NotImplementedError and ``dataloader_num_workers`` is not forwarded.
+        This legacy route calls ``model_predict`` rather than the batch
+        prediction interface.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
