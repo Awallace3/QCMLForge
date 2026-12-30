@@ -279,28 +279,7 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap2_fused_collate_update(batch):
-    """
-    Merge a list of per-dimer PyG Data objects into a single batched Data with unique, offset atom and edge indices.
-
-    Parameters:
-        batch (list[Data]): List of per-dimer Data objects containing fields for monomers A and B (ZA, RA, ZB, RB), per-monomer edge indices (e_AA_*, e_BB_*), inter-monomer edge lists (e_ABsr_*, e_ABlr_*), molecule and dimer index tensors, charges, and target y.
-
-    Returns:
-        Data: A single PyG Data object containing:
-            - y: stacked targets for the batch.
-            - ZA, RA, ZB, RB: concatenated atomic numbers and coordinates for monomers A and B.
-            - e_AA_source, e_AA_target, e_BB_source, e_BB_target: concatenated intramonomer edge index lists with per-item offsets applied.
-            - e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target: concatenated short- and long-range inter-monomer edge lists with atom-index offsets applied so every atom in the batch has a unique index.
-            - dimer_ind, dimer_ind_lr: per-edge tensors indicating the originating dimer index for short- and long-range AB edges.
-            - molecule_ind_A, molecule_ind_B: concatenated per-atom molecule indices for A and B.
-            - natom_per_mol_A, natom_per_mol_B: number of atoms per molecule for A and B.
-            - total_charge_A, total_charge_B: per-dimer total charges for A and B.
-            - batch_atomic_A, batch_atomic_B: Data sub-objects for the batched monomer A and B atom graphs (x, edge_index, R, molecule_ind, total_charge, natom_per_mol).
-
-    Behavior notes:
-        - Per-item molecule and dimer index tensors are replaced with batch-local indices (0..batch_size-1).
-        - All atom indices in edge lists are offset so atoms from different batch entries do not collide.
-    """
+    """Stack dimer targets, renumber edge IDs in place and construct separate atomic batches for A and B."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -406,23 +385,11 @@ def ap2_fused_collate_update(batch):
 
 
 def ap2_fused_collate_update_no_target(batch):
-    """
-    Batch-collate a list of fused Data objects into a single batched Data without target labels.
+    """Batch graphs for fused inference, replacing input dimer and molecule IDs.
 
-    This function offsets and concatenates per-item atom and edge indices so every atom in the batch has a unique global index, assembles per-monomer (A and B) batched subgraphs, and produces combined inter-monomer edge lists. The resulting Data includes short- and long-range AB edges, a concatenated full AB edge list, corresponding dimer index vectors (including `dimer_ind_full`), per-molecule indices and counts, total charges, and the per-monomer Data objects `batch_atomic_A` and `batch_atomic_B`.
-
-    Returns:
-        Data: A PyG Data object containing the following notable fields:
-            - ZA, RA, ZB, RB: concatenated atomic numbers and coordinates for monomers A and B
-            - e_AA_source/target, e_BB_source/target: concatenated intra-monomer edge indices
-            - e_ABsr_source/target, e_ABlr_source/target: concatenated short- and long-range AB edge indices
-            - e_ABfull_source/target: concatenated full AB edge indices (short + long)
-            - dimer_ind, dimer_ind_lr, dimer_ind_full: dimer index vectors for AB edges
-            - molecule_ind_A, molecule_ind_B: per-atom molecule indices for A and B
-            - natom_per_mol_A, natom_per_mol_B: atom counts per molecule for A and B
-            - total_charge_A, total_charge_B: per-dimer total charges for A and B
-            - indA, indB: batch-local atom-to-dimer mapping for A and B
-            - batch_atomic_A, batch_atomic_B: Data objects representing the batched A and B atomic graphs
+    The returned graph includes both atomic batches. Full AB edges and
+    their dimer indices concatenate short-range entries before long-range
+    entries. No target is read.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -549,23 +516,7 @@ def ap2_fused_collate_update_no_target(batch):
 
 
 def ap2_fused_collate_update_no_target_monomer_indices(batch):
-    """
-    Merge a list of fused-dimer Data objects (no target) into a single batched Data with unique global atom and edge indices and explicit per-monomer molecule indices.
-
-    Parameters:
-        batch (list[torch_geometric.data.Data]): List of per-dimer Data objects containing atomic features, intra- and inter-monomer edge indices, per-dimer indices, and monomer properties.
-
-    Returns:
-        torch_geometric.data.Data: A single Data object containing concatenated/offset fields:
-            - ZA, RA, ZB, RB: concatenated atomic numbers and positions for monomers A and B.
-            - e_AA_source, e_AA_target, e_BB_source, e_BB_target: batched intra-monomer edge index components.
-            - e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target: batched short- and long-range inter-monomer edge index components.
-            - dimer_ind, dimer_ind_lr: per-edge dimer membership indices for short- and long-range AB edges.
-            - total_charge_A, total_charge_B: per-dimer total charges for monomers A and B.
-            - qA, muA, quadA, hlistA, qB, muB, quadB, hlistB: concatenated per-monomer properties.
-            - indA, indB (molecule_ind): per-atom tensors mapping each atom to its originating dimer (monomer index).
-            - batch_atomic_A, batch_atomic_B: Data sub-objects representing the batched atomic graphs for monomers A and B (with x, edge_index, R, molecule_ind, total_charge).
-    """
+    """Batch cached multipoles and embeddings with atomic graphs and per-atom dimer IDs, omitting labels."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -666,24 +617,7 @@ def ap2_fused_collate_update_no_target_monomer_indices(batch):
 
 
 def ap3_fused_collate_update(batch):
-    """
-    Batch-collate a list of fused dimer Data objects into a single batched Data with adjusted intra- and inter-monomer indices.
-
-    Parameters:
-        batch (list[Data]): List of per-dimer PyG Data objects containing atom features, coordinates, intra-monomer edges (e_AA*, e_BB*), inter-monomer edges (e_ABsr_*, e_ABlr_*), dimer index fields, charges, and target `y`.
-
-    Returns:
-        Data: A single PyG Data object that contains:
-            - concatenated atom features and coordinates for monomers A and B (ZA, RA, ZB, RB)
-            - adjusted intra-monomer edge lists (e_AA_source/target, e_BB_source/target)
-            - concatenated short- and long-range inter-monomer edge lists (e_ABsr_*, e_ABlr_*)
-            - full inter-monomer edge lists (e_ABfull_source, e_ABfull_target)
-            - per-edge dimer indices (dimer_ind, dimer_ind_lr, dimer_ind_full)
-            - per-monomer molecule indices and counts (molecule_ind_A/B, natom_per_mol_A/B)
-            - total charges per monomer (total_charge_A/B)
-            - stacked targets `y`
-            - nested batch_atomic_A and batch_atomic_B Data objects for the A and B atom pools
-    """
+    """Stack targets and build atomic batches, retaining both short/long and combined AB edges for AP-Net3."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -950,15 +884,10 @@ def ap2_fused_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
 
 
 def save_hdf5_data_objects(data_objects, filepath):
-    """
-    Save a list of PyG Data objects into an HDF5 file where each object is stored as a separate group.
+    """Overwrite an HDF5 file with one numbered group per dimer graph.
 
-    Each data object is written to a group named "data_<index>". The following attributes, when present on a data object, are persisted: ZA, RA, ZB, RB, e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target, e_AA_source, e_AA_target, e_BB_source, e_BB_target, dimer_ind, dimer_ind_lr, molecule_ind_A, molecule_ind_B, total_charge_A, total_charge_B, qA, muA, quadA, hlistA, qB, muB, quadB, hlistB, and y. Tensor attributes are converted to NumPy arrays and saved as datasets; numeric scalar attributes (int/float) are saved as group attributes.
-
-    Parameters:
-        data_objects (Sequence): Sequence of PyG Data-like objects to save. Objects should expose the attributes listed above when applicable.
-        filepath (str or os.PathLike): Destination HDF5 file path.
-
+    Only listed fields are saved. Tensors must support direct NumPy
+    conversion; Python integers and floats become group attributes.
     """
     with h5py.File(filepath, "w") as f:
         for i, data_obj in enumerate(data_objects):
@@ -1241,15 +1170,7 @@ class ap2_fused_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
-        """
-        Determine which processed file names should be used (or signal that reprocessing is required).
-
-        If force_reprocess is True, returns ["file"]. Otherwise, searches the processed directory for files matching the dataset split and spec_type, sorts them using natural_key, and trims the list according to MAX_SIZE and datapoint_storage_n_objects. If matching files are found, returns the ordered list of file basenames; if none are found, returns a single marker filename indicating missing data (e.g., "dimer_missing" plus the file extension).
-
-        Returns:
-            list[str]: Ordered list of processed file basenames to use, or a single-element list
-            signaling reprocessing (either ["file"] for forced reprocess or ["dimer_missing{ext}"] when no files exist).
-        """
+        """Discover split-specific fused shards or supply a placeholder to trigger processing."""
         if self.force_reprocess:
             return ["file"]
         else:

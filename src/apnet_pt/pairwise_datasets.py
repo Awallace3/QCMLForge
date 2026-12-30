@@ -169,11 +169,7 @@ def apnet2_collate_update_prebatched(batch):
 
 
 def apnet2_collate_update(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
-    """
+    """Stack targets and concatenate AP-Net2 multipoles and embeddings, renumbering edge-to-dimer IDs in place."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -243,11 +239,7 @@ def apnet2_collate_update(batch):
 
 
 def apnet2_collate_update_no_target(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
-    """
+    """Offset edges independently for A and B and batch predicted atomic properties without labels, replacing input dimer IDs."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -309,11 +301,7 @@ def apnet2_collate_update_no_target(batch):
 
 
 def apnet2_collate_update_no_target_monomer_indices(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
-    """
+    """Batch unlabeled AP-Net2 graphs and include atom-to-dimer maps ``indA`` and ``indB`` alongside edge IDs."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -388,11 +376,7 @@ def apnet3_collate_update_prebatched(batch):
 
 
 def apnet3_collate_update(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
-    """
+    """Stack dimer targets and batch multipoles, volume ratios, valence widths and free-atom polarizabilities by side."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -482,11 +466,7 @@ def apnet3_collate_update(batch):
 
 
 def apnet3_collate_update_no_target(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
-    """
+    """Collate the AP-Net3 atomic properties and offset AA, BB and AB edges without reading a target."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []

@@ -269,11 +269,7 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap3_fused_collate_update(batch):
-    """
-    AP3 collate function with precomputed classical energies attached.
-    If classical terms are present in the data objects, they are batched so the
-    model can learn residual corrections against the corresponding targets.
-    """
+    """Stack dimer targets and build A and B atomic batches with atom and edge indices into the dimer batch."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []

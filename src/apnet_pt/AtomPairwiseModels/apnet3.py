@@ -1841,9 +1841,13 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        hyperparameters match the defaults in the original code:
-        https://chemrxiv.org/engage/chemrxiv/article-details/65ccd41866c1381729a2b885
+        """Fit the AP-Net3 components from dimer graphs.
+
+        An explicit dataset overrides the harness dataset. Pass a list of
+        training and validation sets to bypass the default 90:10 split.
+        Shuffling is off by default. ``world_size`` above one selects
+        distributed training; ``optimize_for_speed`` is unused. Missing
+        data raises ValueError.
         """
         if dataset is not None:
             self.dataset = dataset

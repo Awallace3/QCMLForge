@@ -3456,9 +3456,18 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        hyperparameters match the defaults in the original code:
-        https://chemrxiv.org/engage/chemrxiv/article-details/65ccd41866c1381729a2b885
+        """Train AP-Net3-D3 on a dataset or a list of training and validation sets.
+
+        The default single-process run uses 50 epochs, no loader workers,
+        no compilation and the training dataset's batch size. For a single
+        dataset, ``split_percent`` defaults to 0.9. Missing data raises
+        ValueError.
+
+        On the single-process path, ``end_lr`` selects exponential decay
+        instead of ``lr_decay``. ``include_total_mse`` adds a loss on the
+        component sum for component or F-SAPT training, not scalar transfer.
+        ``shard_locality_block_shards`` sets the sampling block size in
+        shards; zero disables locality blocking.
         """
         if dataset is not None:
             self.dataset = dataset

@@ -2565,6 +2565,10 @@ units angstrom
             selects the mean absolute total error.
         wandb_config : WandbConfig or None, optional
             Optional tracking configuration for the primary process.
+        _tracker_backend : TrackerBackend, optional
+            Internal tracking backend selector, default W&B.
+        _tracker_event_directory : str or None, optional
+            Output directory for the file-event test backend.
 
         Raises
         ------

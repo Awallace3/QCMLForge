@@ -715,16 +715,11 @@ class atomic_module_dataset(Dataset):
         # spec_2 = "spec_2" # 'pbe0/aug-cc-pv_tpd_z' CMPNN
         # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         # spec_4 = "spec_4" # 'pbe0/aug-cc-pvtz' APNET2
-        """
-        Map the dataset configuration to the expected raw input filenames.
+        """Return the expected local monomer pickle as a one-element list.
 
-        When `testing` is True returns a single testing filename; otherwise returns a list of expected raw pickle filenames based on `spec_type` (supports spec_type values 1, 2, 3, 4, 6, 9, 10, 11, and 12). The returned names correspond to the raw monomer data files the dataset will look for when processing.
-
-        Returns:
-            list[str]: Filenames expected to exist in the raw data directory.
-
-        Raises:
-            ValueError: If `spec_type` is not one of the supported values.
+        Testing uses ``testing.pkl``; ``qca`` includes the split suffix.
+        Supported numeric specs are 1–4, 6 and 9–12. Other values raise
+        ValueError.
         """
         if self.testing:
             return [
@@ -869,22 +864,11 @@ class atomic_module_dataset(Dataset):
             raise ValueError("spec_type must be 1 or 2 for current downloads!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files into PyG Data objects, apply optional filters/transforms, and save processed items to disk.
+        """Write one PyTorch file per retained graph, including full and cutoff edges.
 
-        This method:
-        - Loads monomer data from each path in self.raw_paths.
-        - Converts each monomer into a PyG Data object (including cartesian multipoles mapped to per-atom charges, dipoles, and quadrupoles).
-        - Applies self.pre_filter and self.pre_transform when present.
-        - Writes each processed Data to self.processed_dir with naming dependent on self.spec_type and self.split or testing mode.
-        - Stops early when self.MAX_SIZE is reached.
-
-        Parameters:
-            r_cut (float): Radial cutoff (in the same distance units used by the dataset) passed to the conversion routine for building edges.
-            edge_index_only (bool): If True, indicates that only short-range edge indices should be considered when building graph edges; when False, full pairwise indices may be retained. (The conversion call may override this flag.)
-
-        Returns:
-            None
+        The default cutoff is 5 Å. Charge, dipole and Cartesian quadrupole
+        targets are float32. The optional filter runs before the transform;
+        ``edge_index_only`` does not change the graph fields.
         """
         idx = 0
         for raw_path in self.raw_paths:
@@ -1280,14 +1264,10 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Expected raw filenames for supported spec_type values.
+        """Select a local monomer pickle by spec.
 
-        Returns:
-            list[str]: A list containing the raw filename(s) that should exist for this dataset instance.
-
-        Raises:
-            ValueError: If `spec_type` is not one of 5, 9, 10, 11, or 12.
+        Specs 5 and 9 share PBE0 data; 10 uses HF, and 11 and 12 use
+        SPICE. Other values raise ValueError.
         """
         if self.spec_type in [5]:
             return [f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl"]
@@ -1304,14 +1284,7 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine the list of processed filenames for the induced-dipole precomputed dataset.
-
-        Searches the processed directory for files matching "monomer_induced_dipole_precomputed_{spec_type}_*.pt", returns their basenames sorted using natural ordering, and limits the result to `self.MAX_SIZE` if set. If `self.force_reprocess` is true, returns ["file"]. If no matching files are found, returns a single placeholder filename "data_missing_0.pt".
-
-        Returns:
-            list[str]: A list of processed file basenames (or a placeholder) for this dataset instance.
-        """
+        """List precomputed monomer files in natural order or supply a processing placeholder."""
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1332,14 +1305,12 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         raise ValueError("Downloads are not available!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files, precompute Hirshfeld volume ratios and valence widths using the configured model, and save processed PyG Data objects to disk.
+        """Compute and store volume ratios and widths alongside target multipoles.
 
-        Loads monomers from each raw_path, converts each monomer into a PyG Data object, attaches cartesian multipole targets (charges, dipoles, quadrupoles), computes per-atom `volume_ratios` and `valence_widths` by calling `self.atomtype_hfvr_model` (with gradients disabled), applies optional `pre_filter` and `pre_transform`, and writes each processed item to self.processed_dir using the filename pattern "monomer_induced_dipole_precomputed_{spec_type}_{idx}.pt".
-
-        Parameters:
-            r_cut (float): Distance cutoff (in angstroms) used when constructing atomic neighborhood/edges for the PyG Data conversion.
-            edge_index_only (bool): Present for API compatibility; not used by this processing routine.
+        Columns zero and one of the atom-type model output supply the two
+        properties. File values are diagnostic, not replacements for these
+        predictions. Graphs include full edges and neighbors within the
+        specified ångström cutoff.
         """
         idx = 0
         for raw_path in self.raw_paths:
@@ -1413,25 +1384,11 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         return
 
     def len(self):
-        """
-        Get the number of available processed dataset items.
-
-        Returns:
-            n (int): Number of processed files described by `processed_file_names`.
-        """
+        """Count the listed files for the active precomputed monomer spec."""
         return len(self.processed_file_names)
 
     def get(self, idx):
-        """
-        Load a processed precomputed induced-dipole monomer item by index.
-
-        Parameters:
-            idx (int): Index of the processed item to load.
-
-        Returns:
-            data (torch_geometric.data.Data): The loaded PyG Data object from
-            processed_dir/monomer_induced_dipole_precomputed_{spec_type}_{idx}.pt.
-        """
+        """Deserialize the indexed monomer graph and predicted properties from a trusted PyTorch file."""
         return torch.load(
             osp.join(
                 self.processed_dir,
@@ -1704,19 +1661,10 @@ class atomic_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Return the expected raw filename(s) for this dataset based on its `spec_type`.
+        """Select a local monomer pickle by spec.
 
-        For spec_type 5 returns ["monomers_ap3_spec_5_pbe0.pkl"];
-        for spec_type 9 returns ["monomers_ap3_spec_5_pbe0.pkl"];
-        for spec_type 10 returns ["monomers_ap3_spec_10_HF.pkl"];
-        for spec_type 11 or 12 returns ["SPICE_monomer_spec_{spec_type}.pkl"].
-
-        Returns:
-            list[str]: A list containing one raw filename expected to exist in the raw directory.
-
-        Raises:
-            ValueError: If `spec_type` is not one of 5, 9, 10, 11, or 12.
+        Specs 5 and 9 share PBE0 data; 10 uses HF, and 11 and 12 use
+        SPICE. Other values raise ValueError.
         """
         if self.spec_type in [5]:
             return [f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl"]
@@ -1730,20 +1678,7 @@ class atomic_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine which processed-file marker to report for this dataset based on LMDB availability and metadata.
-
-        Checks in order:
-        - If force_reprocess is True, reports a placeholder indicating reprocessing is required.
-        - If an LMDB path is configured and the LMDB exists with a stored metadata length greater than zero, returns the LMDB dataset marker name for the current spec_type.
-        - Otherwise reports that LMDB is missing.
-
-        Returns:
-            list[str]: A single-item list containing one of:
-                - "file" when force_reprocess is True.
-                - "lmdb_atomic_induced_dipole_spec_{spec_type}" when a valid LMDB with length > 0 is found.
-                - "lmdb_missing" when no usable LMDB is available or an error occurs while checking.
-        """
+        """Return a store name for positive metadata length, or a placeholder to request processing."""
         if self.force_reprocess:
             return ["file"]
 
@@ -1819,14 +1754,11 @@ class atomic_module_dataset_lmdb(Dataset):
         self._length = start_idx + len(data_objects)
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files into PyG Data objects and store them in the dataset's LMDB.
+        """Write retained monomer graphs to LMDB in groups.
 
-        Processes each raw file in self.raw_paths, converts QCArchive/QCel monomers to PyG Data (with full edge indices), attaches cartesian multipole targets (charges, dipoles, quadrupoles), and either precomputes or loads Hirshfeld-derived volume_ratios and valence_widths. Applies self.pre_filter and self.pre_transform when present, batches processed items for efficient LMDB insertion via self._store_to_lmdb, and respects self.MAX_SIZE. Skips entries with NaNs in raw Hirshfeld properties when no precomputed model is provided.
-
-        Parameters:
-            r_cut (float): Distance cutoff (in angstroms) used when building interatomic edges.
-            edge_index_only (bool): Present for API compatibility; when True/False does not change processing here (full edge indices are produced).
+        Use volume ratios and widths from the atom-type model when present.
+        Otherwise load both from the input and skip records with NaN volume
+        ratios. The cutoff is in ångströms; full edges are also included.
         """
         idx = 0
         data_objects = []
@@ -1909,14 +1841,7 @@ class atomic_module_dataset_lmdb(Dataset):
         return
 
     def len(self):
-        """
-        Get the number of items stored in the LMDB-backed dataset.
-
-        If the LMDB environment is not initialized or the metadata entry is missing, returns 0. The value is cached on first successful read in `self._length`.
-
-        Returns:
-            int: Number of entries recorded in the LMDB metadata, or 0 if unavailable.
-        """
+        """Read and cache the metadata length; return zero if neither a cache nor a handle is available."""
         if self._length is not None:
             return self._length
 

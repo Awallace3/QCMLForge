@@ -123,11 +123,7 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap3_fused_fsapt_collate_update(batch):
-    """
-    AP3 collate function with precomputed classical energies subtracted from targets.
-    If E_classical_elst and E_classical_ind are present in the data objects,
-    they will be subtracted from y so the model learns the residual.
-    """
+    """Stack F-SAPT targets and retain fragment indices alongside the two atomic graph batches."""
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -1048,20 +1044,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Return the expected raw dataset file names for the dataset's spec_type.
-
-        The returned list contains the training and test filenames corresponding to
-        the configured spec_type:
-        - spec_type == 5: "fsapt_train_data.pkl", "fsapt_test_data.pkl"
-        - spec_type == 6: "fsapt_train_simple.pkl", "fsapt_test_simple.pkl"
-        - spec_type == 7: "fsapt_train_simple_2.pkl", "fsapt_test_simple_2.pkl"
-        - spec_type == 8: "90K_fsaptpbe0-d4_fsapt_train.pkl", "90K_fsaptpbe0-d4_fsapt_test.pkl"
-        - spec_type == "qca": the files written by qcmlforge.qca_training
-
-        Returns:
-            list[str]: Two filenames [train, test] for the current spec_type.
-        """
+        """Select F-SAPT train/test pickles by numeric spec or local QCArchive files by split."""
         if self.spec_type == 5:
             return [
                 "fsapt_train_data.pkl",
@@ -1087,16 +1070,7 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine the dataset's processed file names based on the LMDB presence and metadata.
-
-        Checks whether the LMDB at the configured lmdb_path exists and contains at least one entry; if so returns the expected MDB and lock file paths for this dataset split and spec type. If force_reprocess is set, returns ["file"] to signal reprocessing. If the LMDB is missing or empty, returns ["lmdb_missing"].
-
-        Returns:
-            list[str]: A list containing either the two expected LMDB filenames for this dataset (e.g.
-            "lmdb_ap3_fused_fsapt[_<split>]_spec_<spec_type>/data.mdb" and the corresponding "lock.mdb"),
-            or the marker lists ["file"] (when force_reprocess is true) or ["lmdb_missing"] (when no valid LMDB is found).
-        """
+        """Return a store name for positive metadata length, or a placeholder to request processing."""
         if self.force_reprocess:
             return ["file"]
 
@@ -1137,13 +1111,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """
-        Prepare or fetch the raw data files required by the dataset.
+        """Accept explicit labeled molecules without downloading data.
 
-        If both `energy_labels` and `qcel_molecules` are present on the instance, this method returns without action. Otherwise it prints `processed_paths` and `raw_file_names` and raises NotImplementedError indicating that the dataset must be provided via QCElemental inputs or available raw files for the chosen `spec_type`.
-
-        Raises:
-            NotImplementedError: If required data are not provided via `qcel_molecules` and `energy_labels`.
+        Missing QCArchive files raise FileNotFoundError. Otherwise, without
+        explicit inputs this route raises NotImplementedError.
         """
         if self.energy_labels and self.qcel_molecules:
             return

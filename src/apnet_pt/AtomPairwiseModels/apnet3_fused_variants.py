@@ -1117,22 +1117,11 @@ class APNet3_AtomType_Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
-        """
-        Load AP2 pretrained weights into this APNet3 model instance.
+        """Restore compatible fused weights in place and return the harness.
 
-        Parameters:
-            ap2_model_path (str or os.PathLike, optional): Path to an AP2 checkpoint file. Ignored if `model_id` is provided.
-            am_model_path: Reserved for compatibility (not used).
-            model_id (str or int, optional): Identifier for a bundled AP2 checkpoint; when provided, the corresponding packaged checkpoint is loaded instead of `ap2_model_path`.
-
-        Returns:
-            self: The same model instance with weights loaded from the checkpoint.
-
-        Raises:
-            ValueError: If neither `ap2_model_path` nor `model_id` is provided.
-
-        Notes:
-            If checkpoint parameter keys include the prefix `_orig_mod.`, that prefix will be removed to match the current model's state dict keys before loading.
+        An index overrides ``ap2_model_path`` and selects an AP-Net2 fused
+        filename, not an AP-Net3 ensemble. ``am_model_path`` is unused.
+        Omitting both an index and a pair path raises ValueError.
         """
         if model_id is not None:
             ap2_model_path = resolve_pretrained_path(
@@ -2087,27 +2076,7 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
-        """
-        Run distributed (or single-device) training and evaluation loop for this model, optionally saving the best checkpoint.
-
-        Parameters:
-            rank (int): Process rank in the distributed group (0 is the main process).
-            world_size (int): Total number of processes participating in distributed training.
-            train_dataset (Dataset): Dataset used for training.
-            test_dataset (Dataset): Dataset used for evaluation.
-            n_epochs (int): Number of training epochs to run.
-            batch_size (int): Batch size per process.
-            lr (float): Initial learning rate for the optimizer.
-            pin_memory (bool): Whether data loaders should use pinned memory.
-            num_workers (int): Number of worker subprocesses for data loading.
-            lr_decay (float | None): If provided, decay rate used to build an inverse-time LR scheduler; if None, no scheduler is used.
-
-        Notes:
-            - Sets up and tears down the process group when world_size > 1.
-            - Moves the model to the appropriate device for the given rank and wraps it with DistributedDataParallel when applicable.
-            - Uses Adam as the optimizer and an optional inverse-time decay scheduler when `lr_decay` is provided.
-            - Evaluates model performance before training and after each epoch; the best-evaluated model may be saved to `self.model_save_path`.
-        """
+        """Fit AP-Net3 component targets on one distributed rank, reporting validation errors on rank zero."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2285,37 +2254,11 @@ units angstrom
         transfer_learning=False,
     ):
         # (1) Compile Model
-        """
-        Train the model on a single process using the provided training and test datasets.
+        """Fit the atom-type readout with Adam on one device.
 
-        This method runs a full single-process training loop: it optionally compiles the model, constructs data loaders with the appropriate collate function, evaluates once before training, performs epoch-wise training and validation while tracking the best model by test loss, and restores/saves the best model when training finishes.
-
-        Parameters:
-            train_dataset: Dataset or Subset
-                Dataset used for training.
-            test_dataset: Dataset or Subset
-                Dataset used for validation.
-            n_epochs (int):
-                Number of training epochs to run.
-            batch_size (int):
-                Batch size for both training and validation data loaders.
-            lr (float):
-                Initial learning rate used by the optimizer.
-            pin_memory (bool):
-                Passed to the data loaders' pin_memory argument.
-            num_workers (int):
-                Number of worker processes for data loading.
-            lr_decay (float or None, optional):
-                If provided, enables an inverse-time learning-rate decay schedule using this decay rate.
-            skip_compile (bool, optional):
-                If True, skip the model compilation step prior to training.
-            transfer_learning (bool, optional):
-                If True, use the transfer-learning training/evaluation routines which compute only total MAE; otherwise use full component-wise routines.
-
-        Side effects:
-            - Updates self.model to the best-performing model (by test loss) found during training.
-            - If self.model_save_path is set, saves the best model's state dict and minimal config to that path.
-            - Moves model and batches to the device indicated by self.device.
+        F-SAPT datasets use fragment collation and loss even when transfer
+        mode is requested. Other datasets select component or total targets
+        according to ``transfer_learning``.
         """
         rank_device = self.device
         # self.model.to(rank_device)
@@ -2530,28 +2473,13 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        Train the APNet3 fused model using the provided dataset and training configuration.
+        """Train the fused AP-Net3 readout for 50 epochs by default.
 
-        Parameters:
-            dataset (optional): Dataset or list [train_dataset, test_dataset] to train on; if omitted the instance's dataset must be set beforehand.
-            n_epochs (int): Number of training epochs.
-            lr (float): Initial learning rate.
-            split_percent (float): Fraction of `dataset` used for training when a single dataset is provided (value in (0,1]).
-            model_path (str | None): Directory or file path to save training outputs and model checkpoints.
-            shuffle (bool): Whether to shuffle datasets before splitting or when using provided train/test lists.
-            dataloader_num_workers (int): Number of worker processes for data loading in single-process training.
-            world_size (int): Number of processes for distributed (DDP) training; when >1, training is run via mp.spawn and ddp_train is used.
-            omp_num_threads_per_process (int): Value set to OMP_NUM_THREADS for each training process (controls OpenMP threads per process).
-            lr_decay (optional): Learning-rate scheduler configuration passed through to training routines (format expected by internal scheduler handlers).
-            random_seed (int): Seed for NumPy RNG used when shuffling/splitting data.
-            skip_compile (bool): When True, skip any model compilation steps before training in the single-process path.
-            transfer_learning (bool): When True, run the single-process transfer-learning training path that uses a different update/evaluation behaviour.
-
-        Notes:
-            - If `dataset` is a list, it is interpreted as [train_dataset, test_dataset]; otherwise a split is performed using `split_percent`.
-            - If `use_precomputed_classical` is set on the instance, the dimer property model is switched to the atom-MPNN forward mode before training.
-            - For world_size > 1, this method launches distributed training via mp.spawn; for world_size == 1 it calls the single-process training routine.
+        Supply a dataset with ``training_batch_size`` or a list of train and
+        validation datasets. A single dataset is split by ``split_percent``
+        (0.9 by default). Missing data raises ValueError. One process skips
+        compilation by default and can select total-energy transfer learning.
+        The distributed worker receives neither transfer nor compilation flags.
         """
         if dataset is not None:
             self.dataset = dataset

@@ -1627,28 +1627,7 @@ units angstrom
         adam_eps=1e-8,
         checkpoint_metric="component_mse",
     ):
-        """
-        Run a distributed-data-parallel (DDP) training loop for the model, evaluate on validation data, and save the best checkpoint to self.model_save_path.
-
-        Performs an initial evaluation (pre-training), trains for n_epochs across the provided datasets using PyTorch DDP when world_size > 1, evaluates after each epoch, and saves the model checkpoint when validation loss improves. When using multiple processes, this method will initialize and clean up the process group. The method uses self.device to choose the target device and may move the model to/from CPU for checkpointing.
-
-        Parameters:
-            rank (int): Process rank in the distributed group (0 is the primary process).
-            world_size (int): Total number of processes participating in DDP; if 1, runs single-process training.
-            train_dataset (torch.utils.data.Dataset): Dataset used for training.
-            test_dataset (torch.utils.data.Dataset): Dataset used for validation/evaluation.
-            n_epochs (int): Number of training epochs to run.
-            batch_size (int): Batch size for data loaders.
-            lr (float): Initial learning rate for the optimizer.
-            pin_memory (bool): If true, data loaders will use pinned memory.
-            num_workers (int): Number of worker processes for data loading.
-            lr_decay (float | None): Optional decay factor for the inverse-time LR scheduler; if None no scheduler is used.
-
-        Side effects:
-            - May call self.__setup(...) and self.__cleanup() to manage the process group when world_size > 1.
-            - Moves the model to/from devices and may wrap it with torch.distributed.DDP.
-            - Saves the best-performing model checkpoint to self.model_save_path when validation loss decreases.
-        """
+        """Optimize component errors on this rank; rank zero selects by validation loss or total MAE."""
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1821,25 +1800,11 @@ units angstrom
         random_seed=42,
     ):
         # (1) Compile Model
-        """
-        Train the model on a single process using provided train and test datasets.
+        """Run the fused Adam loop on one device.
 
-        Performs an optional compile/warmup, constructs dataloaders and optimizer/scheduler, runs an initial evaluation, then executes the main training loop for n_epochs while tracking and saving the best model by test loss.
-
-        Parameters:
-            train_dataset: Dataset providing training fused-dimer batches.
-            test_dataset: Dataset providing validation fused-dimer batches.
-            n_epochs (int): Number of training epochs.
-            batch_size (int): Batch size for data loaders.
-            lr (float): Initial learning rate for the optimizer.
-            pin_memory (bool): Passed to DataLoader to pin memory.
-            num_workers (int): Number of worker processes for data loading.
-            lr_decay (float | None): Decay factor used to construct the learning-rate scheduler; if None no scheduler is used.
-            skip_compile (bool): If True, skip torch.compile step.
-            transfer_learning (bool): If True, use transfer-learning evaluation/training routines that aggregate component predictions before loss.
-            pretrain_test_loss (bool): If True, initialize best-model selection using the pre-training test loss; if False, require strictly better test loss to replace the saved best model.
-            random_seed (int): Seeds the training loader's own shuffling generator so per-epoch batch order is reproducible and independent of how many draws parameter initialization took from the global torch RNG.
-
+        ``pretrain_test_loss`` uses the initial validation score as the
+        baseline for checkpoint selection. Transfer mode compares summed
+        predictions to scalar labels instead of fitting each component.
         """
         rank_device = self.device
         # self.model.to(rank_device)
@@ -2039,30 +2004,57 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        Train the APNet2_AM_Model on the provided dataset using the configured device and training settings.
+        """Train the fused AP-Net2 model on dimer or fragment data.
 
-        Parameters:
-            dataset (optional): Dataset or [train_dataset, test_dataset] to use for training; if omitted the instance's dataset must be set beforehand.
-            n_epochs (int): Number of training epochs.
-            lr (float): Initial learning rate.
-            split_percent (float): Fraction of dataset assigned to training when a single dataset is provided.
-            model_path (str|None): Path where training results and the best model will be saved.
-            shuffle (bool): Whether to shuffle datasets before splitting and batching.
-            dataloader_num_workers (int): Number of worker processes for data loading.
-            world_size (int): Number of processes for distributed (DDP) training; uses single-process training when 1.
-            omp_num_threads_per_process (int): Value for OMP_NUM_THREADS for each training process.
-            lr_decay (callable|None): Learning-rate scheduler factory or configuration passed to training; when None no LR scheduler is used.
-            random_seed (int): Seed used for dataset shuffling and reproducible splits.
-            skip_compile (bool): When True, skip model compilation/optimization steps prior to training.
-            transfer_learning (bool): When True, use the transfer-learning training variant that sums sub-component predictions before loss computation.
-            pretrain_test_loss (bool): Controls best-model tracking behavior when continuing from a pretrained state; affects initialization and updating of the saved best test loss.
+        Parameters
+        ----------
+        dataset : Dataset, list or None, optional
+            Override the harness dataset. Pass a list for separate training
+            and validation sets. Batch size comes from ``training_batch_size``.
+        n_epochs : int, optional
+            Training epochs, default 50.
+        lr : float, optional
+            Initial learning rate, default 0.0005.
+        split_percent : float, optional
+            Training fraction of a single dataset, default 0.9.
+        model_path : path-like or None, optional
+            Checkpoint destination for validation improvements.
+        shuffle : bool, optional
+            Permute indices before selection, default True.
+        dataloader_num_workers : int, optional
+            Loader workers per process, default 4.
+        world_size : int, optional
+            Training processes, default 1.
+        omp_num_threads_per_process : int, optional
+            OpenMP threads per process, default 6.
+        lr_decay : float or None, optional
+            Nonzero rate enables inverse-time decay.
+        random_seed : int, optional
+            Seed for data selection, default 42.
+        skip_compile : bool, optional
+            Skip compilation on the single-process route, default False.
+        transfer_learning : bool, optional
+            Train on totals in single-process mode, default False.
+        pretrain_test_loss : bool, optional
+            Score the initial single-process model before training, default True.
+        adam_eps : float, optional
+            Adam denominator epsilon, default 1e-8.
+        checkpoint_metric : str, optional
+            Select by ``component_mse`` (default) or ``total_mae``.
+        wandb_config : WandbConfig or None, optional
+            Optional tracking configuration for the primary process.
+        _tracker_backend : TrackerBackend, optional
+            Internal tracking backend selector, default W&B.
+        _tracker_event_directory : str or None, optional
+            Output directory for the file-event test backend.
 
-        Raises:
-            ValueError: If no dataset is provided or available on the instance.
-
-        Returns:
-            None
+        Raises
+        ------
+        ValueError
+            If no dataset is available.
+        NotImplementedError
+            For a training set identified as F-SAPT LMDB with multiple
+            processes or transfer learning.
         """
         if dataset is not None:
             self.dataset = dataset

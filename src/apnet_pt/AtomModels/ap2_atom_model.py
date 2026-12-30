@@ -1351,6 +1351,10 @@ units angstrom
             Seed NumPy and PyTorch when nonzero, default 42.
         wandb_config : WandbConfig or None, optional
             Optional run tracking configuration.
+        _tracker_backend : TrackerBackend, optional
+            Internal tracking backend selector, default W&B.
+        _tracker_event_directory : str or None, optional
+            Output directory for the file-event test backend.
 
         Raises
         ------
