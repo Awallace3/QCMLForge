@@ -301,6 +301,28 @@ model.predict_qcel_mols(
 | `"field"` (default) | add their electrostatics with the multipoles of the other monomer | they are far from the other monomer, or you do not know the elements |
 | `"atoms"` | join their monomer as atoms, which adds exchange, induction, dispersion and charge penetration; they keep the given charge | they touch the other monomer |
 
+[SPARCLE-QC](https://github.com/Awallace3/sparcleqc) writes its psi4 inputs as
+QCSchema files too, with the elements in `extras`. psi4 ignores them. To run the
+files on QCArchive and predict the same dimers with AP-Net2:
+
+```py
+import json
+from pathlib import Path
+from qcmlforge import qcschema
+
+ds.add_entries([
+    qcschema.singlepoint_entry(path.stem, json.loads(path.read_text()))
+    for path in Path("4yff").glob("*_psi4_file*.json")
+])
+df = qcschema.external_potentials(ds)  # or of qcschema.load_folder("results")
+model.predict_qcel_mols(
+    list(df["molecule"]),
+    external_potentials=list(df["external_potentials"]),
+    external_mode="atoms",
+    external_atomic_numbers=list(df["external_atomic_numbers"]),
+)
+```
+
 For a water dimer with a third water in B, 2.2 Å from A, changes in kcal/mol
 relative to the dimer alone:
 
@@ -315,6 +337,9 @@ relative to the dimer alone:
   `"atoms"` raises without `external_atomic_numbers`. Give 0 for charges that are
   no atoms, such as those moved off a cut bond, and for charges far away: they stay
   point charges, which is exact beyond all cutoffs and much cheaper.
+- **QCArchive entries keep the elements in their `attributes`**, which are no part of
+  the computation. Do not use the extras of the molecule: a server stores equal
+  molecules once, with the extras of the first.
 - **The charges do not polarize anything**, unlike in psi4. With the third water
   behind B (4.8 Å from A) psi4's electrostatics change by -0.96, and AP-Net2's by
   -0.57, which is the unpolarized value.

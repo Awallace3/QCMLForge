@@ -156,6 +156,20 @@ def test_qmmm_interaction_energies(frames):
     assert df.loc["water_dimer", "ie"] < 0
 
 
+def test_elements_of_the_charges_stay_with_the_entries(frames, tmp_path):
+    """Both dimers come back with them, from the server and from saved files."""
+    ds = _dataset(frames, "Example: QM/MM B3LYP interaction energies (S22)")
+    qcschema.save_dataset(ds, tmp_path, ds.specification_names[0])
+    (folder,) = tmp_path.iterdir()
+    for source in (ds, qcschema.load_folder(folder)):
+        df = qcschema.external_potentials(source).set_index("entry_name")
+        assert sorted(df.index) == ["benzene_dimer-cx", "water_dimer-cx"]
+        for name, row in df.iterrows():
+            assert row["external_atomic_numbers"] == {"B": [8, 1, 1]}
+            charges = [q for q, *_ in row["external_potentials"]["B"]]
+            assert charges == [-0.834, 0.417, 0.417], name
+
+
 def _dataset(frames, name):
     return frames["client"].get_dataset("singlepoint", name)
 

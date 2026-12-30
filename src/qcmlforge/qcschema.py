@@ -8,6 +8,9 @@ a QCArchive dataset, so results that never were on a server can be used too:
 
 A file holds one single-point ``AtomicResult`` as JSON, as written by
 ``qcengine.compute(...).json()`` or by `save_dataset`.
+
+`singlepoint_entry` and `external_potentials` take QM/MM inputs with point charges
+to a dataset and from there to AP-Net2.
 """
 
 import json
@@ -17,7 +20,68 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
 from qcelemental.models import Molecule
+
+
+def singlepoint_entry(name: str, atomic_input: dict, attributes: dict | None = None):
+    """Entry of a QCArchive singlepoint dataset for a QCSchema ``AtomicInput``.
+
+    The point charges of the input (``function_kwargs`` in its keywords) become
+    the entry's ``additional_keywords``. The input's extras become the entry's
+    attributes, together with `attributes`: they are stored with the entry and are
+    no part of the computation. SPARCLE-QC keeps the elements of the charges there,
+    as ``external_atomic_numbers``. The extras of a *molecule* would get lost, since
+    a server stores equal molecules once, with the extras of the first.
+
+    The method, basis and other keywords belong in the dataset's specification.
+    """
+    from qcportal.singlepoint import SinglepointDatasetNewEntry
+
+    # Version 2 of the schema moved the keywords and extras.
+    inputs = atomic_input.get("specification") or atomic_input
+    keywords = inputs.get("keywords") or {}
+    return SinglepointDatasetNewEntry(
+        name=name,
+        molecule=atomic_input["molecule"],
+        additional_keywords={
+            key: value for key, value in keywords.items() if key == "function_kwargs"
+        },
+        attributes={**(inputs.get("extras") or {}), **(attributes or {})},
+    )
+
+
+def external_potentials(ds, entry_names: list[str] | None = None) -> pd.DataFrame:
+    """The dimers of a dataset, or of `load_folder`, with their point charges.
+
+    The columns ``external_potentials`` and ``external_atomic_numbers`` hold what
+    the arguments of the same names in ``APNet2_AM_Model.predict_qcel_mols`` take,
+    one per ``molecule``; they are None where an entry has no charges or no
+    elements. Entries with ghost atoms or without two fragments, such as the
+    monomers of a counterpoise calculation, are skipped.
+    """
+    rows, skipped = {}, 0
+    for entry in ds.iterate_entries(entry_names):
+        molecule = entry.molecule
+        if len(molecule.fragments) != 2 or not np.all(molecule.real):
+            skipped += 1
+            continue
+        options = (entry.additional_keywords or {}).get("function_kwargs") or {}
+        rows[entry.name] = {
+            "entry_name": entry.name,
+            "molecule": molecule,
+            "external_potentials": options.get("external_potentials"),
+            "external_atomic_numbers": (entry.attributes or {}).get(
+                "external_atomic_numbers"
+            ),
+        }
+    if skipped:
+        print(f"Skipped {skipped} entries that are no dimer or have ghost atoms")
+    columns = [
+        "entry_name", "molecule", "external_potentials", "external_atomic_numbers"
+    ]  # fmt: skip
+    return pd.DataFrame(list(rows.values()), columns=columns, dtype=object)
 
 
 def _safe(name: str) -> str:
@@ -125,14 +189,28 @@ def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
         for key, value in result["molecule"].items()
         if key not in ("schema_name", "schema_version")
     }
+    molecule = Molecule(**molecule)
     saved = extras.get("qca_entry") or {}
+    # QCEngine returns the extras of the input with the result.
+    numbers = extras.get("external_atomic_numbers")
+    attributes = {"external_atomic_numbers": numbers} if numbers else {}
+    # Each entry has its own point charges, whatever the level of theory.
+    options = dict(keywords.get("function_kwargs") or {})
+    potentials = options.pop("external_potentials", None)
+    level = {**keywords, "function_kwargs": options}
     entry = SimpleNamespace(
         name=saved.get("name", path.stem),
-        attributes=saved.get("attributes") or {},
+        attributes={**attributes, **(saved.get("attributes") or {})},
         specification=f"{model['method']}/{model.get('basis')}".lower(),
-        record=SimpleNamespace(molecule=Molecule(**molecule), properties=properties),
+        molecule=molecule,
+        additional_keywords=(
+            {"function_kwargs": {"external_potentials": potentials}}
+            if potentials
+            else {}
+        ),
+        record=SimpleNamespace(molecule=molecule, properties=properties),
     )
-    return entry, json.dumps(keywords, sort_keys=True).lower()
+    return entry, json.dumps(level, sort_keys=True).lower()
 
 
 def load_folder(folder: str | Path) -> QCSchemaFolder:
