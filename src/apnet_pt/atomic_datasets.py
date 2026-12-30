@@ -1,3 +1,5 @@
+"""Build monomer graphs and batch atomic multipoles and Hirshfeld targets."""
+
 import os
 import numpy as np
 import pandas as pd
@@ -30,6 +32,7 @@ import json
 
 
 def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
+    """Convert bohr to ångströms and forward graph options to :func:`create_atomic_data`."""
     return create_atomic_data(
         monomer.atomic_numbers,
         monomer.geometry * constants.au2ang,
@@ -40,25 +43,40 @@ def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
 
 
 def natural_key(text):
+    """Split a filename into text and integer runs so shard 2 sorts before shard 10."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
 def distance_matrix(r):
+    """Return all Euclidean distances between rows of a NumPy coordinate array."""
     v = np.sqrt(np.sum(np.square(r[:, np.newaxis, :] - r[np.newaxis, :, :]), axis=-1))
     return v
 
 
 def distance_matrix_torch(r):
+    """Return an ``(n, n)`` tensor of distances in the input coordinate units."""
     v = torch.sqrt(torch.sum(torch.square(r[:, None, :] - r[None, :, :]), axis=-1))
     return v
 
 
 def generate_monomer_multipole_dataset(file):
+    """Legacy stub that reads ``mon200.pkl``, ignoring ``file``.
+
+    The unpacking expects four results, not the three currently returned
+    by the default monomer loader. Use ``util.load_monomer_dataset`` instead.
+    """
     monomers, cartesian_multipoles, _, _ = util.load_monomer_dataset("mon200.pkl")
     return
 
 
 def vec_func(R_ij, R_c=5.0, n_bessel=8):
+    """Return dense float32 Bessel features and a list of directed edges.
+
+    For an ``(n, n)`` distance matrix the array has shape
+    ``(n, n, n_bessel)``. Only off-diagonal distances below ``R_c`` are
+    expanded. Frequencies start at zero, so the first channel vanishes
+    for nonzero distances.
+    """
     edge_feature_vector = np.zeros((len(R_ij), len(R_ij), n_bessel), dtype=np.float32)
     edge_index = []
     for i in range(R_ij.shape[0]):
@@ -78,6 +96,7 @@ def vec_func(R_ij, R_c=5.0, n_bessel=8):
 
 
 def vec_func_index_only(R_ij, R_c=5.0):
+    """List both directions of each upper-triangle pair strictly below the cutoff."""
     edge_index = []
     for i in range(R_ij.shape[0]):
         for j in range(i):
@@ -93,13 +112,14 @@ def vec_func_index_only(R_ij, R_c=5.0):
 
 
 def edge_function_system(R, r_c):
+    """Return directed atom pairs and eight dense Bessel channels from coordinates."""
     dis_matrix = distance_matrix(R)
     edge_feature_vector, edge_index = vec_func(dis_matrix, R_c=r_c)
     return edge_index, edge_feature_vector
 
 
 def edge_function_system_index_only(R, r_c):
-    # dis_matrix = distance_matrix(R)
+    """Build a directed pair list from a coordinate tensor and a strict cutoff."""
     dis_matrix = distance_matrix_torch(R)
     return vec_func_index_only(dis_matrix, R_c=r_c)
 
@@ -108,25 +128,12 @@ MAX_Z = 118  # largest atomic number
 
 
 def atomic_collate_update_prebatched(batch):
+    """Return only the first record; use a loader batch size of one for stored batches."""
     return batch[0]
 
 
 def atomic_collate_update(batch):
-    """
-    Batch a list of atomic PyG Data objects into a single Data with reindexed atoms and optional full-edge indices.
-
-    Parameters:
-        batch (list[Data]): Sequence of PyG Data objects representing molecules/monomers. Each item must provide `x`, `edge_index`, per-atom targets (`charges`, `dipoles`, `quadrupoles`), `R`, `molecule_ind`, and `total_charge`. If present, `edge_index_full` will also be preserved and reindexed.
-
-    Returns:
-        Data: A single PyG Data object containing:
-            - concatenated `x`, `R`, `charges`, `dipoles`, and `quadrupoles`
-            - `edge_index` reindexed so atom indices are unique across molecules
-            - optional `edge_index_full` reindexed and concatenated when present
-            - `molecule_ind` indicating molecule membership per atom
-            - `total_charge` per molecule
-            - `natom_per_mol` giving the number of atoms in each molecule
-    """
+    """Batch graphs as in :func:`atomic_collate_update_no_target`, also stacking multipoles along the atom axis."""
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -168,18 +175,7 @@ def atomic_collate_update(batch):
 
 
 def atomic_hfvr_vw_collate_update(batch):
-    """
-    Collate a list of PyG Data objects into a single batched Data, reindexing atom-level edge indices so each molecule occupies a unique index range.
-
-    Concise description:
-    - Reindexes `edge_index` (and `edge_index_full` if present) by offsetting atom indices so no collisions occur across molecules.
-    - Sets `molecule_ind` so each atom is tagged with its source-molecule index.
-    - Concatenates per-atom fields (`x`, `R`, `volume_ratios`, `valence_widths`) and computes `natom_per_mol`.
-    - Aggregates per-molecule `total_charge` into a tensor.
-
-    Returns:
-        Data: A PyG Data object containing the batched graph with fields `x`, `edge_index`, `R`, `molecule_ind`, `total_charge`, `natom_per_mol`, `volume_ratios`, `valence_widths`, and optionally `edge_index_full`.
-    """
+    """Batch graphs with volume ratios and valence widths, omitting multipole targets."""
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -220,24 +216,7 @@ def atomic_hfvr_vw_collate_update(batch):
 
 
 def atomic_hirshfeld_collate_update(batch):
-    """
-    Reindex per-atom indices across a list of atomic PyG Data objects and combine them into a single batched Data object.
-
-    Parameters:
-        batch (Sequence[Data]): Sequence of per-molecule PyG Data objects. Each item must contain `x`, `edge_index`, `charges`, `dipoles`, `quadrupoles`, `R`, `molecule_ind`, `total_charge`, `volume_ratios`, and `valence_widths`. Items may optionally include `edge_index_full`.
-
-    Returns:
-        Data: A single PyG Data object representing the batch with:
-            - `x`: concatenated atom features
-            - `edge_index`: reindexed and concatenated short-range edges
-            - `edge_index_full` (optional): reindexed and concatenated full edges if present in inputs
-            - `charges`, `dipoles`, `quadrupoles`: concatenated per-atom targets
-            - `R`: concatenated coordinates
-            - `molecule_ind`: per-atom molecule index (0..batch_size-1)
-            - `total_charge`: tensor of per-molecule total charges
-            - `natom_per_mol`: tensor with number of atoms per molecule
-            - `volume_ratios`, `valence_widths`: concatenated per-atom Hirshfeld properties
-    """
+    """Concatenate multipoles, volume ratios and valence widths in graph and atom order."""
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -281,21 +260,13 @@ def atomic_hirshfeld_collate_update(batch):
 
 
 def atomic_collate_update_no_target(batch):
-    """
-    Collate a list of PyG Data objects (without per-atom target tensors) into a single batched Data object with reindexed atoms and edges.
+    """Pack a nonempty list of monomer graphs for inference.
 
-    Parameters:
-        batch (list): List of torch_geometric.data.Data objects. Each element must provide `x`, `R`, `edge_index`, `molecule_ind`, and `total_charge`. If present, `edge_index_full` will be preserved and concatenated.
-
-    Returns:
-        torch_geometric.data.Data: Batched Data containing:
-            - `x`: concatenated atomic feature matrix,
-            - `edge_index`: concatenated and reindexed edge indices,
-            - `R`: concatenated coordinates,
-            - `molecule_ind`: per-atom molecule indices (0..batch_size-1),
-            - `total_charge`: tensor of per-molecule total charges,
-            - `natom_per_mol`: tensor with number of atoms per molecule,
-            - `edge_index_full` (optional): concatenated and reindexed full-pair edge indices if present in inputs.
+    Returns a PyG graph with contiguous atoms, shifted edge endpoints,
+    one total charge and atom count per molecule, and no target fields.
+    The input graphs' ``molecule_ind`` attributes are overwritten with
+    their zero-based batch positions. Supply full edge indices for every
+    graph or none: the first graph determines whether they are included.
     """
     current_count = 0
     edge_indices = []
@@ -334,6 +305,7 @@ def atomic_collate_update_no_target(batch):
 
 
 def atomic_pyg_to_qcel_mon(data):
+    """Return a QCElemental monomer and compact multipoles from a labeled CPU graph."""
     Z = data.x.numpy().astype(int)
     R = data.R.numpy()
     TQ = int(data.total_charge)
@@ -350,6 +322,7 @@ def atomic_pyg_to_qcel_mon(data):
 
 
 class Collater:
+    """Collate PyG objects, tensors and nested containers according to the first item."""
     def __init__(
         self,
         dataset: Union[Dataset, Sequence[BaseData], DatasetAdapter],
@@ -388,12 +361,14 @@ class Collater:
         raise TypeError(f"DataLoader found invalid type: '{type(elem)}'")
 
     def collate_fn(self, batch: List[Any]) -> Any:
+        """Fetch on-disk records by index before collating, or collate records directly."""
         if isinstance(self.dataset, OnDiskDataset):
             return self(self.dataset.multi_get(batch))
         return self(batch)
 
 
 class AtomicDataLoader(torch.utils.data.DataLoader):
+    """Load monomer graphs with :func:`atomic_collate_update` as the default collator."""
     def __init__(
         self,
         dataset: Union[Dataset, Sequence[BaseData], DatasetAdapter],
@@ -442,17 +417,12 @@ class AtomicDataLoader(torch.utils.data.DataLoader):
 
 
 def edges(R, r_cut, full_indices=False):
-    """
-    Compute edge index arrays for atom pairs within a cutoff and optionally for all off-diagonal pairs.
+    """Find directed pairs of atoms at positive separation below ``r_cut``.
 
-    Parameters:
-        R (array-like): Shape (N, 3) of Cartesian positions for N atoms.
-        r_cut (float): Distance cutoff; pairs with distance < r_cut and > 0 are included in the short-range edges.
-        full_indices (bool): If True, also return indices for all atom pairs excluding self-pairs.
-
-    Returns:
-        edges (np.ndarray): Array of shape [2, n_edges] containing index pairs for atom pairs with distance < r_cut and > 0.
-        full_edges (np.ndarray, optional): Array of shape [2, n_pairs] containing index pairs for all off-diagonal atom pairs; returned only when `full_indices` is True.
+    Pass coordinates ``R`` of shape ``(n, 3)`` in the same units as the
+    cutoff. Returns a NumPy index array of shape ``(2, E)``. With
+    ``full_indices=True`` returns that array and a second array without
+    the upper cutoff. Both exclude coincident atoms, even distinct ones.
     """
     natom = np.shape(R)[0]
     RA = np.expand_dims(R, 0)
@@ -471,27 +441,27 @@ def edges(R, r_cut, full_indices=False):
 
 
 def qcel_mon_to_pyg_data(mon, r_cut=5.0, custom=False, full_indices=False):
-    """
-    Convert a QCel monomer into a PyTorch Geometric Data object for atomic graph representations.
+    """Convert one QCElemental molecule to a PyG graph without targets.
 
-    Creates a Data object with per-atom features and connectivity suitable for graph-based models. Coordinates are converted to Angstroms.
+    Parameters
+    ----------
+    mon : Molecule
+        Geometry in bohr. All atoms are assigned to one molecule.
+    r_cut : float, optional
+        Strict neighbor cutoff in ångströms, default 5.
+    custom : bool, optional
+        Use the index-only pair list instead of :func:`edges`.
+    full_indices : bool, optional
+        Also store all positive-distance edges when ``custom=False``.
 
-    Parameters:
-        mon: QCel monomer
-            Monomer object providing atomic_numbers, geometry (in atomic units), and molecular_charge.
-        r_cut (float): cutoff distance in Angstroms used to build short-range edges.
-        custom (bool): if True, build index-only edges via the custom edge builder; otherwise use the standard edge construction.
-        full_indices (bool): if True and not using `custom`, include `edge_index_full` containing all atom-pair indices in addition to the short-range `edge_index`.
-
-    Returns:
-        Data: PyG Data containing the following fields:
-            - x: atomic numbers (tensor, long)
-            - edge_index: short-range edge indices (tensor)
-            - R: atomic coordinates in Angstroms (tensor, float)
-            - molecule_ind: per-atom molecule index (tensor, long)
-            - total_charge: molecular charge (tensor, long)
-            - natom_per_mol: number of atoms in the monomer (tensor, long)
-            - edge_index_full (optional): all atom-pair indices when `full_indices=True`
+    Returns
+    -------
+    torch_geometric.data.Data
+        Float32 ``R`` of shape ``(n, 3)`` in ångströms and int64 fields:
+        atomic numbers ``x`` and zero ``molecule_ind`` of length n,
+        scalar ``total_charge``, one-element ``natom_per_mol`` and
+        directed ``edge_index`` (normally ``(2, E)``). The optional
+        second index array is ``edge_index_full``.
     """
     Z = mon.atomic_numbers
     node_features = torch.tensor(np.array(Z), dtype=torch.int64)
@@ -536,29 +506,36 @@ def create_atomic_data(
     custom=False,
     full_indices=False,
 ):
-    """
-    Construct a PyG Data object representing an isolated molecule from atomic inputs.
+    """Build one graph from atomic numbers and Cartesian coordinates.
 
-    Parameters:
-        Z (Sequence[int]): Atomic numbers for each atom.
-        R (array-like[N, 3] or torch.Tensor[N, 3]): Cartesian coordinates in angstroms.
-        total_charge (int): Total molecular charge.
-        cartesian_multipoles (array-like, optional): Per-atom cartesian multipole targets to store as `y`.
-        r_cut (float, optional): Cutoff distance (angstrom) used when building short-range edges. Default 5.0.
-        idx (int, optional): Molecule index used to populate `molecule_ind` for every atom. Default 0.
-        edge_index_only (bool, optional): When `custom=True`, if True only compute edge indices (no edge features). Default True.
-        custom (bool, optional): If True, use alternate edge builders (`edge_function_system`/`edge_function_system_index_only`) instead of `edges`. Default False.
-        full_indices (bool, optional): If True and `custom=False`, compute and include both short-range `edge_index` and `edge_index_full` (all atom pairs). Default False.
+    Parameters
+    ----------
+    Z : sequence of int
+        Atomic numbers in coordinate order.
+    R : numpy.ndarray or torch.Tensor
+        Shape ``(n, 3)`` in ångströms.
+    total_charge : int
+        Net molecular charge, not the per-atom mean.
+    cartesian_multipoles : array-like or None, optional
+        If present, store as float32 ``y`` without splitting components.
+    r_cut : float, optional
+        Strict distance cutoff in ångströms, default 5.
+    idx : int or None, optional
+        Fill ``molecule_ind`` with this value, default zero.
+    edge_index_only : bool, optional
+        Skip radial feature calculation in custom mode. Those features
+        are not stored even when calculated.
+    custom : bool, optional
+        Use the alternative pair-list builder.
+    full_indices : bool, optional
+        Also attach ``edge_index_full`` in non-custom mode.
 
-    Returns:
-        torch_geometric.data.Data: A Data object containing:
-          - x (Tensor[N]): atomic numbers (int64)
-          - R (Tensor[N,3]): positions (float)
-          - edge_index (LongTensor[2, E]): short-range edge indices
-          - molecule_ind (Tensor[N]): per-atom molecule index
-          - total_charge (Tensor): scalar total molecular charge
-          - y (Tensor[N,...], optional): cartesian multipoles when provided
-          - edge_index_full (LongTensor[2, E_full], optional): full atom-pair indices when `full_indices=True`
+    Returns
+    -------
+    torch_geometric.data.Data or None
+        Graph with int64 atomic numbers and indices, float32 coordinates
+        and int32 total charge. Returns None for unsupported elements.
+        The collator, not this constructor, adds ``natom_per_mol``.
     """
     if isinstance(Z, torch.Tensor):
         node_features = Z.long()
@@ -613,7 +590,7 @@ def create_atomic_data(
 
 
 def qca_raw_files(raw_dir, kind, split="all"):
-    """Files of `kind` ("dimers", "fsapt" or "monomers") that qcmlforge.qca_training writes."""
+    """List train, optional validation and test filenames; requesting val forces its inclusion."""
     names = [f"{kind}_qca_{name}.pkl" for name in ("train", "val", "test")]
     # val is optional: list it only if it was written or is asked for.
     if split != "val" and not osp.exists(osp.join(raw_dir, names[1])):
@@ -622,7 +599,7 @@ def qca_raw_files(raw_dir, kind, split="all"):
 
 
 def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
-    """Split whose loss picks the checkpoint: a written QCA val split, else test."""
+    """Select validation only for a QCA root with a matching raw validation file; otherwise test."""
     kind = {
         "total_component_energies": "dimers",
         "fsapt_energies": "fsapt",

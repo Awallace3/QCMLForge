@@ -1,3 +1,5 @@
+"""Build AP-Net3 dimer batches with atomic and classical interaction inputs."""
+
 import os
 import qcelemental as qcel
 from typing import List, Optional, Sequence, Union
@@ -708,23 +710,23 @@ def ap3_fused_collate_update_no_target_monomer_indices(batch):
 
 
 class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(

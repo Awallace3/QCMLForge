@@ -1,3 +1,5 @@
+"""Construct AP-Net dimer graphs with separate atom index spaces for A and B."""
+
 import os
 import os.path as osp
 import re
@@ -63,6 +65,7 @@ free_atom_polarizabilities = {
 
 
 def qcel_dimer_to_pyg_data(dimer, r_cut=5.0, custom=False):
+    """Return monomer graphs for fragments 0 and 1, using ``r_cut`` in ångströms."""
     data_A = atomic_datasets.qcel_mon_to_pyg_data(
         dimer.get_fragment(0), r_cut=r_cut, custom=custom
     )
@@ -73,6 +76,7 @@ def qcel_dimer_to_pyg_data(dimer, r_cut=5.0, custom=False):
 
 
 def natural_key(text):
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
@@ -82,6 +86,12 @@ def natural_key(text):
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -103,6 +113,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -541,23 +572,23 @@ def apnet3_collate_update_no_target(batch):
 
 
 class APNet2_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(

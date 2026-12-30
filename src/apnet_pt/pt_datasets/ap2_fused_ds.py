@@ -1,3 +1,5 @@
+"""Prepare AP-Net2 dimers for joint atomic and pair inference."""
+
 import os
 import qcelemental as qcel
 from typing import List, Optional, Sequence, Union
@@ -104,36 +106,30 @@ def dimer_fused_data(
     check_validity=True,
     **kwargs,
 ):
-    """
-    Constructs a PyG Data object representing a fused dimer from two monomer specifications.
+    """Construct a dimer graph before computing atomic properties.
 
-    Creates per-monomer atomic features, optionally validates featurization, computes intra-monomer edges and inter-monomer short- and long-range edges, and returns a Data object containing atom tensors, edge index tensors, molecule indices, and total charges. Returns `None` if validity checks fail.
+    Parameters
+    ----------
+    RA, RB : numpy.ndarray or torch.Tensor
+        Cartesian coordinates in ångströms, shape ``(nA, 3)`` or ``(nB, 3)``.
+    ZA, ZB : sequence of int
+        Atomic numbers in monomer order.
+    TQA, TQB : int
+        Total monomer charges.
+    dimer_ind : int
+        Initial identifier shared by the two intermolecular edge sets.
+    r_cut, r_cut_im : float, optional
+        Intra- and intermolecular cutoffs in ångströms, default 5 and 8.
+    check_validity : bool, optional
+        Check each monomer's features after the mandatory element check.
+    **kwargs
+        Additional fields for the returned graph.
 
-    Parameters:
-        RA (Tensor): Positions for monomer A (cartesian coordinates, expected in angstroms).
-        ZA (Tensor or sequence): Atomic numbers or one-hot/feature tensor for monomer A.
-        TQA (Tensor or sequence): Per-atom quantum labels/properties for monomer A.
-        RB (Tensor): Positions for monomer B.
-        ZB (Tensor or sequence): Atomic numbers or one-hot/feature tensor for monomer B.
-        TQB (Tensor or sequence): Per-atom quantum labels/properties for monomer B.
-        dimer_ind (int): Integer index identifying the dimer (used to populate dimer index fields).
-        r_cut (float, optional): Distance cutoff for intramonomer (AA/BB) edges. Default 5.0.
-        r_cut_im (float, optional): Distance threshold separating short- and long-range inter-monomer AB edges. Default 8.0.
-        check_validity (bool, optional): If True, validate that each atom in a monomer has at least one edge; return `None` when invalid. Default True.
-        **kwargs: Additional attributes to include in the returned Data object.
-
-    Returns:
-        Data or None: A PyG Data object containing at least the following fields when successful:
-            - ZA, RA, ZB, RB: atom features and positions for monomers A and B
-            - e_ABsr_source, e_ABsr_target: short-range AB edge indices
-            - dimer_ind: dimer index for short-range AB edges
-            - e_ABlr_source, e_ABlr_target: long-range AB edge indices
-            - dimer_ind_lr: dimer index for long-range AB edges
-            - e_AA_source, e_AA_target: intramonomer A edge indices
-            - e_BB_source, e_BB_target: intramonomer B edge indices
-            - molecule_ind_A, molecule_ind_B: per-atom molecule indices for A and B
-            - total_charge_A, total_charge_B: total charges for monomers A and B
-        Returns `None` if validation fails.
+    Returns
+    -------
+    torch_geometric.data.Data or None
+        Float32 coordinates, atomic numbers, charges and local edge indices.
+        Unsupported elements or failed validity checks produce None.
     """
     atomic_props_A = atomic_datasets.create_atomic_data(ZA, RA, TQA, r_cut=r_cut)
     atomic_props_B = atomic_datasets.create_atomic_data(ZB, RB, TQB, r_cut=r_cut)
@@ -786,23 +782,23 @@ def ap3_fused_collate_update(batch):
 
 
 class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(
@@ -956,16 +952,10 @@ def save_hdf5_data_objects(data_objects, filepath):
 
 
 def load_hdf5_data_objects(filepath):  # type: ignore
-    """
-    Load a list of PyG Data objects stored in an HDF5 file.
+    """Read HDF5 groups beginning with ``data_`` in lexicographic order.
 
-    Reads groups whose names start with "data_" (sorted lexicographically). For each such group, datasets are converted to torch tensors (array datasets become tensor arrays; scalar datasets become 0-dim tensors) and group attributes are copied as scalar fields. Each group's combined data is used to construct a torch_geometric.data.Data object; the function returns the list of these Data objects in the sorted group order.
-
-    Parameters:
-        filepath (str or os.PathLike): Path to the HDF5 file to read.
-
-    Returns:
-        list[torch_geometric.data.Data]: List of reconstructed Data objects.
+    Returns a list of PyG graphs with datasets converted to tensors.
+    Group attributes are copied last and override same-named datasets.
     """
     data_objects = []
     with h5py.File(filepath, "r") as f:
