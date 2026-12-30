@@ -1,3 +1,5 @@
+"""Match AP-Net2 atom and pair checkpoints and resolve their local paths."""
+
 import operator
 import os
 import sys
@@ -10,6 +12,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def _hf_hub_download(rel_path: str, local_files_only: bool) -> str:
+    """Resolve one Hub file, restricting the lookup to the cache when requested."""
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as exc:
@@ -26,11 +29,13 @@ def _hf_hub_download(rel_path: str, local_files_only: bool) -> str:
 
 
 def _packaged_model_path(rel_path: str) -> str | None:
+    """Find a bundled checkpoint relative to ``apnet_pt/models``, or return None."""
     model_path = resources.files("apnet_pt").joinpath("models", *rel_path.split("/"))
     return str(model_path) if model_path.is_file() else None
 
 
 def _allow_model_download(missing_paths: list[str]) -> bool:
+    """Remember the environment or terminal decision for subsequent cache misses."""
     global _DOWNLOAD_APPROVED
 
     if _DOWNLOAD_APPROVED is not None:
@@ -77,25 +82,32 @@ def _allow_model_download(missing_paths: list[str]) -> bool:
 
 
 def resolve_pretrained_paths(rel_paths: list[str]) -> dict[str, str]:
-    """
-    Resolve pretrained artifact paths for one or more model files.
+    """Resolve Hugging Face checkpoint names to local files.
 
     Parameters
     ----------
-    rel_paths : list[str]
-        Relative paths inside the QCMLForge Hugging Face repository.
+    rel_paths : list of str
+        Paths relative to the ``awallace3/qcmlforge`` Hub repository.
 
     Returns
     -------
-    dict[str, str]
-        Mapping from each requested relative path to a local filesystem path.
+    dict of str to str
+        Local paths keyed by the original names. Cache hits take priority.
+        Missing files are downloaded with consent, with packaged files as
+        fallback if downloads are declined or fail.
+
+    Raises
+    ------
+    ImportError
+        If the Hub client cannot be imported for a lookup.
+    RuntimeError
+        If any requested artifact is unavailable.
 
     Notes
     -----
-    Resolution checks the local Hugging Face cache first, optionally downloads
-    missing artifacts, and falls back to packaged files when they exist.
-    Interactive downloads are controlled by
-    ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED``.
+    Set ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED`` to 1 or 0 before the first
+    cache miss. Otherwise an interactive terminal prompts once and a
+    noninteractive process declines downloads.
     """
     resolved = {}
     missing = []
@@ -143,23 +155,7 @@ def resolve_pretrained_paths(rel_paths: list[str]) -> dict[str, str]:
 
 
 def resolve_pretrained_path(rel_path: str) -> str:
-    """
-    Resolve a single pretrained artifact path.
-
-    Parameters
-    ----------
-    rel_path : str
-        Relative path inside the QCMLForge Hugging Face repository.
-
-    Returns
-    -------
-    str
-        Local filesystem path for the requested artifact.
-
-    Notes
-    -----
-    This is a thin wrapper around ``resolve_pretrained_paths``.
-    """
+    """Resolve one repository-relative name using :func:`resolve_pretrained_paths`."""
     return resolve_pretrained_paths([rel_path])[rel_path]
 
 
@@ -197,11 +193,12 @@ APNET2_WEIGHT_SETS = {
 
 
 def apnet2_weight_sets() -> list[str]:
-    """Named APNet2 weight sets accepted by ``weights=``."""
+    """Return the registered ensemble names in insertion order without checking files."""
     return list(APNET2_WEIGHT_SETS)
 
 
 def _apnet2_weight_set(weights: str) -> dict:
+    """Look up a registry entry or raise ValueError listing valid names."""
     try:
         return APNET2_WEIGHT_SETS[weights]
     except KeyError:
@@ -212,7 +209,7 @@ def _apnet2_weight_set(weights: str) -> dict:
 
 
 def _checked_model_id(model_id, weights: str, kind: str) -> tuple[dict, int]:
-    """Validate ``model_id`` against a weight set's size for ``kind``."""
+    """Return the registry entry and integer index after checking the member range."""
     weight_set = _apnet2_weight_set(weights)
     n_models = int(
         weight_set.get("n_atom_models", weight_set["n_models"])
@@ -235,14 +232,14 @@ def _checked_model_id(model_id, weights: str, kind: str) -> tuple[dict, int]:
 
 
 def apnet2_weight_set_size(weights: str = DEFAULT_APNET2_WEIGHTS) -> int:
-    """Number of pair-model ensemble members in a named weight set."""
+    """Return the pair checkpoint count, raising ValueError for an unknown set."""
     return int(_apnet2_weight_set(weights)["n_models"])
 
 
 def apnet2_atom_weight_path(
     model_id: int, weights: str = DEFAULT_APNET2_WEIGHTS
 ) -> str:
-    """Repository-relative atom checkpoint path for a named weight set."""
+    """Format a zero-based atom member's Hub path without fetching the file."""
     weight_set, model_id = _checked_model_id(model_id, weights, "atom")
     return weight_set["atom"].format(model_id=model_id)
 
@@ -250,10 +247,26 @@ def apnet2_atom_weight_path(
 def apnet2_weight_paths(
     model_id: int, weights: str = DEFAULT_APNET2_WEIGHTS
 ) -> dict[str, str]:
-    """Repository-relative ``{"atom", "pair"}`` paths for one ensemble member.
+    """Select a matched atom and pair checkpoint without downloading either.
 
-    The two entries belong together: each pair model was trained against its
-    own atom model.
+    Parameters
+    ----------
+    model_id : int
+        Zero-based ensemble index, not a seed or filename.
+    weights : str, optional
+        Name from :func:`apnet2_weight_sets`, default ``"qcmlforge"``.
+
+    Returns
+    -------
+    dict
+        Hub-relative filenames keyed by ``"atom"`` and ``"pair"``.
+
+    Raises
+    ------
+    TypeError
+        If the index does not implement the integer index protocol.
+    ValueError
+        If the weight set is unknown or the index is out of bounds.
     """
     weight_set, model_id = _checked_model_id(model_id, weights, "pair")
     return {
@@ -265,7 +278,11 @@ def apnet2_weight_paths(
 def resolve_apnet2_weights(
     model_id: int, weights: str = DEFAULT_APNET2_WEIGHTS
 ) -> dict[str, str]:
-    """Local ``{"atom", "pair"}`` checkpoint paths, downloading if needed."""
+    """Return local ``atom`` and ``pair`` paths for a zero-based member.
+
+    Selection follows :func:`apnet2_weight_paths`; downloading and fallback
+    follow :func:`resolve_pretrained_paths`.
+    """
     rel_paths = apnet2_weight_paths(model_id, weights)
     resolved = resolve_pretrained_paths(list(rel_paths.values()))
     return {kind: resolved[rel] for kind, rel in rel_paths.items()}
