@@ -18,6 +18,7 @@ from typing import List, Optional, Sequence, Union
 from .. import atomic_datasets
 from time import time
 from glob import glob
+import hashlib
 from pathlib import Path
 import os.path as osp
 import qcelemental as qcel
@@ -29,6 +30,9 @@ from apnet_pt import constants
 # pretrained_pairwise_model_path = prefix + "/../models/ap2_ensemble/"
 pretrained_atom_model_path = None
 pretrained_pairwise_model_path = None
+
+# spec_types with one raw file per split
+DAPNET2_SPLIT_SPEC_TYPES = frozenset({1, "qca"})
 
 
 def clean_str_for_filename(string):
@@ -532,6 +536,17 @@ class dapnet2_module_dataset(Dataset):
             return self.data[idx]
 
 
+def _feature_key(ap_model, *settings):
+    """Short hash of what the stored pair features depend on: the weights of the
+    APNet2 backbone and its atomic model, and `settings`."""
+    digest = hashlib.sha256(repr(settings).encode())
+    for model in (ap_model.atom_model, ap_model.model):
+        for name, value in sorted(model.state_dict().items()):
+            digest.update(name.replace("_orig_mod.", "").encode())
+            digest.update(value.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()[:12]
+
+
 class dapnet2_module_dataset_apnetStored(Dataset):
     def __init__(
         self,
@@ -567,14 +582,25 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         """
         spec_type definitions:
             1. dapnet dataset for bfdb interaction energies
+            "qca": files written by qcmlforge.qca_training.write_levels. Needs
+               `apnet_model`, whose pair features are stored, and split "train",
+               "val" or "test".
+
+        The labels are ``m1 - m2`` in kcal/mol, so a trained model predicts the
+        error of m1 with respect to m2.
         """
         self.print_level = print_level
         try:
-            assert spec_type in [1, 2, 8, None]
+            assert spec_type in [1, 2, 8, "qca", None]
         except Exception:
             print("Currently spec_type must be 1 or 2 for SAPT0/jun-cc-pVDZ")
             raise ValueError
         self.spec_type = spec_type
+        if spec_type == "qca":
+            if apnet_model is None:
+                raise ValueError('spec_type="qca" needs apnet_model')
+            if split not in ("train", "val", "test"):
+                raise ValueError('spec_type="qca" needs split train, val or test')
         self.MAX_SIZE = max_size
         self.m1 = m1
         self.m2 = m2
@@ -611,7 +637,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
             self.atom_model.model.to(self.atom_model.device)
             if not skip_compile:
                 self.atom_model.compile_model()
-        elif not self.skip_processed:
+        elif not self.skip_processed and apnet_model is None:
             if atom_model_path is None:
                 atom_model_path = resolve_pretrained_path("am_ensemble/am_0.pt")
             self.atom_model = AtomModel(
@@ -625,7 +651,8 @@ class dapnet2_module_dataset_apnetStored(Dataset):
 
         if apnet_model is not None:
             self.ap_model = apnet_model
-            self.ap_model.model.to(self.atom_model.device)
+            self.ap_model.model.return_hidden_states = True
+            self.ap_model.model.to(self.ap_model.device)
             if not skip_compile:
                 self.ap_model.compile_model()
         elif not self.skip_processed:
@@ -641,6 +668,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
             self.ap_model.model.to(self.atom_model.device)
             if not skip_compile:
                 self.ap_model.compile_model()
+        # Names the stored features. For QCA files it also tells backbones apart,
+        # so features of another one are not reused.
+        self.feature_tag = str(spec_type)
+        if spec_type == "qca":
+            self.feature_tag += "_" + _feature_key(self.ap_model, batch_size, max_size)
         super(dapnet2_module_dataset_apnetStored, self).__init__(
             root, transform, pre_transform
         )
@@ -692,6 +724,8 @@ class dapnet2_module_dataset_apnetStored(Dataset):
             return [
                 "t_val_19.pkl",
             ]
+        elif self.spec_type == "qca":
+            return atomic_datasets.qca_raw_files(self.raw_dir, "levels", self.split)
         else:
             return [
                 "splinter_spec1.pkl",
@@ -701,14 +735,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         if self.force_reprocess:
             return ["file"]
         else:
-            if self.split == "train":
-                file_cmd = f"{self.processed_dir}/dimer_dap2_ap2_train_spec_{self.spec_type}*.pt"
-            elif self.split == "test":
-                file_cmd = f"{self.processed_dir}/dimer_dap2_ap2_test_spec_{self.spec_type}*.pt"
-            else:
-                file_cmd = (
-                    f"{self.processed_dir}/dimer_dap2_ap2_spec_{self.spec_type}*.pt"
-                )
+            split = "" if self.split == "all" else f"_{self.split}"
+            file_cmd = (
+                f"{self.processed_dir}/dimer_dap2_ap2{split}"
+                f"_spec_{self.feature_tag}*.pt"
+            )
             spec_files = glob(file_cmd)
             spec_files = [i.split("/")[-1] for i in spec_files]
             if len(spec_files) > 0:
@@ -731,6 +762,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
     def download(self):
         if self.energy_labels and self.qcel_molecules:
             return
+        if self.spec_type == "qca":
+            raise FileNotFoundError(
+                f"{self.raw_file_names} not found in {self.raw_dir}; write them "
+                "with qcmlforge.qca_training"
+            )
         raise RuntimeError(
             "Dataset does not have a download method. Development usage only at the moment."
         )
@@ -740,7 +776,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         target_data = []
         for raw_path in self.raw_paths:
             split_name = ""
-            if self.spec_type in [1]:
+            if self.spec_type in DAPNET2_SPLIT_SPEC_TYPES:
                 split_name = f"_{self.split}"
                 print(f"{split_name=}")
                 if self.split not in Path(raw_path).stem:
@@ -786,7 +822,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         data_objects = []
         for raw_path in self.raw_paths:
             split_name = ""
-            if self.spec_type in [1]:
+            if self.spec_type in DAPNET2_SPLIT_SPEC_TYPES:
                 split_name = f"_{self.split}"
                 print(f"{split_name=}")
                 if self.split not in Path(raw_path).stem:
@@ -814,7 +850,7 @@ class dapnet2_module_dataset_apnetStored(Dataset):
                 if self.skip_processed:
                     datapath = osp.join(
                         self.processed_dir,
-                        f"dimer_dap2_ap2{split_name}_spec_{self.spec_type}_{idx // self.datapoint_storage_n_objects}.pt",
+                        f"dimer_dap2_ap2{split_name}_spec_{self.feature_tag}_{idx // self.datapoint_storage_n_objects}.pt",
                     )
                     if osp.exists(datapath):
                         idx += self.batch_size
@@ -847,11 +883,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
                     else:
                         idx_datapath = idx // self.datapoint_storage_n_objects
                         split_name = ""
-                        if self.spec_type in [1]:
+                        if self.spec_type in DAPNET2_SPLIT_SPEC_TYPES:
                             split_name = f"_{self.split}"
                         datapath = os.path.join(
                             self.processed_dir,
-                            f"dimer_dap2_ap2{split_name}_spec_{self.spec_type}_{idx_datapath}.pt",
+                            f"dimer_dap2_ap2{split_name}_spec_{self.feature_tag}_{idx_datapath}.pt",
                         )
                         if self.print_level >= 2:
                             print(f"Saving to {datapath}")
@@ -868,11 +904,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
             else:
                 idx_datapath = idx // self.datapoint_storage_n_objects
                 split_name = ""
-                if self.spec_type in [1]:
+                if self.spec_type in DAPNET2_SPLIT_SPEC_TYPES:
                     split_name = f"_{self.split}"
                 datapath = os.path.join(
                     self.processed_dir,
-                    f"dimer_dap2_ap2{split_name}_spec_{self.spec_type}_{idx_datapath}.pt",
+                    f"dimer_dap2_ap2{split_name}_spec_{self.feature_tag}_{idx_datapath}.pt",
                 )
                 if self.print_level >= 2:
                     print(f"Saving to {datapath}")
@@ -898,11 +934,11 @@ class dapnet2_module_dataset_apnetStored(Dataset):
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         split_name = ""
-        if self.spec_type in [1]:
+        if self.spec_type in DAPNET2_SPLIT_SPEC_TYPES:
             split_name = f"_{self.split}"
         datapath = os.path.join(
             self.processed_dir,
-            f"dimer_dap2_ap2{split_name}_spec_{self.spec_type}_{idx_datapath}.pt",
+            f"dimer_dap2_ap2{split_name}_spec_{self.feature_tag}_{idx_datapath}.pt",
         )
         local_data = torch.load(datapath, weights_only=False, map_location="cpu")
         try:

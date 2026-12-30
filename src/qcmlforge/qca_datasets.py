@@ -22,7 +22,7 @@ MBIS monomers           SPICE dipeptides conformers HF/MBIS v1          351
 F-SAPT fragments        none; SAPT0/jun-cc-pV(D+d)Z F-SAPT
 ======================  ==============================================  =====
 
-`qcmlforge.qca_training` turns the MBIS, SAPT and F-SAPT records into training
+`qcmlforge.qca_training` turns the records into training
 files for the atomic and pairwise models.
 
 Every example takes ``basis`` so a test can run the same specification at
@@ -412,11 +412,14 @@ def manybody_ie_example(
     dataset_name: str = "Example: wB97M-V CP interaction energies (S22)",
     basis: str = "def2-TZVPD",
     tag: str = "*",
+    method: str = "wB97M-V",
 ) -> pd.DataFrame:
-    """Counterpoise-corrected wB97M-V interaction energies via qcmanybody.
+    """Counterpoise-corrected interaction energies via qcmanybody.
 
     qcmanybody fans each dimer out into monomer-in-dimer-basis and dimer
-    singlepoints and assembles the interaction energy server-side.
+    singlepoints and assembles the interaction energy server-side. Call it again
+    with another ``method`` or ``basis`` to add a second level of theory for the
+    same dimers; `qcmlforge.qca_training.combine_levels` pairs them.
     """
     # 1. Dataset and entries: the S22 water and ammonia dimers. (wB97M-V's
     #    VV10 term makes even an STO-3G benzene dimer take minutes per core.)
@@ -442,7 +445,7 @@ def manybody_ie_example(
     level = QCSpecification(
         program="psi4",
         driver="energy",
-        method="wb97m-v",
+        method=method.lower(),
         basis=basis,
         keywords={
             "guess": "SAD",
@@ -453,7 +456,7 @@ def manybody_ie_example(
         },
         protocols={"stdout": False},
     )
-    spec_name = f"psi4/wB97M-V/{basis}/CP"
+    spec_name = f"psi4/{method}/{basis}/CP"
     ds.add_specification(
         spec_name,
         ManybodySpecification(

@@ -1617,6 +1617,11 @@ class dAPNet2Model:
         If pre_trained_model_path is provided, the model will be loaded from
         the path and all other parameters will be ignored except for dataset.
 
+        ds_spec_type="qca" reads the files of
+        ``qcmlforge.qca_training.write_levels`` in ds_root. ds_m1 and ds_m2 are
+        two of the levels in them. The model learns ``ds_m1 - ds_m2`` in kcal/mol,
+        on top of the pair features of apnet2_model, which is then required.
+
         use_GPU will check for a GPU and use it if available unless set to false.
         """
         if torch.cuda.is_available() and use_GPU is not False:
@@ -1628,6 +1633,9 @@ class dAPNet2Model:
         self.ds_spec_type = ds_spec_type
         self.atom_model = AtomMPNN()
         self.apnet2_model = apnet2_model
+        if apnet2_model is not None:
+            # The pair features are this model's input.
+            apnet2_model.model.return_hidden_states = True
 
         if atom_model_pre_trained_path:
             print(
@@ -1651,6 +1659,8 @@ class dAPNet2Model:
             self.atom_model.load_state_dict(model_state_dict)
         elif atom_model:
             self.atom_model = atom_model
+        elif apnet2_model is not None:
+            self.atom_model = apnet2_model.atom_model
         else:
             print(
                 """No atom model provided.
@@ -1676,7 +1686,7 @@ class dAPNet2Model:
             self.model = dAPNet2_MPNN(
                 n_neuron=n_neuron,
             )
-        split_dbs = [1]
+        split_dbs = [1, "qca"]
         self.dataset = dataset
         if (
             not ignore_database_null
@@ -1713,6 +1723,11 @@ class dAPNet2Model:
             and self.ds_spec_type in split_dbs
         ):
             print("Processing Split dataset...")
+            selection = atomic_datasets.selection_split(
+                ds_root, ds_spec_type, "level_differences"
+            )
+            # The other spec types use the published backbone.
+            backbone = apnet2_model if ds_spec_type == "qca" else None
 
             def setup_ds(fp=ds_force_reprocess):
                 return [
@@ -1724,6 +1739,7 @@ class dAPNet2Model:
                         max_size=ds_max_size,
                         force_reprocess=fp,
                         atom_model_path=atom_model_pre_trained_path,
+                        apnet_model=backbone,
                         preprocessing_batch_size=ds_atomic_batch_size,
                         num_devices=ds_num_devices,
                         skip_processed=ds_skip_process,
@@ -1742,10 +1758,11 @@ class dAPNet2Model:
                         max_size=ds_max_size,
                         force_reprocess=fp,
                         atom_model_path=atom_model_pre_trained_path,
+                        apnet_model=backbone,
                         preprocessing_batch_size=ds_atomic_batch_size,
                         num_devices=ds_num_devices,
                         skip_processed=ds_skip_process,
-                        split="test",
+                        split=selection,
                         datapoint_storage_n_objects=ds_datapoint_storage_n_objects,
                         prebatched=ds_prebatched,
                         print_level=print_lvl,

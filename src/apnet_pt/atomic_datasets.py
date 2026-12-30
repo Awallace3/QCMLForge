@@ -613,7 +613,8 @@ def create_atomic_data(
 
 
 def qca_raw_files(raw_dir, kind, split="all"):
-    """Files of `kind` ("dimers", "fsapt" or "monomers") that qcmlforge.qca_training writes."""
+    """Files of `kind` that qcmlforge.qca_training writes: "dimers", "fsapt",
+    "monomers" or "levels"."""
     names = [f"{kind}_qca_{name}.pkl" for name in ("train", "val", "test")]
     # val is optional: list it only if it was written or is asked for.
     if split != "val" and not osp.exists(osp.join(raw_dir, names[1])):
@@ -627,6 +628,7 @@ def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
         "total_component_energies": "dimers",
         "fsapt_energies": "fsapt",
         "multipoles": "monomers",
+        "level_differences": "levels",
     }[ds_type]
     if spec_type != "qca" or ds_root is None:
         return "test"
