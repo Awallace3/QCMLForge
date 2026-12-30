@@ -42,9 +42,18 @@ class FF6DH(nn.Module):
 
     Use ``from_pretrained()`` for E49. Bare construction initializes trainable
     heads without an absolute reference. All methods consume :func:`pack` output.
+
+    Parameters
+    ----------
+    dtype
+        ``torch.float32`` keeps the mixed precision used in training.
+        ``torch.float64`` evaluates both heads, the physics and all reductions
+        in double precision, equivalent to calling ``.double()``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, dtype: torch.dtype = torch.float32) -> None:
+        if dtype not in (torch.float32, torch.float64):
+            raise ValueError(f"dtype must be torch.float32 or torch.float64: {dtype}")
         super().__init__()
         self.te = Energy(GROUPS)
         self.register_buffer(
@@ -61,10 +70,22 @@ class FF6DH(nn.Module):
         self.register_buffer(
             "reference", torch.full((2, 55), torch.nan, dtype=torch.float64)
         )
+        # float32 is not cast: some parameters and buffers stay float64.
+        if dtype == torch.float64:
+            self.double()
 
     @classmethod
-    def from_pretrained(cls, directory: str | Path | None = None) -> FF6DH:
-        """Strictly load the verified E49 files from HF or a local directory."""
+    def from_pretrained(
+        cls,
+        directory: str | Path | None = None,
+        *,
+        dtype: torch.dtype = torch.float32,
+    ) -> FF6DH:
+        """Strictly load the verified E49 files from HF or a local directory.
+
+        Pass ``dtype=torch.float64`` for weak interactions or sums over many
+        structures. See the class for what each precision covers.
+        """
         paths = _files(directory)
         state = torch.load(paths[_WEIGHTS], map_location="cpu", weights_only=True)
         split = state["theory_split"]
@@ -75,7 +96,7 @@ class FF6DH(nn.Module):
             or tuple(split["names"]) != _ROWS
         ):
             raise ValueError("incompatible FF6-DH release or theory split")
-        model = cls()
+        model = cls(dtype=dtype)
         model.te.load_state_dict(state["model"])
         model.sapt_rows.load_state_dict(split["rows"])
         eps = json.loads(paths["reference.json"].read_text())["eps"]

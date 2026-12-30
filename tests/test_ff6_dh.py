@@ -1,5 +1,6 @@
 """FF6-DH tests use synthetic geometries and never download by default."""
 
+import copy
 import io
 import os
 
@@ -23,6 +24,23 @@ def water_pair():
         [[3, 3]],
         [[0, 0]],
     )
+
+
+def water_pairs(*shifts, swap=False):
+    """Water dimers with B moved along x by each shift in Å, optionally as B, A."""
+    xyz = water_pair()["R"]
+    order = [3, 4, 5, 0, 1, 2] if swap else list(range(6))
+    frames = []
+    for shift in shifts:
+        moved = xyz.clone()
+        moved[3:, 0] += shift
+        frames.append(moved[order])
+    n = len(shifts)
+    return pack([8, 1, 1] * 2 * n, torch.cat(frames), [[3, 3]] * n, [[0, 0]] * n)
+
+
+def interactions(model, batch):
+    return torch.cat((model.direct(batch), model.three_pass(batch)[:, None]), 1)
 
 
 def test_joint_gradients_and_roundtrip():
@@ -91,6 +109,55 @@ def test_three_pass_uses_fragment_charges_and_group():
         model.te.phi[-1].weight[1].fill_(0.01)
         expected = (model(ab) - model(a) - model(b)) * 23.060548
         torch.testing.assert_close(model.three_pass(ab), expected)
+
+
+def test_float64_construction_and_cast():
+    torch.manual_seed(5)
+    model = FF6DH()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.add_(0.01 * torch.randn_like(param))
+    state = copy.deepcopy(model.state_dict())
+    double = FF6DH(dtype=torch.float64)
+    double.load_state_dict(state)
+    tensors = [*double.parameters(), *double.buffers()]
+    assert {t.dtype for t in tensors if t.is_floating_point()} == {torch.float64}
+
+    near = water_pairs(0.0)
+    cast = copy.deepcopy(model).double()
+    assert double.direct(near).dtype == torch.float64
+    assert torch.equal(interactions(cast, near), interactions(double, near))
+    energy, force = double.energy_forces(near, absolute=False)
+    assert energy.dtype == force.dtype == torch.float64
+    step = 1e-4 * torch.eye(6 * 3, dtype=torch.float64)[9].reshape(6, 3)
+    with torch.no_grad():
+        up, down = (double({**near, "R": near["R"] + s}) for s in (step, -step))
+    torch.testing.assert_close((down - up) / 2e-4, force[3, :1], rtol=1e-6, atol=0)
+
+    # The default keeps its mixed precision and accepts a float64 state.
+    assert model.direct(near).dtype == torch.float32
+    restored = FF6DH()
+    restored.load_state_dict(double.state_dict())
+    for key, value in restored.state_dict().items():
+        if isinstance(value, torch.Tensor):
+            assert value.dtype == state[key].dtype
+            assert torch.equal(value, state[key]) or value.isnan().any()
+    with pytest.raises(ValueError, match="dtype"):
+        FF6DH(dtype=torch.float16)
+
+
+@torch.no_grad()
+def test_float64_batching_and_fragment_order():
+    torch.manual_seed(5)
+    model = FF6DH(dtype=torch.float64)
+    for param in model.parameters():
+        param.add_(0.01 * torch.randn_like(param))
+    shifts = (0.0, 4.0, 9.0)
+    batched = interactions(model, water_pairs(*shifts))
+    single = torch.cat([interactions(model, water_pairs(s)) for s in shifts])
+    reverse = interactions(model, water_pairs(*shifts, swap=True))
+    torch.testing.assert_close(batched, single, rtol=0, atol=1e-10)
+    torch.testing.assert_close(batched, reverse, rtol=0, atol=1e-10)
 
 
 @pytest.mark.skipif(not os.getenv("FF6_DH_DIR"), reason="local E49 files required")
