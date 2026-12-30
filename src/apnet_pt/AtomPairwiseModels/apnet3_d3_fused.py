@@ -1896,7 +1896,8 @@ class APNet3D3_AtomType_Model:
         mols : sequence of Molecule
             Two-fragment inputs in prediction order.
         batch_size : int, optional
-            Dimers per batch, default 1.
+            Dimers per batch, default 1. With precomputed classical terms
+            all dimers are processed in one batch regardless of this value.
         r_cut, r_cut_im : float or None, optional
             Intra- and intermolecular cutoffs in ångströms. None uses model settings.
         verbose : bool, optional
@@ -1915,6 +1916,11 @@ class APNet3D3_AtomType_Model:
             for electrostatics, induction and dispersion. Hidden-state mode
             instead adds lists of AB and BA features, distance factors, dimer
             indices and counts. An entirely rejected batch gets NaN energies.
+
+        Raises
+        ------
+        AssertionError
+            If both pair decompositions are requested.
         """
         assert not (return_classical_pairs and return_pairs), (
             "return_classical_pairs and return_pairs are not compatible"
@@ -2192,6 +2198,7 @@ class APNet3D3_AtomType_Model:
     ):
         """Inspect both submodels and energy decompositions for QCElemental dimers.
 
+        With precomputed classical terms enabled, ``batch_size`` is ignored.
         This diagnostic recomputes classical and atomic predictions. In the
         returned dictionary, ``predictions`` holds the four dimer components
         in kcal/mol and ``pairwise_energies`` the atom-pair decompositions.

@@ -133,6 +133,7 @@ class RunContext:
 
     @property
     def generated_tags(self) -> tuple[str, ...]:
+        """Return model family, harness class, world-size tag and, if supplied, the variant."""
         tags = [self.model_family, self.harness_class, f"world-size-{self.world_size}"]
         if self.variant:
             tags.append(self.variant)
@@ -179,21 +180,35 @@ class TrainingTracker(Protocol):
     """Minimal tracker contract consumed by training harnesses."""
 
     @property
-    def staging_directory(self) -> Path: ...
+    def staging_directory(self) -> Path:
+        """Directory where an active artifact backend can stage checkpoints."""
+        ...
 
     @property
-    def started(self) -> bool: ...
+    def started(self) -> bool:
+        """Whether the tracker has an active run."""
+        ...
 
     @property
-    def artifacts_enabled(self) -> bool: ...
+    def artifacts_enabled(self) -> bool:
+        """Whether the harness should prepare checkpoint artifacts."""
+        ...
 
-    def start(self, *, config: Mapping[str, Any]) -> None: ...
+    def start(self, *, config: Mapping[str, Any]) -> None:
+        """Open the run with configuration supplied by the training harness."""
+        ...
 
-    def update_config(self, values: Mapping[str, Any]) -> None: ...
+    def update_config(self, values: Mapping[str, Any]) -> None:
+        """Record configuration discovered after the run started."""
+        ...
 
-    def define_metrics(self, metric_names: Sequence[str]) -> None: ...
+    def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Declare the metric names that subsequent epoch logs will use."""
+        ...
 
-    def log(self, metrics: Mapping[str, Scalar]) -> None: ...
+    def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Record one mapping of metric names to scalar measurements."""
+        ...
 
     def log_checkpoint(
         self,
@@ -201,17 +216,27 @@ class TrainingTracker(Protocol):
         *,
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
-    ) -> str: ...
+    ) -> str:
+        """Associate aliases and metadata with a checkpoint and return its reference."""
+        ...
 
-    def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None: ...
+    def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Publish run-level values separately from the metric history."""
+        ...
 
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
-    ) -> None: ...
+    ) -> None:
+        """Update the summary without masking an exception already in flight."""
+        ...
 
-    def finish(self, *, exit_code: int = 0) -> None: ...
+    def finish(self, *, exit_code: int = 0) -> None:
+        """End the run with a process-style exit code, zero for success."""
+        ...
 
-    def finish_safely(self, *, exit_code: int = 0) -> None: ...
+    def finish_safely(self, *, exit_code: int = 0) -> None:
+        """End the run without replacing an active training exception."""
+        ...
 
 
 class _TrackerState(str, Enum):
@@ -242,14 +267,17 @@ class _BaseTrainingTracker:
 
     @property
     def started(self) -> bool:
+        """True between a successful start and completion of the run."""
         return self._state == _TrackerState.STARTED
 
     @property
     def artifacts_enabled(self) -> bool:
+        """Enable checkpoint artifacts only while the run is active."""
         return self.started
 
     @property
     def staging_directory(self) -> Path:
+        """Return the checkpoint directory or raise RuntimeError outside a run."""
         if not self.started or self._staging_directory is None:
             raise RuntimeError("Tracker staging directory is unavailable before start")
         return self._staging_directory
@@ -261,6 +289,7 @@ class _BaseTrainingTracker:
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
     ) -> None:
+        """Propagate summary errors unless handling another exception; then report them on stderr."""
         active_exception = sys.exc_info()[0] is not None
         try:
             self.set_summary(values)
@@ -274,6 +303,7 @@ class _BaseTrainingTracker:
             raise
 
     def finish_safely(self, *, exit_code: int = 0) -> None:
+        """Propagate finish errors unless handling another exception; then report them on stderr."""
         active_exception = sys.exc_info()[0] is not None
         try:
             self.finish(exit_code=exit_code)
@@ -292,26 +322,33 @@ class NullTrainingTracker:
 
     @property
     def staging_directory(self) -> Path:
+        """Raise RuntimeError because no staging directory is allocated."""
         raise RuntimeError("Artifacts are disabled for the null tracker")
 
     @property
     def started(self) -> bool:
+        """Always False, even after a call to ``start``."""
         return False
 
     @property
     def artifacts_enabled(self) -> bool:
+        """Always False; nonprimary workers need not stage artifacts."""
         return False
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Accept the configuration without opening a run or importing W&B."""
         return None
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Discard configuration updates without validating serialization."""
         return None
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Accept metric names without registering them."""
         return None
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Discard the measurements without recording an epoch."""
         return None
 
     def log_checkpoint(
@@ -321,20 +358,25 @@ class NullTrainingTracker:
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Return an empty reference without checking or copying the file."""
         return ""
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Discard run-level values without storing state."""
         return None
 
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
     ) -> None:
+        """Ignore summary updates, including during failure handling."""
         return None
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Ignore the exit code; there is no run to close."""
         return None
 
     def finish_safely(self, *, exit_code: int = 0) -> None:
+        """Leave exception handling to the caller without invoking a backend."""
         return None
 
 
@@ -353,6 +395,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         self._run: Any = None
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Initialize one W&B run and create its checkpoint staging directory.
+
+        Explicit ``config`` overrides context fields, which override the
+        configured run defaults. The merged mapping must be JSON serializable.
+        The SDK is imported here; missing W&B raises ImportError. Starting
+        an active or finished tracker raises RuntimeError.
+        """
         if self.started:
             raise RuntimeError("Training tracker is already started")
         if self._state == _TrackerState.FINISHED:
@@ -395,11 +444,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         self._staging_directory.mkdir(parents=True, exist_ok=True)
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Merge JSON-serializable values into the active run, allowing overwrites."""
         self._require_started()
         _ensure_json_serializable(values)
         self._run.config.update(dict(values), allow_val_change=True)
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Use epoch as the step and track minima for ``val/loss_sum`` and ``val/mae/total``."""
         self._require_started()
         self._run.define_metric("epoch")
         for name in metric_names:
@@ -409,6 +460,7 @@ class WandbTrainingTracker(_BaseTrainingTracker):
             self._run.define_metric(name, **kwargs)
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Validate scalar metric values and submit one log entry to the active run."""
         self._require_started()
         self._run.log(_validated_metrics(metrics))
 
@@ -419,6 +471,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Log an existing checkpoint as a W&B model artifact.
+
+        The file keeps its basename. Aliases are deduplicated and metadata
+        must be JSON serializable. Online runs wait for the committed name;
+        offline runs return the artifact name and last alias joined by a colon.
+        Missing files raise FileNotFoundError.
+        """
         self._require_started()
         checkpoint_path = Path(path)
         if not checkpoint_path.is_file():
@@ -442,11 +501,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         )
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Merge JSON-serializable run statistics into the W&B summary."""
         self._require_started()
         _ensure_json_serializable(values)
         self._run.summary.update(dict(values))
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Close an active run once, marking it finished even if the SDK raises."""
         if self._state != _TrackerState.STARTED:
             return
         try:
@@ -473,6 +534,7 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
 
     @property
     def event_file(self) -> Path:
+        """Return the JSONL path or raise RuntimeError before the first start."""
         if self._event_file is None:
             raise RuntimeError("File-event tracker has not been started")
         return self._event_file
@@ -484,6 +546,11 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Create a per-run event file and staging directory using the PID and a UUID.
+
+        Explicit config overrides context values and configured defaults.
+        Starting the same tracker twice raises RuntimeError.
+        """
         if self.started:
             raise RuntimeError("Training tracker is already started")
         if self._state == _TrackerState.FINISHED:
@@ -510,17 +577,20 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         )
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Append a config event containing the changed fields, not a merged snapshot."""
         self._require_started()
         _ensure_json_serializable(values)
         self._write_event("config", values=dict(values))
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Record metric names; raise ValueError for nonstrings or empty names."""
         self._require_started()
         if not all(isinstance(name, str) and name for name in metric_names):
             raise ValueError("Metric names must be non-empty strings")
         self._write_event("define_metrics", names=list(metric_names))
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Write a single JSONL event containing the validated metric mapping."""
         self._require_started()
         self._write_event("log", metrics=_validated_metrics(metrics))
 
@@ -531,6 +601,10 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Record a checkpoint path and return a reference ending in the last alias.
+
+        No checkpoint bytes are copied. A missing file raises FileNotFoundError.
+        """
         self._require_started()
         checkpoint_path = Path(path)
         if not checkpoint_path.is_file():
@@ -548,11 +622,13 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         return reference
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Append summary values as an event rather than rewriting prior records."""
         self._require_started()
         _ensure_json_serializable(values)
         self._write_event("summary", values=dict(values))
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Append the exit code once for an active file-backed run."""
         if self._state != _TrackerState.STARTED:
             return
         try:
