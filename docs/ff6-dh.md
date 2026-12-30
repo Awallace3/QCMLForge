@@ -60,6 +60,50 @@ reference energies as its gallery counterpart.
 
 ![Interaction-energy MAEs and per-dimer differences for both FF6-DH protocols](ff6-dh-gallery.png)
 
+## Fixed-site three-body diagnostic
+
+`fixed_site_3b` applies the direct SAPT projection to explicit trimers. It
+returns `induction`, `dispersion` and their sum, `total`, each `(B,)` in
+kcal/mol. Fragments can differ in size, charge and order.
+
+```python
+from apnet_pt.ff6_dh.trimer import fixed_site_3b
+
+# Concatenate A0, B0, C0, A1, B1, C1, ... Counts and charges are (B, 3).
+with torch.no_grad():
+    three_body = fixed_site_3b(model, z, positions, counts, charges)
+three_body.induction, three_body.dispersion, three_body.total
+```
+
+* **Induction** predicts sites once on ABC, then combines the polarization
+  energies of its subsets with those sites frozen:
+  U(ABC) − U(AB) − U(AC) − U(BC) + U(A) + U(B) + U(C).
+* **Dispersion** is the change in the A–B, A–C and B–C pair energies,
+  including the learned residual, between ABC and each isolated dimer.
+  It measures how the third fragment changes the predicted sites.
+
+This is a diagnostic, not a trained trimer target. The total-energy
+projection gives a **different** three-body quantity, from seven separate
+`model(batch)` energies: ABC − AB − AC − BC + A + B + C. That total already
+includes the native ATM term. `fixed_site_3b` never evaluates ATM. Do not add
+the two results, and do not add native ATM to either.
+
+![Default-precision fixed-site 3B against archived float64 predictions, and the distance dependence of a water trimer](ff6-dh-trimer.png)
+
+The figure compares E49 on CPU with archived float64 predictions for 59,887
+trimers from acetic acid, formamide and imidazole crystals. At the default
+mixed precision the summed 3B energy has an MAE of 1.0 × 10⁻⁷ kcal/mol and a
+maximum error of 1.1 × 10⁻⁵ kcal/mol. These are implementation differences,
+not accuracy against quantum chemistry. Rounding does not shrink with distance
+as fast as the energy does, and it accumulates in long sums: the formamide
+crystal total shifts by 0.0029 kJ/mol over 48,064 trimers. The float64 series
+is an experimental dtype override, not a supported option of this function.
+
+Removing one fragment sends the induction to zero, but can leave a small
+constant dispersion residual because charge equilibration spans the whole
+trimer: −7.8 × 10⁻⁵ kcal/mol for the water trimer shown. Float64 gives the
+same plateau. It vanishes when all three fragments separate.
+
 ## Co-training
 
 The Double-Helix trunk updates atom and bond features within 4.5 Å.
