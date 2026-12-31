@@ -58,7 +58,6 @@ from .trunk import DoubleHelixTrunk
 
 
 class Energy(nn.Module):
-    trunk_dtype = physics_dtype = torch.float32
     r_cut_topo = 4.5
     point_x = 26.0
     kernel_mode = "table2d"
@@ -69,7 +68,7 @@ class Energy(nn.Module):
         self.topo_head = TopologyHead()
         self.adapter = Adapter(r_cut=4.5, adapter=True)
         self.qeq = GlobalQEqLayer()
-        physics_dtype = trunk_dtype = torch.float32
+        trunk_dtype = torch.float32
         n_feat, n_chan = 128, 16
         # Frozen tables and learned corrections use the checkpoint's mixed precision.
         for name in elements.TABLE_NAMES:
@@ -89,7 +88,7 @@ class Energy(nn.Module):
         ):
             self.register_buffer(
                 name,
-                torch.tensor(list(table.values()), dtype=physics_dtype),
+                torch.tensor(list(table.values()), dtype=torch.float64),
                 persistent=False,
             )
 
@@ -153,6 +152,13 @@ class Energy(nn.Module):
         self.shift = ElementShift(groups)
         self.pair_residual = PairResidual(n_feat)
         self.many_body = SiteATM(AtomicATM(beta=1.2, cutoff=10.0))
+
+    @property
+    def trunk_dtype(self) -> torch.dtype:
+        """Working precision of the network and physics, set by the weights."""
+        return self.so3lr_trunk.atom_embed.weight.dtype
+
+    physics_dtype = trunk_dtype
 
     def _msg_weights_vec(self, dtype: torch.dtype) -> Tensor:
         w3 = torch.sigmoid(self.w_msg_logits.to(dtype))

@@ -34,9 +34,8 @@ Concatenate atoms in A₀, B₀, A₁, B₁, … order. Use Å, integer formal
 charges and positive atom counts. For total energy alone, use one count
 and charge per structure, e.g. `counts=[6], charges=[0]`. Repack when
 coordinates change: neighbor lists are built at packing time. To use a
-GPU, move the model and positions tensor to the same device before packing;
-preserve the model's mixed precision. Forces need autograd, not
-`torch.inference_mode()`.
+GPU, move the model and positions tensor to the same device before packing.
+Forces need autograd, not `torch.inference_mode()`.
 
 `model(batch)` returns the training residual in eV. `model(batch, absolute=True)`
 adds fitted per-element energies from `reference.json`, as does
@@ -49,6 +48,34 @@ do not affect forces. Use `group=` in `pack` for one group or a list per batch:
 
 Missing absolute references raise an error; do not substitute another
 group's baseline. Groups also select learned total-energy corrections.
+
+## Precision for weak interactions
+
+The default keeps the mixed precision used in training, mostly float32. For
+distant dimers, or sums over many pairs such as crystal lattice energies, load
+the same weights in float64:
+
+```python
+model = FF6DH.from_pretrained(dtype=torch.float64)
+```
+
+This covers the trunk, both heads, physics, kernel tables and reductions.
+`model.double()` is equivalent. Reload the model to return to the default,
+since `model.float()` also casts the parameters and references that are
+normally float64. Pass `pack` float64 coordinates, because it cannot recover
+digits already lost in float32.
+
+Three-pass scoring benefits most because it subtracts total energies. Over
+15,558 dimers in the 23 X23 crystals, the default shifts the three-pass
+lattice sums from the original float64 implementation by 0.41 kJ/mol on
+average and by up to 4.08 kJ/mol (hexamine). With float64 the largest shift is
+1.2 × 10⁻⁶ kJ/mol. Direct sums shift by at most 0.0006 kJ/mol by default.
+Float64 took roughly 2.5 times the CPU time of the default here.
+
+![Shift of each X23 crystal sum from archived float64 values, for default and float64 inference](ff6-dh-precision.png)
+
+These shifts measure numerical reproducibility. Float64 does not remove model
+errors or guarantee that interactions vanish at dissociation.
 
 ## Comparison with the paper gallery
 
@@ -96,8 +123,11 @@ mixed precision the summed 3B energy has an MAE of 1.0 × 10⁻⁷ kcal/mol and 
 maximum error of 1.1 × 10⁻⁵ kcal/mol. These are implementation differences,
 not accuracy against quantum chemistry. Rounding does not shrink with distance
 as fast as the energy does, and it accumulates in long sums: the formamide
-crystal total shifts by 0.0029 kJ/mol over 48,064 trimers. The float64 series
-is an experimental dtype override, not a supported option of this function.
+crystal total shifts by 0.0029 kJ/mol over 48,064 trimers. For such sums, load
+the model with [`dtype=torch.float64`](#precision-for-weak-interactions). It
+matches the archive to within 10⁻¹³ kcal/mol on 2,935 of these trimers. The
+"float64 override" in the figure is an earlier experiment that left some
+constants in float32, so its errors are larger.
 
 Removing one fragment sends the induction to zero, but can leave a small
 constant dispersion residual because charge equilibration spans the whole
