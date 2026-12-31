@@ -1,9 +1,48 @@
+import pytest
 import torch
 
 from apnet_pt.ff2.ap3_dh import FF3DH
 from apnet_pt.ff2.batching import batch_from_dimers
 from apnet_pt.ff2.double_helix_trunk import DoubleHelixTrunk
 from apnet_pt.total_energy.ff4 import FF4FullEnergy
+
+
+@pytest.mark.parametrize("mode", ["global", "element"])
+def test_charge_context_before_message_passing(mode):
+    torch.manual_seed(42)
+    model = FF3DH(charge_context=mode)
+    d = dict(
+        zA=[8, 1],
+        RA=[[0, 0, 0], [0, 0, 1]],
+        qA=-1,
+        zB=[7, 1],
+        RB=[[3, 0, 0], [3, 0, 1]],
+        qB=1,
+    )
+    b = batch_from_dimers([d])
+    z, mon, charge = b["z"].long(), b["monomer"], b["monomer_charge"]
+    context = model.native.context
+    delta = context(z, mon, charge)
+    assert delta.shape == (4, 64)
+    if mode == "global":
+        torch.testing.assert_close(delta[0], delta[1])
+    else:
+        weights = context.allocation(z, mon, charge)
+        torch.testing.assert_close(weights.view(2, 2).sum(1), charge)
+        assert weights[0] != weights[1] and weights[0] < 0 < weights[2]
+    # Synthetic separated partners share a single neutral charge input.
+    assert not context(z, torch.zeros_like(mon), charge.sum().reshape(1)).any()
+    x = model.native(z, b["R"].float(), b["edges"], mon, charge)[0]
+    changed = model.native(z, b["R"].float(), b["edges"], mon, charge.clamp_max(0))[0]
+    torch.testing.assert_close(x[:2], changed[:2])
+    assert not torch.allclose(x[2:], changed[2:])
+    pred, extras = model(b)
+    torch.testing.assert_close(extras["q"].view(2, 2).sum(1), charge)
+    pred.sum().backward()
+    for param in context.parameters():
+        assert torch.isfinite(param.grad).all() and param.grad.norm() > 0
+    model.set_stage("ap3")
+    assert not any(p.requires_grad for p in context.parameters())
 
 
 def test_scratch_dh_supervision_and_stage_gradients():

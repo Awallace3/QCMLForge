@@ -10,11 +10,51 @@ from .model import FF2Model
 from .so3lr_backbone import SO3LRFeatureTrunk, ev_cartesian
 
 
+class ChargeContext(nn.Module):
+    """Condition scalar node features on the supplied unit charge before DH.
+
+    Global mode broadcasts Q. Element mode partitions Q using positive
+    element- and sign-dependent weights. Neither replaces the QEq solve.
+    Neutral units get exactly zero context, including net-neutral synthetic
+    pairs whose individual charges are unknown to the model.
+    """
+
+    def __init__(self, mode: str):
+        super().__init__()
+        if mode not in ("global", "element"):
+            raise ValueError(f"Unknown charge context: {mode}")
+        self.direction = nn.Parameter(torch.empty(2, 64))
+        nn.init.normal_(self.direction, std=0.1)
+        self.logits = nn.Embedding(119, 2) if mode == "element" else None
+
+    def allocation(
+        self, z: torch.Tensor, unit: torch.Tensor, charge: torch.Tensor
+    ) -> torch.Tensor:
+        """Return the signed scalar used for each atom's charge embedding."""
+        q = charge[unit]
+        if self.logits is None:
+            return q
+        raw = self.logits(z).gather(1, (q < 0).long()[:, None]).squeeze(1)
+        weights = nn.functional.softplus(raw.double()).clamp_min(1e-12)
+        total = weights.new_zeros(charge.shape).index_add(0, unit, weights)
+        return q * weights / total[unit]
+
+    def forward(
+        self, z: torch.Tensor, unit: torch.Tensor, charge: torch.Tensor
+    ) -> torch.Tensor:
+        amount = self.allocation(z, unit, charge)
+        return (
+            amount.to(self.direction)[:, None]
+            * self.direction[(charge[unit] < 0).long()]
+        )
+
+
 class DHMonomers(nn.Module):
     """The local and charge blocks only; equilibrate each fragment separately."""
 
     def __init__(self, state=None):
         super().__init__()
+        self.context = None
         self.helix = DoubleHelixTrunk()
         self.topo_head = TopologyHead()
         self.adapter = SO3LRFeatureTrunk(
@@ -50,7 +90,10 @@ class DHMonomers(nn.Module):
 
     def features(self, z, R, i, j, mon, charge):
         """Return topology logits in the order of the supplied local pairs."""
-        x, ev, _ = self.helix.forward_undirected(z, R, i, j)
+        x0 = None
+        if self.context is not None:
+            x0 = self.helix.init_node_features(z) + self.context(z, mon, charge)
+        x, ev, _ = self.helix.forward_undirected(z, R, i, j, x0=x0)
         U, T = ev_cartesian(ev, self.helix.degrees)
         delta = R[j] - R[i]
         r2 = delta.square().sum(-1)
@@ -154,7 +197,7 @@ class PairResidual(nn.Module):
 class FF3DH(FF2Model):
     """Native DH initialization, new FF3 adapter/readouts, frozen-base AP3 fit."""
 
-    def __init__(self, dh_state=None):
+    def __init__(self, dh_state=None, *, charge_context: str | None = None):
         # These legacy flags select the 128-channel feature adapter shape and
         # conservative external-QEq flux, never a pretrained SO3LR network.
         super().__init__(
@@ -175,6 +218,11 @@ class FF3DH(FF2Model):
         self.tune_native = dh_state is None
         self.native = DHMonomers(dh_state)
         self.residual = PairResidual()
+        if charge_context is not None:
+            if dh_state is not None:
+                raise ValueError("Charge context requires a trainable DH backbone")
+            # Construct last to preserve the seeded initialization of all shared layers.
+            self.native.context = ChargeContext(charge_context)
         self.set_stage("physics")
 
     def set_stage(self, stage):
