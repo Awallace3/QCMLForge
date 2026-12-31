@@ -1,4 +1,2 @@
-recursive-include src/apnet_pt/data *
-recursive-include src/apnet_pt/models *
-recursive-include src/qcml_dftd3/data *
-recursive-include src/qcml_mcp/data *
+# The tests need checkpoints and data that are only in the repository.
+prune tests
