@@ -1,3 +1,5 @@
+"""Build monomer graphs and batch atomic multipoles and Hirshfeld targets."""
+
 import os
 import numpy as np
 import pandas as pd
@@ -30,6 +32,9 @@ import json
 
 
 def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
+    """Convert bohr to ångströms and forward graph options to
+    :func:`create_atomic_data`.
+    """
     return create_atomic_data(
         monomer.atomic_numbers,
         monomer.geometry * constants.au2ang,
@@ -40,25 +45,40 @@ def qcel_monomer_to_atomic_data(monomer, r_cut=5.0, **kwargs):
 
 
 def natural_key(text):
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
 def distance_matrix(r):
+    """Return all Euclidean distances between rows of a NumPy coordinate array."""
     v = np.sqrt(np.sum(np.square(r[:, np.newaxis, :] - r[np.newaxis, :, :]), axis=-1))
     return v
 
 
 def distance_matrix_torch(r):
+    """Return an ``(n, n)`` tensor of distances in the input coordinate units."""
     v = torch.sqrt(torch.sum(torch.square(r[:, None, :] - r[None, :, :]), axis=-1))
     return v
 
 
 def generate_monomer_multipole_dataset(file):
+    """Legacy stub that reads ``mon200.pkl``, ignoring ``file``.
+
+    The unpacking expects four results, not the three currently returned
+    by the default monomer loader. Use ``util.load_monomer_dataset`` instead.
+    """
     monomers, cartesian_multipoles, _, _ = util.load_monomer_dataset("mon200.pkl")
     return
 
 
 def vec_func(R_ij, R_c=5.0, n_bessel=8):
+    """Return dense float32 Bessel features and a list of directed edges.
+
+    For an ``(n, n)`` distance matrix the array has shape
+    ``(n, n, n_bessel)``. Only off-diagonal distances below ``R_c`` are
+    expanded. Frequencies start at zero, so the first channel vanishes
+    for nonzero distances.
+    """
     edge_feature_vector = np.zeros((len(R_ij), len(R_ij), n_bessel), dtype=np.float32)
     edge_index = []
     for i in range(R_ij.shape[0]):
@@ -78,6 +98,7 @@ def vec_func(R_ij, R_c=5.0, n_bessel=8):
 
 
 def vec_func_index_only(R_ij, R_c=5.0):
+    """List both directions of each upper-triangle pair strictly below the cutoff."""
     edge_index = []
     for i in range(R_ij.shape[0]):
         for j in range(i):
@@ -93,12 +114,14 @@ def vec_func_index_only(R_ij, R_c=5.0):
 
 
 def edge_function_system(R, r_c):
+    """Return directed atom pairs and eight dense Bessel channels from coordinates."""
     dis_matrix = distance_matrix(R)
     edge_feature_vector, edge_index = vec_func(dis_matrix, R_c=r_c)
     return edge_index, edge_feature_vector
 
 
 def edge_function_system_index_only(R, r_c):
+    """Build a directed pair list from a coordinate tensor and a strict cutoff."""
     # dis_matrix = distance_matrix(R)
     dis_matrix = distance_matrix_torch(R)
     return vec_func_index_only(dis_matrix, R_c=r_c)
@@ -108,24 +131,13 @@ MAX_Z = 118  # largest atomic number
 
 
 def atomic_collate_update_prebatched(batch):
+    """Return only the first record; use a loader batch size of one for stored batches."""
     return batch[0]
 
 
 def atomic_collate_update(batch):
-    """
-    Batch a list of atomic PyG Data objects into a single Data with reindexed atoms and optional full-edge indices.
-
-    Parameters:
-        batch (list[Data]): Sequence of PyG Data objects representing molecules/monomers. Each item must provide `x`, `edge_index`, per-atom targets (`charges`, `dipoles`, `quadrupoles`), `R`, `molecule_ind`, and `total_charge`. If present, `edge_index_full` will also be preserved and reindexed.
-
-    Returns:
-        Data: A single PyG Data object containing:
-            - concatenated `x`, `R`, `charges`, `dipoles`, and `quadrupoles`
-            - `edge_index` reindexed so atom indices are unique across molecules
-            - optional `edge_index_full` reindexed and concatenated when present
-            - `molecule_ind` indicating molecule membership per atom
-            - `total_charge` per molecule
-            - `natom_per_mol` giving the number of atoms in each molecule
+    """Batch graphs as in :func:`atomic_collate_update_no_target`, also stacking
+    multipoles along the atom axis.
     """
     current_count = 0
     edge_indices = []
@@ -168,18 +180,7 @@ def atomic_collate_update(batch):
 
 
 def atomic_hfvr_vw_collate_update(batch):
-    """
-    Collate a list of PyG Data objects into a single batched Data, reindexing atom-level edge indices so each molecule occupies a unique index range.
-
-    Concise description:
-    - Reindexes `edge_index` (and `edge_index_full` if present) by offsetting atom indices so no collisions occur across molecules.
-    - Sets `molecule_ind` so each atom is tagged with its source-molecule index.
-    - Concatenates per-atom fields (`x`, `R`, `volume_ratios`, `valence_widths`) and computes `natom_per_mol`.
-    - Aggregates per-molecule `total_charge` into a tensor.
-
-    Returns:
-        Data: A PyG Data object containing the batched graph with fields `x`, `edge_index`, `R`, `molecule_ind`, `total_charge`, `natom_per_mol`, `volume_ratios`, `valence_widths`, and optionally `edge_index_full`.
-    """
+    """Batch graphs with volume ratios and valence widths, omitting multipole targets."""
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -220,24 +221,7 @@ def atomic_hfvr_vw_collate_update(batch):
 
 
 def atomic_hirshfeld_collate_update(batch):
-    """
-    Reindex per-atom indices across a list of atomic PyG Data objects and combine them into a single batched Data object.
-
-    Parameters:
-        batch (Sequence[Data]): Sequence of per-molecule PyG Data objects. Each item must contain `x`, `edge_index`, `charges`, `dipoles`, `quadrupoles`, `R`, `molecule_ind`, `total_charge`, `volume_ratios`, and `valence_widths`. Items may optionally include `edge_index_full`.
-
-    Returns:
-        Data: A single PyG Data object representing the batch with:
-            - `x`: concatenated atom features
-            - `edge_index`: reindexed and concatenated short-range edges
-            - `edge_index_full` (optional): reindexed and concatenated full edges if present in inputs
-            - `charges`, `dipoles`, `quadrupoles`: concatenated per-atom targets
-            - `R`: concatenated coordinates
-            - `molecule_ind`: per-atom molecule index (0..batch_size-1)
-            - `total_charge`: tensor of per-molecule total charges
-            - `natom_per_mol`: tensor with number of atoms per molecule
-            - `volume_ratios`, `valence_widths`: concatenated per-atom Hirshfeld properties
-    """
+    """Concatenate multipoles, volume ratios and valence widths in graph and atom order."""
     current_count = 0
     edge_indices = []
     edge_indices_full = []
@@ -281,21 +265,13 @@ def atomic_hirshfeld_collate_update(batch):
 
 
 def atomic_collate_update_no_target(batch):
-    """
-    Collate a list of PyG Data objects (without per-atom target tensors) into a single batched Data object with reindexed atoms and edges.
+    """Pack a nonempty list of monomer graphs for inference.
 
-    Parameters:
-        batch (list): List of torch_geometric.data.Data objects. Each element must provide `x`, `R`, `edge_index`, `molecule_ind`, and `total_charge`. If present, `edge_index_full` will be preserved and concatenated.
-
-    Returns:
-        torch_geometric.data.Data: Batched Data containing:
-            - `x`: concatenated atomic feature matrix,
-            - `edge_index`: concatenated and reindexed edge indices,
-            - `R`: concatenated coordinates,
-            - `molecule_ind`: per-atom molecule indices (0..batch_size-1),
-            - `total_charge`: tensor of per-molecule total charges,
-            - `natom_per_mol`: tensor with number of atoms per molecule,
-            - `edge_index_full` (optional): concatenated and reindexed full-pair edge indices if present in inputs.
+    Returns a PyG graph with contiguous atoms, shifted edge endpoints,
+    one total charge and atom count per molecule, and no target fields.
+    The input graphs' ``molecule_ind`` attributes are overwritten with
+    their zero-based batch positions. Supply full edge indices for every
+    graph or none: the first graph determines whether they are included.
     """
     current_count = 0
     edge_indices = []
@@ -334,6 +310,7 @@ def atomic_collate_update_no_target(batch):
 
 
 def atomic_pyg_to_qcel_mon(data):
+    """Return a QCElemental monomer and compact multipoles from a labeled CPU graph."""
     Z = data.x.numpy().astype(int)
     R = data.R.numpy()
     TQ = int(data.total_charge)
@@ -350,17 +327,22 @@ def atomic_pyg_to_qcel_mon(data):
 
 
 class Collater:
+    """Collate PyG objects, tensors and nested containers according to the first item."""
     def __init__(
         self,
         dataset: Union[Dataset, Sequence[BaseData], DatasetAdapter],
         follow_batch: Optional[List[str]] = None,
         exclude_keys: Optional[List[str]] = None,
     ):
+        """Store the dataset and field lists for PyG assignment vectors and exclusions."""
         self.dataset = dataset
         self.follow_batch = follow_batch
         self.exclude_keys = exclude_keys
 
     def __call__(self, batch: List[Any]) -> Any:
+        """Batch nonempty homogeneous inputs recursively, dispatching on the first item
+        and rejecting unsupported types with TypeError.
+        """
         elem = batch[0]
         if isinstance(elem, BaseData):
             return Batch.from_data_list(
@@ -388,12 +370,14 @@ class Collater:
         raise TypeError(f"DataLoader found invalid type: '{type(elem)}'")
 
     def collate_fn(self, batch: List[Any]) -> Any:
+        """Fetch on-disk records by index before collating, or collate records directly."""
         if isinstance(self.dataset, OnDiskDataset):
             return self(self.dataset.multi_get(batch))
         return self(batch)
 
 
 class AtomicDataLoader(torch.utils.data.DataLoader):
+    """Load monomer graphs with :func:`atomic_collate_update` as the default collator."""
     def __init__(
         self,
         dataset: Union[Dataset, Sequence[BaseData], DatasetAdapter],
@@ -405,17 +389,11 @@ class AtomicDataLoader(torch.utils.data.DataLoader):
         # persistent_workers=False,
         **kwargs,
     ):
-        """
-        Initialize an AtomicDataLoader with dataset, batching, and collation configuration.
+        """Pass a supplied graph collator through to the PyTorch loader.
 
-        Parameters:
-            dataset (Dataset | Sequence[BaseData] | DatasetAdapter): Source of data examples; if an OnDiskDataset is provided, the loader will use an in-memory index range (range(len(dataset))) instead of the dataset object itself.
-            batch_size (int): Number of examples per batch.
-            shuffle (bool): Whether to shuffle the dataset each epoch.
-            follow_batch (list[str], optional): Keys whose per-example tensors should be tracked with follow_batch semantics when an internal Collater is created.
-            exclude_keys (list[str], optional): Keys to omit from batching when an internal Collater is created.
-            collate_fn (callable | None): Collation function to assemble a batch. If `None`, an internal Collater is constructed using `dataset`, `follow_batch`, and `exclude_keys`; otherwise the provided callable is used directly.
-            **kwargs: Additional keyword arguments forwarded to the underlying PyTorch DataLoader constructor.
+        Provide ``collate_fn`` explicitly: the fallback sets ``collator_fn``
+        but reads ``collate_fn``. On-disk datasets are replaced with an
+        index range before loader construction.
         """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
@@ -442,17 +420,12 @@ class AtomicDataLoader(torch.utils.data.DataLoader):
 
 
 def edges(R, r_cut, full_indices=False):
-    """
-    Compute edge index arrays for atom pairs within a cutoff and optionally for all off-diagonal pairs.
+    """Find directed pairs of atoms at positive separation below ``r_cut``.
 
-    Parameters:
-        R (array-like): Shape (N, 3) of Cartesian positions for N atoms.
-        r_cut (float): Distance cutoff; pairs with distance < r_cut and > 0 are included in the short-range edges.
-        full_indices (bool): If True, also return indices for all atom pairs excluding self-pairs.
-
-    Returns:
-        edges (np.ndarray): Array of shape [2, n_edges] containing index pairs for atom pairs with distance < r_cut and > 0.
-        full_edges (np.ndarray, optional): Array of shape [2, n_pairs] containing index pairs for all off-diagonal atom pairs; returned only when `full_indices` is True.
+    Pass coordinates ``R`` of shape ``(n, 3)`` in the same units as the
+    cutoff. Returns a NumPy index array of shape ``(2, E)``. With
+    ``full_indices=True`` returns that array and a second array without
+    the upper cutoff. Both exclude coincident atoms, even distinct ones.
     """
     natom = np.shape(R)[0]
     RA = np.expand_dims(R, 0)
@@ -471,27 +444,27 @@ def edges(R, r_cut, full_indices=False):
 
 
 def qcel_mon_to_pyg_data(mon, r_cut=5.0, custom=False, full_indices=False):
-    """
-    Convert a QCel monomer into a PyTorch Geometric Data object for atomic graph representations.
+    """Convert one QCElemental molecule to a PyG graph without targets.
 
-    Creates a Data object with per-atom features and connectivity suitable for graph-based models. Coordinates are converted to Angstroms.
+    Parameters
+    ----------
+    mon : Molecule
+        Geometry in bohr. All atoms are assigned to one molecule.
+    r_cut : float, optional
+        Strict neighbor cutoff in ångströms, default 5.
+    custom : bool, optional
+        Use the index-only pair list instead of :func:`edges`.
+    full_indices : bool, optional
+        Also store all positive-distance edges when ``custom=False``.
 
-    Parameters:
-        mon: QCel monomer
-            Monomer object providing atomic_numbers, geometry (in atomic units), and molecular_charge.
-        r_cut (float): cutoff distance in Angstroms used to build short-range edges.
-        custom (bool): if True, build index-only edges via the custom edge builder; otherwise use the standard edge construction.
-        full_indices (bool): if True and not using `custom`, include `edge_index_full` containing all atom-pair indices in addition to the short-range `edge_index`.
-
-    Returns:
-        Data: PyG Data containing the following fields:
-            - x: atomic numbers (tensor, long)
-            - edge_index: short-range edge indices (tensor)
-            - R: atomic coordinates in Angstroms (tensor, float)
-            - molecule_ind: per-atom molecule index (tensor, long)
-            - total_charge: molecular charge (tensor, long)
-            - natom_per_mol: number of atoms in the monomer (tensor, long)
-            - edge_index_full (optional): all atom-pair indices when `full_indices=True`
+    Returns
+    -------
+    torch_geometric.data.Data
+        Float32 ``R`` of shape ``(n, 3)`` in ångströms and int64 fields:
+        atomic numbers ``x`` and zero ``molecule_ind`` of length n,
+        scalar ``total_charge``, one-element ``natom_per_mol`` and
+        directed ``edge_index`` (normally ``(2, E)``). The optional
+        second index array is ``edge_index_full``.
     """
     Z = mon.atomic_numbers
     node_features = torch.tensor(np.array(Z), dtype=torch.int64)
@@ -536,29 +509,36 @@ def create_atomic_data(
     custom=False,
     full_indices=False,
 ):
-    """
-    Construct a PyG Data object representing an isolated molecule from atomic inputs.
+    """Build one graph from atomic numbers and Cartesian coordinates.
 
-    Parameters:
-        Z (Sequence[int]): Atomic numbers for each atom.
-        R (array-like[N, 3] or torch.Tensor[N, 3]): Cartesian coordinates in angstroms.
-        total_charge (int): Total molecular charge.
-        cartesian_multipoles (array-like, optional): Per-atom cartesian multipole targets to store as `y`.
-        r_cut (float, optional): Cutoff distance (angstrom) used when building short-range edges. Default 5.0.
-        idx (int, optional): Molecule index used to populate `molecule_ind` for every atom. Default 0.
-        edge_index_only (bool, optional): When `custom=True`, if True only compute edge indices (no edge features). Default True.
-        custom (bool, optional): If True, use alternate edge builders (`edge_function_system`/`edge_function_system_index_only`) instead of `edges`. Default False.
-        full_indices (bool, optional): If True and `custom=False`, compute and include both short-range `edge_index` and `edge_index_full` (all atom pairs). Default False.
+    Parameters
+    ----------
+    Z : sequence of int
+        Atomic numbers in coordinate order.
+    R : numpy.ndarray or torch.Tensor
+        Shape ``(n, 3)`` in ångströms.
+    total_charge : int
+        Net molecular charge, not the per-atom mean.
+    cartesian_multipoles : array-like or None, optional
+        If present, store as float32 ``y`` without splitting components.
+    r_cut : float, optional
+        Strict distance cutoff in ångströms, default 5.
+    idx : int or None, optional
+        Fill ``molecule_ind`` with this value, default zero.
+    edge_index_only : bool, optional
+        Skip radial feature calculation in custom mode. Those features
+        are not stored even when calculated.
+    custom : bool, optional
+        Use the alternative pair-list builder.
+    full_indices : bool, optional
+        Also attach ``edge_index_full`` in non-custom mode.
 
-    Returns:
-        torch_geometric.data.Data: A Data object containing:
-          - x (Tensor[N]): atomic numbers (int64)
-          - R (Tensor[N,3]): positions (float)
-          - edge_index (LongTensor[2, E]): short-range edge indices
-          - molecule_ind (Tensor[N]): per-atom molecule index
-          - total_charge (Tensor): scalar total molecular charge
-          - y (Tensor[N,...], optional): cartesian multipoles when provided
-          - edge_index_full (LongTensor[2, E_full], optional): full atom-pair indices when `full_indices=True`
+    Returns
+    -------
+    torch_geometric.data.Data or None
+        Graph with int64 atomic numbers and indices, float32 coordinates
+        and int32 total charge. Returns None for unsupported elements.
+        The collator, not this constructor, adds ``natom_per_mol``.
     """
     if isinstance(Z, torch.Tensor):
         node_features = Z.long()
@@ -613,7 +593,9 @@ def create_atomic_data(
 
 
 def qca_raw_files(raw_dir, kind, split="all"):
-    """Files of `kind` ("dimers", "fsapt" or "monomers") that qcmlforge.qca_training writes."""
+    """List train, optional validation and test filenames; requesting val forces its
+    inclusion.
+    """
     names = [f"{kind}_qca_{name}.pkl" for name in ("train", "val", "test")]
     # val is optional: list it only if it was written or is asked for.
     if split != "val" and not osp.exists(osp.join(raw_dir, names[1])):
@@ -622,7 +604,9 @@ def qca_raw_files(raw_dir, kind, split="all"):
 
 
 def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
-    """Split whose loss picks the checkpoint: a written QCA val split, else test."""
+    """Select validation only for a QCA root with a matching raw validation file;
+    otherwise test.
+    """
     kind = {
         "total_component_energies": "dimers",
         "fsapt_energies": "fsapt",
@@ -635,6 +619,7 @@ def selection_split(ds_root, spec_type, ds_type="total_component_energies"):
 
 
 class atomic_module_dataset(Dataset):
+    """Store monomer graphs and atomic multipole labels in individual PyTorch files."""
     def __init__(
         self,
         root,
@@ -649,30 +634,8 @@ class atomic_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the atomic_module_dataset and prepare processed data access.
-
-        Parameters:
-            root (str): Root directory for raw and processed dataset files.
-            transform, pre_transform: Optional PyG transform callables applied on load or before processing.
-            r_cut (float): Neighbor cutoff distance used during processing (stored for use by processing routines).
-            testing (bool): If True, enable testing mode which limits MAX_SIZE when max_size is not provided.
-            spec_type (int): Dataset specification selector; must be one of [1, 2, 3, 4, 6, 9, 10, 11, 12]. Determines which raw/processed file names and processing behavior to use.
-            split (str): Subset to expose; typically "all", "train", or "test".
-            max_size (int or None): Maximum number of examples to load/process; when None and testing is True, MAX_SIZE defaults to 200.
-            force_reprocess (bool): If True, remove existing processed files for the selected spec_type before processing.
-            in_memory (bool): If True, load all processed Data objects into memory and replace get() with an in-memory accessor.
-            batch_size (int): Default batch size to be used by train/test loader helpers.
-
-        Behavior:
-            - Validates spec_type and raises ValueError for unsupported values.
-            - Creates the root directory if it does not exist.
-            - If force_reprocess is enabled, removes existing processed files for the chosen spec_type.
-            - When in_memory is True, loads all processed files into memory and sets get() to return from the in-memory cache.
-            - Stores provided configuration on the instance (e.g., spec_type, testing, MAX_SIZE, batch_size).
-
-        Raises:
-            ValueError: If spec_type is not one of the supported integers.
+        """Select the raw specification and split, optionally forcing PyG to regenerate
+        the monomer files.
         """
         try:
             assert spec_type in [1, 2, 3, 4, 6, 9, 10, 11, 12, "qca"]
@@ -725,7 +688,9 @@ class atomic_module_dataset(Dataset):
 
     @property
     def split_name(self):
-        """File-name part of a train or test split that has files of its own."""
+        """Return an underscore-prefixed split for spec 7 or ``'qca'`` unless reading
+        all records; otherwise return an empty string.
+        """
         has_split_files = self.spec_type in [7, "qca"] and self.split != "all"
         return f"_{self.split}" if has_split_files else ""
 
@@ -737,16 +702,11 @@ class atomic_module_dataset(Dataset):
         # spec_2 = "spec_2" # 'pbe0/aug-cc-pv_tpd_z' CMPNN
         # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         # spec_4 = "spec_4" # 'pbe0/aug-cc-pvtz' APNET2
-        """
-        Map the dataset configuration to the expected raw input filenames.
+        """Return the expected local monomer pickle as a one-element list.
 
-        When `testing` is True returns a single testing filename; otherwise returns a list of expected raw pickle filenames based on `spec_type` (supports spec_type values 1, 2, 3, 4, 6, 9, 10, 11, and 12). The returned names correspond to the raw monomer data files the dataset will look for when processing.
-
-        Returns:
-            list[str]: Filenames expected to exist in the raw data directory.
-
-        Raises:
-            ValueError: If `spec_type` is not one of the supported values.
+        Testing uses ``testing.pkl``; ``qca`` includes the split suffix.
+        Supported numeric specs are 1–4, 6 and 9–12. Other values raise
+        ValueError.
         """
         if self.testing:
             return [
@@ -791,6 +751,11 @@ class atomic_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
+        """List monomer files by split and spec, in natural order up to ``MAX_SIZE``.
+
+        Missing data and forced reprocessing use placeholder names so PyG
+        requests processing. Testing mode uses sequential ``data_`` names.
+        """
         if self.force_reprocess:
             return ["file"]
         if self.testing:
@@ -810,6 +775,13 @@ class atomic_module_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
+        """Request StockholderMultipoles records from QCArchive for specs 1 and 2.
+
+        The query selects only ``spec_1`` but the writer asserts that
+        ``spec_2`` is nonempty. Supply local files rather than relying on
+        this route to populate both. Missing ``qca`` files raise
+        FileNotFoundError; other unsupported specifications raise ValueError.
+        """
         if self.spec_type in [1, 2]:
             import qcportal as ptl
             from tqdm import tqdm
@@ -879,22 +851,11 @@ class atomic_module_dataset(Dataset):
             raise ValueError("spec_type must be 1 or 2 for current downloads!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files into PyG Data objects, apply optional filters/transforms, and save processed items to disk.
+        """Write one PyTorch file per retained graph, including full and cutoff edges.
 
-        This method:
-        - Loads monomer data from each path in self.raw_paths.
-        - Converts each monomer into a PyG Data object (including cartesian multipoles mapped to per-atom charges, dipoles, and quadrupoles).
-        - Applies self.pre_filter and self.pre_transform when present.
-        - Writes each processed Data to self.processed_dir with naming dependent on self.spec_type and self.split or testing mode.
-        - Stops early when self.MAX_SIZE is reached.
-
-        Parameters:
-            r_cut (float): Radial cutoff (in the same distance units used by the dataset) passed to the conversion routine for building edges.
-            edge_index_only (bool): If True, indicates that only short-range edge indices should be considered when building graph edges; when False, full pairwise indices may be retained. (The conversion call may override this flag.)
-
-        Returns:
-            None
+        The default cutoff is 5 Å. Charge, dipole and Cartesian quadrupole
+        targets are float32. The optional filter runs before the transform;
+        ``edge_index_only`` does not change the graph fields.
         """
         idx = 0
         for raw_path in self.raw_paths:
@@ -941,9 +902,13 @@ class atomic_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count listed monomer files, including any processing placeholder."""
         return len(self.processed_file_names)
 
     def get(self, idx):
+        """Load the trusted graph file for a zero-based monomer index in the active
+        split.
+        """
         if self.testing:
             return torch.load(
                 osp.join(self.processed_dir, f"data_{idx}.pt"), weights_only=False
@@ -960,9 +925,13 @@ class atomic_module_dataset(Dataset):
         return
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
+        """Randomly partition indices 90:10 and return training and test loaders,
+        shuffling only training batches.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]
@@ -984,6 +953,9 @@ class atomic_module_dataset(Dataset):
 
 
 class atomic_hirshfeld_module_dataset(Dataset):
+    """Store multipoles, Hirshfeld volume ratios and valence widths alongside each
+    monomer graph.
+    """
     def __init__(
         self,
         root,
@@ -997,23 +969,8 @@ class atomic_hirshfeld_module_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the Hirshfeld multipole PyG dataset and optionally preload processed items into memory.
-
-        Parameters:
-            root (str): Path to the dataset root directory where raw and processed files live.
-            transform (callable, optional): Transform applied to data objects on access.
-            pre_transform (callable, optional): Transform applied to data objects during processing.
-            r_cut (float): Cutoff radius (angstroms) used when constructing edge indices.
-            testing (bool): If True, use testing mode (affects MAX_SIZE default).
-            spec_type (int): Dataset specification variant; must be one of [1, 5, 10, 11, 12].
-            max_size (int or None): Maximum number of examples to load/process; when None and testing is True, defaults to 200.
-            force_reprocess (bool): If True, ignore existing processed files and reprocess raw data.
-            in_memory (bool): If True, load all processed data into memory and replace get() with get_in_memory().
-            batch_size (int): Default batch size used by convenience loader helpers.
-
-        Raises:
-            ValueError: If `spec_type` is not one of the allowed values.
+        """Set up the file-backed joint multipole and Hirshfeld dataset with a 5 Å
+        default neighbor cutoff.
         """
         try:
             assert spec_type in [1, 5, 10, 11, 12]
@@ -1054,6 +1011,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise
+        ValueError.
+        """
         # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         if self.spec_type in [1, 5]:
             print(
@@ -1073,6 +1033,9 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
+        """List naturally sorted AP-Net3 monomer files or a placeholder when processing
+        is required.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1089,10 +1052,19 @@ class atomic_hirshfeld_module_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
+        """Write one labeled graph per retained monomer using a 5 Å default cutoff.
+
+        All-zero multipole rows are removed before converting labels to
+        float32. Monomers with NaN volume ratios are skipped. The optional
+        filter runs before the transform. ``edge_index_only`` is unused.
+        """
         idx = 0
         for raw_path in self.raw_paths:
             print(f"raw_path: {raw_path}")
@@ -1145,25 +1117,23 @@ class atomic_hirshfeld_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count the filenames selected for this Hirshfeld specification."""
         return len(self.processed_file_names)
 
     def get(self, idx):
+        """Load the indexed AP-Net3 monomer graph from a trusted PyTorch file."""
         return torch.load(
             osp.join(self.processed_dir, f"monomer_ap3_{self.spec_type}_{idx}.pt"),
             weights_only=False,
         )
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader pairs from the dataset.
-
-        The dataset is shuffled and split with 90% of samples used for training and 10% for testing. The returned training DataLoader shuffles batches; the test DataLoader does not.
-
-        Returns:
-            (train_loader, test_loader): A tuple where `train_loader` provides batches drawn from the 90% training split with shuffling enabled, and `test_loader` provides batches drawn from the remaining 10% with shuffling disabled. Both loaders use `self.batch_size` and `atomic_hirshfeld_collate_update` as the collate function.
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
         """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
@@ -1186,14 +1156,8 @@ class atomic_hirshfeld_module_dataset(Dataset):
 
 
 class atomic_induced_dipole_precomputed_dataset(Dataset):
-    """
-    Dataset that pre-computes hirshfeld volume ratios and valence widths
-    using an AtomTypeParamMPNN model during processing, storing them
-    alongside multipole moments for efficient induced dipole training.
-
-    This avoids the need to run atomtype_hfvr_model forward pass during training,
-    significantly speeding up training by computing these values once during
-    dataset processing.
+    """Precompute volume ratios and widths once per graph so the induced-dipole model
+    can train without a live atom-type network.
     """
 
     def __init__(
@@ -1210,21 +1174,8 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         in_memory=True,
         batch_size=1,
     ):
-        """
-        Initialize the dataset and optionally preload processed items while configuring a model to precompute Hirshfeld volume ratios and valence widths.
-
-        Parameters:
-            root (str): Root directory for raw/processed dataset files.
-            atomtype_hfvr_model (torch.nn.Module): Pretrained model used to compute per-atom Hirshfeld volume ratios (hfvr) and valence widths (vw); the model will be set to evaluation mode and gradients disabled.
-            transform (callable, optional): Transformation applied on-the-fly to examples returned by get().
-            pre_transform (callable, optional): Transformation applied once to examples during processing.
-            r_cut (float, optional): Cutoff distance (angstrom) used when constructing neighbor/edge information. Default is 5.0.
-            testing (bool, optional): If True, operate in testing mode which may reduce MAX_SIZE defaults. Default is False.
-            spec_type (int, optional): Dataset specification identifier (must be one of 5, 9, 10, 11, 12). Default is 9.
-            max_size (int or None, optional): Maximum number of examples to process/load; None means no explicit limit unless testing sets a default.
-            force_reprocess (bool, optional): If True, force reprocessing of raw data into processed files. Default is False.
-            in_memory (bool, optional): If True, load all processed examples into memory and override get() with an in-memory accessor. Default is True.
-            batch_size (int, optional): Default batch size to be used by train/test loader helpers. Default is 1.
+        """Attach the atom-type model used to compute volume ratios and widths during
+        graph processing.
         """
         # Validate spec_type supports Hirshfeld properties
         try:
@@ -1281,14 +1232,10 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Expected raw filenames for supported spec_type values.
+        """Select a local monomer pickle by spec.
 
-        Returns:
-            list[str]: A list containing the raw filename(s) that should exist for this dataset instance.
-
-        Raises:
-            ValueError: If `spec_type` is not one of 5, 9, 10, 11, or 12.
+        Specs 5 and 9 share PBE0 data; 10 uses HF, and 11 and 12 use
+        SPICE. Other values raise ValueError.
         """
         if self.spec_type in [5]:
             return [f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl"]
@@ -1305,13 +1252,8 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine the list of processed filenames for the induced-dipole precomputed dataset.
-
-        Searches the processed directory for files matching "monomer_induced_dipole_precomputed_{spec_type}_*.pt", returns their basenames sorted using natural ordering, and limits the result to `self.MAX_SIZE` if set. If `self.force_reprocess` is true, returns ["file"]. If no matching files are found, returns a single placeholder filename "data_missing_0.pt".
-
-        Returns:
-            list[str]: A list of processed file basenames (or a placeholder) for this dataset instance.
+        """List precomputed monomer files in natural order or supply a processing
+        placeholder.
         """
         if self.force_reprocess:
             return ["file"]
@@ -1328,25 +1270,19 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
                 return [f"data_missing_{i}.pt" for i in range(1)]
 
     def download(self):
-        """
-        Indicate that automatic downloading of raw files is unsupported.
-
-        Prints the dataset's expected raw_file_names and raises a ValueError.
-
-        @raises ValueError: Always raised to signal that downloads are not available.
+        """Report required raw files and raise ValueError because no download route is
+        provided.
         """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files, precompute Hirshfeld volume ratios and valence widths using the configured model, and save processed PyG Data objects to disk.
+        """Compute and store volume ratios and widths alongside target multipoles.
 
-        Loads monomers from each raw_path, converts each monomer into a PyG Data object, attaches cartesian multipole targets (charges, dipoles, quadrupoles), computes per-atom `volume_ratios` and `valence_widths` by calling `self.atomtype_hfvr_model` (with gradients disabled), applies optional `pre_filter` and `pre_transform`, and writes each processed item to self.processed_dir using the filename pattern "monomer_induced_dipole_precomputed_{spec_type}_{idx}.pt".
-
-        Parameters:
-            r_cut (float): Distance cutoff (in angstroms) used when constructing atomic neighborhood/edges for the PyG Data conversion.
-            edge_index_only (bool): Present for API compatibility; not used by this processing routine.
+        Columns zero and one of the atom-type model output supply the two
+        properties. File values are diagnostic, not replacements for these
+        predictions. Graphs include full edges and neighbors within the
+        specified ångström cutoff.
         """
         idx = 0
         for raw_path in self.raw_paths:
@@ -1420,24 +1356,12 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         return
 
     def len(self):
-        """
-        Get the number of available processed dataset items.
-
-        Returns:
-            n (int): Number of processed files described by `processed_file_names`.
-        """
+        """Count the listed files for the active precomputed monomer spec."""
         return len(self.processed_file_names)
 
     def get(self, idx):
-        """
-        Load a processed precomputed induced-dipole monomer item by index.
-
-        Parameters:
-            idx (int): Index of the processed item to load.
-
-        Returns:
-            data (torch_geometric.data.Data): The loaded PyG Data object from
-            processed_dir/monomer_induced_dipole_precomputed_{spec_type}_{idx}.pt.
+        """Deserialize the indexed monomer graph and predicted properties from a trusted
+        PyTorch file.
         """
         return torch.load(
             osp.join(
@@ -1448,25 +1372,12 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
         )
 
     def get_in_memory(self, idx):
-        """
-        Retrieve a preloaded dataset item by its index.
-
-        Parameters:
-            idx (int): Integer index of the item in the in-memory cache.
-
-        Returns:
-            The cached data object stored at the given index.
-        """
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader pairs from the dataset.
-
-        The dataset is shuffled and split with 90% of samples used for training and 10% for testing. The returned training DataLoader shuffles batches; the test DataLoader does not.
-
-        Returns:
-            (train_loader, test_loader): A tuple where `train_loader` provides batches drawn from the 90% training split with shuffling enabled, and `test_loader` provides batches drawn from the remaining 10% with shuffling disabled. Both loaders use `self.batch_size` and `atomic_hirshfeld_collate_update` as the collate function.
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
         """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
@@ -1489,12 +1400,8 @@ class atomic_induced_dipole_precomputed_dataset(Dataset):
 
 
 class atomic_module_dataset_lmdb(Dataset):
-    """
-    LMDB-based dataset for atomic induced dipole training with efficient storage.
-
-    This dataset uses LMDB (Lightning Memory-Mapped Database) for efficient
-    storage and retrieval of processed atomic data, with worker-safe initialization
-    and LRU caching for performance.
+    """Store full and cutoff monomer graphs with multipoles and either predicted or
+    file-backed volume ratios and widths.
     """
 
     def __init__(
@@ -1514,30 +1421,8 @@ class atomic_module_dataset_lmdb(Dataset):
         cache_size=1000,
         atomtype_hfvr_model=None,
     ):
-        """
-        Initialize the LMDB-backed atomic dataset and prepare storage, caching, and optional in-memory loading.
-
-        Parameters:
-            root (str): Root directory for dataset files and LMDB storage.
-            transform (callable, optional): Function applied to each example on access.
-            pre_transform (callable, optional): Function applied to each example before saving to storage.
-            r_cut (float): Cutoff radius (Å) used when constructing graph edges.
-            testing (bool): If True, use a smaller default MAX_SIZE when max_size is not provided.
-            spec_type (int): Dataset specification identifier; must be one of [5, 9, 10, 11, 12].
-            max_size (int, optional): Maximum number of examples to process or load; None means no explicit limit.
-            force_reprocess (bool): If True, re-run processing and recreate the LMDB/processed store.
-            in_memory (bool): If True, load all dataset items into memory and use in-memory access.
-            batch_size (int): Default batch size used by convenience loader helpers.
-            lmdb_map_size (int): Maximum LMDB file size in bytes (map size) used when creating the LMDB environment.
-            lmdb_readonly (bool): If True, open the LMDB in read-only mode.
-            cache_size (int): Number of recently accessed items to keep in an internal LRU cache.
-            atomtype_hfvr_model (torch.nn.Module, optional): Pretrained model used during processing to precompute
-                Hirshfeld volume ratios and valence widths; if provided, the model is set to evaluation mode and
-                gradients are disabled.
-
-        Notes:
-            - Validates spec_type and initializes LMDB paths and environment.
-            - If in_memory is True, all items are loaded and self.get is overridden to return from the in-memory cache.
+        """Configure the induced-dipole monomer store and optional atom-type prediction
+        route for the selected spec.
         """
         try:
             assert spec_type in [5, 9, 10, 11, 12]
@@ -1611,22 +1496,16 @@ class atomic_module_dataset_lmdb(Dataset):
             self.get = self.get_in_memory
 
     def _init_lmdb_path(self, root):
-        """
-        Set the LMDB directory path for this dataset on the instance.
-
-        Parameters:
-            root (str or os.PathLike): Base dataset root directory; sets self.lmdb_path to
-                root/processed/lmdb_atomic_induced_dipole_spec_{self.spec_type}.
+        """Select a spec-specific induced-dipole database under the root's processed
+        directory.
         """
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_atomic_induced_dipole_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """
-        Initialize and open the LMDB environment for this dataset instance.
-
-        Creates the LMDB directory if it does not exist, opens the LMDB environment using the instance's configuration (map size, readonly mode, etc.), and loads the stored metadata length into self._length (defaults to 0 if missing). On failure, sets self.lmdb_env to None, sets self._length to 0, and prints an error message.
+        """Open or create the monomer store and load its metadata length, leaving a null
+        handle and zero length on open failure.
         """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
@@ -1669,34 +1548,21 @@ class atomic_module_dataset_lmdb(Dataset):
                 return
 
     def _close_lmdb(self):
-        """
-        Close the LMDB environment and clear the cached environment reference.
-
-        If an LMDB environment is open, it is closed and `self.lmdb_env` is set to `None`.
-        """
+        """Release the shared environment reference and clear this dataset's handle."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release the monomer database reference when the dataset is collected."""
         try:
             self._close_lmdb()
         except:
             pass
 
     def __getstate__(self):
-        """
-        Return a picklable state dict with LMDB-related resources closed and removed.
-
-        Closes the LMDB environment if present, clears the in-memory cache and cache keys, and resets the worker identifier so the resulting state contains only picklable entries.
-
-        Returns:
-            state (dict): A shallow copy of the object's __dict__ adapted for pickling:
-                - `lmdb_env` set to None
-                - `_cache` replaced with an empty dict
-                - `_cache_keys` replaced with an empty list
-                - `_worker_id` set to None
+        """Release the live environment and omit handles, cached graphs and worker
+        identity from pickled state.
         """
         state = self.__dict__.copy()
         # Close LMDB environment before pickling
@@ -1714,11 +1580,8 @@ class atomic_module_dataset_lmdb(Dataset):
         return state
 
     def __setstate__(self, state):
-        """
-        Restore the object's state after unpickling and reinitialize its LMDB environment.
-
-        The object's dictionary is updated from the given `state`, and any LMDB resources
-        are reopened so the instance is ready for use in the current process.
+        """Restore the pickled dataset attributes and reopen the environment in the
+        receiving process.
         """
         self.__dict__.update(state)
         # Reinitialize LMDB in the new process
@@ -1726,19 +1589,10 @@ class atomic_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Return the expected raw filename(s) for this dataset based on its `spec_type`.
+        """Select a local monomer pickle by spec.
 
-        For spec_type 5 returns ["monomers_ap3_spec_5_pbe0.pkl"];
-        for spec_type 9 returns ["monomers_ap3_spec_5_pbe0.pkl"];
-        for spec_type 10 returns ["monomers_ap3_spec_10_HF.pkl"];
-        for spec_type 11 or 12 returns ["SPICE_monomer_spec_{spec_type}.pkl"].
-
-        Returns:
-            list[str]: A list containing one raw filename expected to exist in the raw directory.
-
-        Raises:
-            ValueError: If `spec_type` is not one of 5, 9, 10, 11, or 12.
+        Specs 5 and 9 share PBE0 data; 10 uses HF, and 11 and 12 use
+        SPICE. Other values raise ValueError.
         """
         if self.spec_type in [5]:
             return [f"monomers_ap3_spec_{self.spec_type}_pbe0.pkl"]
@@ -1752,19 +1606,8 @@ class atomic_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine which processed-file marker to report for this dataset based on LMDB availability and metadata.
-
-        Checks in order:
-        - If force_reprocess is True, reports a placeholder indicating reprocessing is required.
-        - If an LMDB path is configured and the LMDB exists with a stored metadata length greater than zero, returns the LMDB dataset marker name for the current spec_type.
-        - Otherwise reports that LMDB is missing.
-
-        Returns:
-            list[str]: A single-item list containing one of:
-                - "file" when force_reprocess is True.
-                - "lmdb_atomic_induced_dipole_spec_{spec_type}" when a valid LMDB with length > 0 is found.
-                - "lmdb_missing" when no usable LMDB is available or an error occurs while checking.
+        """Return a store name for positive metadata length, or a placeholder to request
+        processing.
         """
         if self.force_reprocess:
             return ["file"]
@@ -1801,29 +1644,15 @@ class atomic_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """
-        Indicate that automatic downloading is not supported for this dataset.
-
-        This method notifies callers that no remote download is available and prints the dataset's expected raw file names.
-
-        Raises:
-            ValueError: Always raised with the message "Downloads are not available!".
+        """Report required raw files and raise ValueError because no download route is
+        provided.
         """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """
-        Write the given sequence of data objects into the dataset's LMDB starting at the provided index.
-
-        Each object is serialized and stored under an integer key derived from its index; the LMDB "__metadata__" entry is updated to reflect the new total length and dataset attributes.
-
-        Parameters:
-            data_objects (Iterable): Iterable of objects to store (each will be serialized).
-            start_idx (int): Index at which the first object will be stored; subsequent objects use consecutive indices.
-
-        Raises:
-            RuntimeError: If the LMDB environment is not initialized.
+        """Write consecutive decimal keys and length, cutoff and spec metadata in a
+        single transaction.
         """
         import pickle
 
@@ -1848,14 +1677,11 @@ class atomic_module_dataset_lmdb(Dataset):
         self._length = start_idx + len(data_objects)
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """
-        Process raw monomer files into PyG Data objects and store them in the dataset's LMDB.
+        """Write retained monomer graphs to LMDB in groups.
 
-        Processes each raw file in self.raw_paths, converts QCArchive/QCel monomers to PyG Data (with full edge indices), attaches cartesian multipole targets (charges, dipoles, quadrupoles), and either precomputes or loads Hirshfeld-derived volume_ratios and valence_widths. Applies self.pre_filter and self.pre_transform when present, batches processed items for efficient LMDB insertion via self._store_to_lmdb, and respects self.MAX_SIZE. Skips entries with NaNs in raw Hirshfeld properties when no precomputed model is provided.
-
-        Parameters:
-            r_cut (float): Distance cutoff (in angstroms) used when building interatomic edges.
-            edge_index_only (bool): Present for API compatibility; when True/False does not change processing here (full edge indices are produced).
+        Use volume ratios and widths from the atom-type model when present.
+        Otherwise load both from the input and skip records with NaN volume
+        ratios. The cutoff is in ångströms; full edges are also included.
         """
         idx = 0
         data_objects = []
@@ -1938,13 +1764,8 @@ class atomic_module_dataset_lmdb(Dataset):
         return
 
     def len(self):
-        """
-        Get the number of items stored in the LMDB-backed dataset.
-
-        If the LMDB environment is not initialized or the metadata entry is missing, returns 0. The value is cached on first successful read in `self._length`.
-
-        Returns:
-            int: Number of entries recorded in the LMDB metadata, or 0 if unavailable.
+        """Read and cache the metadata length; return zero if neither a cache nor a
+        handle is available.
         """
         if self._length is not None:
             return self._length
@@ -1963,7 +1784,7 @@ class atomic_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear cached graphs when switching loader workers."""
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -1983,18 +1804,10 @@ class atomic_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """
-        Return the dataset item stored at the given index from the LMDB store, using and updating an LRU cache.
+        """Read a trusted pickled graph by integer key and refresh its cache position.
 
-        Parameters:
-            idx (int): Integer index of the item to retrieve.
-
-        Returns:
-            The deserialized Python object stored for the given index.
-
-        Raises:
-            RuntimeError: If the LMDB environment has not been initialized.
-            IndexError: If the specified index is not present in the LMDB.
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
         """
         import pickle
 
@@ -2031,25 +1844,12 @@ class atomic_module_dataset_lmdb(Dataset):
         return data
 
     def get_in_memory(self, idx):
-        """
-        Retrieve a cached dataset item by index.
-
-        Parameters:
-            idx (int): Index of the item in the in-memory cache.
-
-        Returns:
-            data: The stored data object at the given index.
-        """
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def train_test_loaders(self):
-        """
-        Create randomized train and test DataLoader objects using a 90% / 10% split of the dataset.
-
-        The split is performed by a random permutation of indices; the training loader is shuffled and the test loader is not.
-
-        Returns:
-            tuple: (train_loader, test_loader) — two AtomicDataLoader instances for the training and test subsets, respectively.
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
         """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
@@ -2072,6 +1872,7 @@ class atomic_module_dataset_lmdb(Dataset):
 
 
 class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
+    """Cache monomer graphs with volume-ratio and valence-width targets in LMDB."""
     def __init__(
         self,
         root,
@@ -2088,28 +1889,8 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         lmdb_readonly=False,
         cache_size=1000,
     ):
-        """
-        Initialize an LMDB-backed dataset for Hirshfeld valence-width training.
-
-        This constructor prepares LMDB storage (creating directories if needed), configures caching and in-memory loading, validates supported spec types, and optionally preloads all items into memory.
-
-        Parameters:
-            root (str): Filesystem path used as dataset root and LMDB location.
-            transform (callable, optional): PyG transform applied on access (kept for compatibility).
-            pre_transform (callable, optional): PyG pre-transform applied during processing (kept for compatibility).
-            r_cut (float, optional): Radial cutoff (angstroms) used when constructing edge indices. Default 5.0.
-            testing (bool, optional): If True, use a reduced MAX_SIZE useful for testing. Default False.
-            spec_type (int, optional): Dataset specification identifier (supported: 1, 5, 10). Determines expected raw/processed file naming. Default 1.
-            max_size (int or None, optional): Maximum number of examples to expose; if None and testing is False, no artificial limit is applied.
-            force_reprocess (bool, optional): When True, reinitialize LMDB and force reprocessing of raw data. Default False.
-            in_memory (bool, optional): When True, preload all dataset items into memory and make get() return in-memory copies. Default True.
-            batch_size (int, optional): Default batch size stored on the dataset instance (used by helper loader factories). Default 1.
-            lmdb_map_size (int, optional): Maximum LMDB map size in bytes used when creating the environment. Default 1099511627776 (1 TB).
-            lmdb_readonly (bool, optional): If True, open LMDB in read-only mode. Default False.
-            cache_size (int, optional): Size of the LRU cache (number of recently accessed items to retain in memory). Default 1000.
-
-        Raises:
-            ValueError: If spec_type is not one of the supported values (1, 5, 10).
+        """Set up the LMDB store for monomer volume ratios and valence widths using the
+        selected raw spec.
         """
 
         try:
@@ -2175,13 +1956,15 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             self.get = self.get_in_memory
 
     def _init_lmdb_path(self, root):
-        """Initialize LMDB path before parent class init"""
+        """Set the spec-specific AP-Net3 monomer LMDB path under ``processed``."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_monomer_ap3_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """Initialize LMDB environment"""
+        """Open the monomer environment and recover the number of stored records from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -2223,13 +2006,13 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
                 return
 
     def _close_lmdb(self):
-        """Close LMDB environment"""
+        """Release the dataset's open LMDB environment reference if present."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release database resources on collection of the dataset."""
         try:
             self._close_lmdb()
         except:
@@ -2237,6 +2020,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
+        """Select a PBE0 pickle for specs 1 and 5 or HF for 10; other specs raise
+        ValueError.
+        """
         # spec_3 = "spec_3" # 'hf/jun-cc-pv_dpd_z' APNET2
         if self.spec_type in [1, 5]:
             print(
@@ -2256,7 +2042,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
 
     @property
     def processed_file_names(self):
-        """Check if LMDB database exists and has data"""
+        """Report an existing store with positive metadata length or a placeholder
+        requesting graph processing.
+        """
         if self.force_reprocess:
             return ["file"]
 
@@ -2291,11 +2079,16 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
+        """Report required raw files and raise ValueError because no download route is
+        provided.
+        """
         print(self.raw_file_names)
         raise ValueError("Downloads are not available!")
 
     def _store_to_lmdb(self, data_objects, start_idx):
-        """Store data objects to LMDB"""
+        """Write consecutive graph records and their updated length, cutoff and spec in
+        one transaction.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -2318,7 +2111,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         self._length = start_idx + len(data_objects)
 
     def process(self, r_cut=5.0, edge_index_only=True):
-        """Process dataset and store in LMDB"""
+        """Store filtered monomers with float32 volume ratios and valence widths,
+        skipping NaN ratios; the cutoff defaults to 5 Å.
+        """
         idx = 0
         data_objects = []
         batch_size = 256  # Store in batches for efficiency
@@ -2380,7 +2175,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return
 
     def len(self):
-        """Return dataset length from LMDB metadata"""
+        """Return the cached or stored record count, falling back to zero if the store
+        is unavailable.
+        """
         if self._length is not None:
             return self._length
 
@@ -2398,7 +2195,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear the record cache when the loader worker ID
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -2417,7 +2216,11 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """Retrieve item from LMDB with caching"""
+        """Read a trusted pickled graph by integer key and refresh its cache position.
+
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
+        """
         import pickle
 
         self._check_worker_init()
@@ -2449,10 +2252,13 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
         return data
 
     def get_in_memory(self, idx):
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
     def prefetch(self, indices):
-        """Prefetch multiple items into cache"""
+        """Populate the bounded graph cache in one read transaction, skipping absent
+        keys.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -2473,6 +2279,9 @@ class atomic_hirshfeld_valencewdith_only_module_dataset(Dataset):
             del self._cache[oldest_key]
 
     def train_test_loaders(self):
+        """Randomly split records 90/10 and return two loaders using the Hirshfeld
+        collator.
+        """
         indices = np.random.permutation(len(self))
         split = int(0.9 * len(self))
         train_indices = indices[:split]

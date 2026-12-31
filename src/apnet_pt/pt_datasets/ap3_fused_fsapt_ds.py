@@ -1,13 +1,9 @@
-"""
-AP3-fused FSAPT dataset for training models on fragment-based SAPT energies.
+"""Build fused dimer graphs with fragment-pair supervision.
 
-This dataset stores FSAPT breakdown energies (F-Electrostatics, F-Exchange,
-F-Dispersion, F-Induction, F-Total) along with fragment indices (Frag1_indices,
-Frag2_indices) to enable training AP3 fused models on fragment-level energies.
-
-During training, the model predicts atomic-level contributions which are summed
-according to the fragment indices to compute fragment-level energies for loss
-calculation against the FSAPT reference values.
+Raw target columns are electrostatics, exchange, induction,
+dispersion and total, in that order. Fragment atom indices select
+the interacting sites on each side. For spec 8, partial fragments
+have no induction target; this is recorded as NaN rather than zero.
 """
 
 import os
@@ -47,6 +43,12 @@ FSAPT_CACHE_VERSION = 2
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -68,6 +70,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -96,10 +119,8 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap3_fused_fsapt_collate_update(batch):
-    """
-    AP3 collate function with precomputed classical energies subtracted from targets.
-    If E_classical_elst and E_classical_ind are present in the data objects,
-    they will be subtracted from y so the model learns the residual.
+    """Stack F-SAPT targets and retain fragment indices alongside the two atomic graph
+    batches.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -284,6 +305,11 @@ def ap3_fused_fsapt_collate_update(batch):
 
 
 def ap3_fused_fsapt_collate_update_no_target(batch):
+    """Batch unlabeled dimers and retain fragment indices as two lists.
+
+    Each list contains one tensor per input with atom offsets for that
+    side of the dimer. Input dimer IDs are replaced by batch positions.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -450,6 +476,12 @@ def ap3_fused_fsapt_collate_update_no_target(batch):
 
 
 def ap3_fused_collate_update_no_target_monomer_indices(batch):
+    """Batch dimers with precomputed atomic multipoles and hidden states.
+
+    Concatenate each side's per-atom properties along axis zero, offset
+    edges separately for A and B, and replace the input graphs' dimer
+    indices with batch-local IDs. The returned graph has no targets.
+    """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
     local_e_ABsr_target = []
@@ -616,23 +648,23 @@ def ap3_fused_collate_update_no_target_monomer_indices(batch):
 
 
 class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(
@@ -645,6 +677,12 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -673,10 +711,10 @@ AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES = frozenset({5, 6, 7, 8, "qca"})
 
 
 def mask_fragment_induction(targets, frag1_inds, frag2_inds, ZA, ZB):
-    """Set F-Induction to NaN in rows that are not the whole dimer.
+    """Return a float64 target copy with partial-fragment induction set to NaN.
 
-    The fragment rows of the 90K file hold only the A<-B half of the induction
-    energy; its All/All rows are complete. Training skips NaN labels.
+    Column two is masked when either fragment has fewer indices than
+    atoms on its side. This compares lengths, not atom identities.
     """
     targets = np.array(targets, dtype=np.float64)
     partial = [
@@ -688,14 +726,19 @@ def mask_fragment_induction(targets, frag1_inds, frag2_inds, ZA, ZB):
 
 
 def fsapt_spec_type_uses_split_files(spec_type):
+    """Return True for F-SAPT specs 5, 6, 7, 8 and ``'qca'``."""
     return spec_type in AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES
 
 
 class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
+    """Store fused dimer graphs with fragment assignments for F-SAPT training in LMDB."""
     split_spec_types = AP3_FUSED_FSAPT_SPLIT_SPEC_TYPES
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use split stores for a split-file spec or explicit train/test molecule
+        collections.
+        """
         return fsapt_spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -734,48 +777,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         fileserver_url=None,
         cache_size=1000,
     ):
-        """
-        Create an LMDB-backed dataset for AP3-fused FSAPT training that prepares and serves per-dimer fused data objects.
+        """Initialize the fragment store for specs 5–8, ``'qca'`` or None.
 
-        Initializes dataset configuration, optional preloaded QCElemental inputs, model references (atomic model and optional dimer property model), LMDB storage, and an in-memory access cache. This constructor does not perform full dataset processing unless process() is invoked later; it only prepares runtime state and opens the LMDB environment when available.
-
-        Parameters:
-            root (str): Filesystem path for dataset storage and LMDB files.
-            transform: Optional graph transform applied on-the-fly (kept for compatibility).
-            pre_transform: Optional transform applied before saving processed examples.
-            r_cut (float): Short-range cutoff (angstroms) used when building fused data objects.
-            r_cut_im (float): Interaction-model cutoff (angstroms) used for long-range/short-range splitting.
-            spec_type (int or None): Dataset specification type (allowed values: 5, 6, 7, 8, "qca", or None) that selects expected raw-file layout.
-            max_size (int or None): Optional upper limit on number of processed dimers to store.
-            force_reprocess (bool): If true, reinitialize LMDB and force reprocessing on next process() call.
-            skip_processed (bool): If true, skip using already-processed LMDB files when loading models from disk.
-            skip_compile (bool): If true, avoid compiling the atomic model with torch.compile.
-            atom_model_path (path-like): Default path to a pre-trained atomic model checkpoint used when atom_model is not supplied.
-            atom_model: Optional already-instantiated AtomModel or underlying model to use for per-atom predictions.
-            dimer_prop_model: Optional model used to compute classical dimer properties (e.g., electrostatics, induction) during processing.
-            batch_size (int): Number of dimer examples to group when computing dimer-level classical properties.
-            atomic_batch_size (int): Number of atoms to batch when running atomic model inference; must be <= datapoint_storage_n_objects.
-            datapoint_storage_n_objects (int): Number of processed examples bundled per LMDB write chunk.
-            in_memory (bool): If true, prefer keeping dataset entries available in memory where feasible.
-            num_devices (int): Number of devices intended for model execution (informational).
-            split (str or int): Dataset split identifier (e.g., "all", train/val/test or numeric split); affects LMDB path selection.
-            print_level (int): Verbosity level for informational prints.
-            qcel_molecules (list[qcel.models.Molecule] or None): Optional pre-loaded QCElemental molecule objects to build dataset directly instead of reading raw files.
-            energy_labels (list[float] or None): Corresponding target energy labels for qcel_molecules; if provided, frag1_indices and frag2_indices must also be provided.
-            frag1_indices (list[list[int]] or None): Fragment indices for fragment 1 for each provided QCElemental molecule (required when qcel_molecules are supplied).
-            frag2_indices (list[list[int]] or None): Fragment indices for fragment 2 for each provided QCElemental molecule (required when qcel_molecules are supplied).
-            random_seed (int): RNG seed used for any dataset subsampling or ordering.
-            check_monomer_validity (bool): If true, perform monomer validity checks during processing.
-            device: Default device for model placement when loading/preparing models.
-            lmdb_map_size (int): Maximum LMDB size in bytes (default 1 TB).
-            lmdb_readonly (bool): Whether to open LMDB in read-only mode.
-            fileserver_url (str or None): Optional URL for retrieving raw data from a fileserver.
-            cache_size (int): Number of recently accessed items to retain in the in-memory LRU cache.
-
-        Notes:
-            - If qcel_molecules and energy_labels are both provided, frag1_indices and frag2_indices are required and lengths of molecules and labels must match.
-            - The constructor will attempt to import and use the lmdb package; absence of lmdb will raise ImportError.
-            - When an atomic model is supplied or loaded, the code may prepare it for inference (e.g., device placement or optional compilation) so provide compatible model objects.
+        Explicit molecule and label collections must have matching lengths.
+        Invalid specs and unequal lengths raise ValueError.
         """
         try:
             import lmdb
@@ -914,14 +919,16 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             self._init_lmdb()
 
     def _init_lmdb_path(self, root):
-        """Initialize LMDB path before parent class init"""
+        """Choose the processed LMDB path using the dataset split and specification."""
         split_name = f"_{self.split}" if self.split != "all" else ""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_ap3_fused_fsapt{split_name}_spec_{self.spec_type}"
         )
 
     def _init_lmdb(self):
-        """Initialize LMDB environment"""
+        """Open the graph store and recover the stored length and processing cursor from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -969,11 +976,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 return
 
     def _check_cache_version(self):
-        """Raise if the cache was built from raw files by an older loader.
+        """Reject incompatible raw-file caches before resuming graph conversion.
 
-        `force_reprocess` does not help such a cache, because processing resumes
-        after the rows already stored. Caches of caller-provided molecules
-        (``spec_type=None``) never went through the raw-file loader.
+        Unversioned records can have shifted B-fragment indices. Forcing
+        processing does not rebuild previously stored rows. Caller-provided
+        molecules (null spec) bypass this raw-file version check.
         """
         if self.lmdb_env is None or self.spec_type is None:
             return
@@ -993,13 +1000,13 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             )
 
     def _close_lmdb(self):
-        """Close LMDB environment"""
+        """Release the dataset's open LMDB environment reference if present."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
-        """Cleanup LMDB on deletion"""
+        """Release database resources on collection of the dataset."""
         try:
             self._close_lmdb()
         except:
@@ -1007,19 +1014,8 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
-        """
-        Return the expected raw dataset file names for the dataset's spec_type.
-
-        The returned list contains the training and test filenames corresponding to
-        the configured spec_type:
-        - spec_type == 5: "fsapt_train_data.pkl", "fsapt_test_data.pkl"
-        - spec_type == 6: "fsapt_train_simple.pkl", "fsapt_test_simple.pkl"
-        - spec_type == 7: "fsapt_train_simple_2.pkl", "fsapt_test_simple_2.pkl"
-        - spec_type == 8: "90K_fsaptpbe0-d4_fsapt_train.pkl", "90K_fsaptpbe0-d4_fsapt_test.pkl"
-        - spec_type == "qca": the files written by qcmlforge.qca_training
-
-        Returns:
-            list[str]: Two filenames [train, test] for the current spec_type.
+        """Select F-SAPT train/test pickles by numeric spec or local QCArchive files by
+        split.
         """
         if self.spec_type == 5:
             return [
@@ -1046,15 +1042,8 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
 
     @property
     def processed_file_names(self):
-        """
-        Determine the dataset's processed file names based on the LMDB presence and metadata.
-
-        Checks whether the LMDB at the configured lmdb_path exists and contains at least one entry; if so returns the expected MDB and lock file paths for this dataset split and spec type. If force_reprocess is set, returns ["file"] to signal reprocessing. If the LMDB is missing or empty, returns ["lmdb_missing"].
-
-        Returns:
-            list[str]: A list containing either the two expected LMDB filenames for this dataset (e.g.
-            "lmdb_ap3_fused_fsapt[_<split>]_spec_<spec_type>/data.mdb" and the corresponding "lock.mdb"),
-            or the marker lists ["file"] (when force_reprocess is true) or ["lmdb_missing"] (when no valid LMDB is found).
+        """Return a store name for positive metadata length, or a placeholder to request
+        processing.
         """
         if self.force_reprocess:
             return ["file"]
@@ -1096,13 +1085,10 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
-        """
-        Prepare or fetch the raw data files required by the dataset.
+        """Accept explicit labeled molecules without downloading data.
 
-        If both `energy_labels` and `qcel_molecules` are present on the instance, this method returns without action. Otherwise it prints `processed_paths` and `raw_file_names` and raises NotImplementedError indicating that the dataset must be provided via QCElemental inputs or available raw files for the chosen `spec_type`.
-
-        Raises:
-            NotImplementedError: If required data are not provided via `qcel_molecules` and `energy_labels`.
+        Missing QCArchive files raise FileNotFoundError. Otherwise, without
+        explicit inputs this route raises NotImplementedError.
         """
         if self.energy_labels and self.qcel_molecules:
             return
@@ -1118,7 +1104,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         )
 
     def _process_dimer_batch(self, batch_data_list):
-        """Process dimer batch with classical energies - same as original"""
+        """Attach classical electrostatic and induction predictions to the input graphs
+        on CPU.
+        """
         from apnet_pt.util import scatter_sum_compile
 
         temp_batch = ap3_fused_fsapt_collate_update(batch_data_list)
@@ -1172,7 +1160,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
                 data.E_classical_ind = E_ind_dimer[j].cpu()
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
-        """Store data objects to LMDB"""
+        """Commit pickled graphs and the raw input cursor together, keeping the cursor
+        distinct from the retained record count.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -1199,16 +1189,13 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
-        """
-        Process dataset entries into fused dimer Data objects and store them in the LMDB backend.
+        """Convert fragment-labeled dimers into LMDB records.
 
-        This method reads dimers either from provided QCElemental molecules with corresponding energy labels
-        or from the configured raw data paths, constructs fused dimer Data objects (via dimer_fused_data),
-        optionally augments them by computing classical interaction components using the configured
-        dimer_prop_model, applies the optional pre_filter, and writes validated objects into LMDB in
-        chunks. Storage respects configuration flags and limits such as MAX_SIZE, skip_processed,
-        datapoint_storage_n_objects, and atomic_batch_size. Progress and diagnostic messages are printed
-        according to the instance's print_level.
+        Use supplied molecules, labels and fragment indices or load them
+        from split files. Store float32 targets and long fragment indices.
+        Spec 8 raw files require masking partial-fragment induction before
+        conversion. The resume cursor counts raw rows, including rejected
+        ones, independently of the number of retained graphs.
         """
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
@@ -1381,7 +1368,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         print(f"Processing complete. Total time: {time() - t1:.2f}s")
 
     def len(self):
-        """Return dataset length from LMDB metadata"""
+        """Read the stored length once from LMDB metadata, returning zero if
+        unavailable.
+        """
         if self._length is not None:
             return self._length
 
@@ -1401,7 +1390,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
-        """Ensure LMDB env is initialized for current worker process"""
+        """Reopen the environment and clear the record cache when the loader worker ID
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -1420,7 +1411,11 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
-        """Retrieve item from LMDB with caching"""
+        """Read a trusted pickled graph by integer key and refresh its cache position.
+
+        A cache miss requires an initialized LMDB environment. Missing keys
+        raise IndexError. Returned objects can be shared with later reads.
+        """
         import pickle
 
         self._check_worker_init()
@@ -1452,7 +1447,9 @@ class ap3_fused_fsapt_module_dataset_lmdb(Dataset):
         return data
 
     def prefetch(self, indices):
-        """Prefetch multiple items into cache"""
+        """Populate the bounded graph cache in one read transaction, skipping absent
+        keys.
+        """
         import pickle
 
         if self.lmdb_env is None:

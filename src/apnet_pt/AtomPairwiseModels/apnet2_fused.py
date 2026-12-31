@@ -1,3 +1,5 @@
+"""Run atomic and pair message passing in one AP-Net2 module."""
+
 import torch
 import torch.nn as nn
 from torch_geometric.data import Data
@@ -49,6 +51,11 @@ from .apnet2_parity import (
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
+
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
+    """
     p = step / decay_steps
     if staircase:
         p = np.floor(p)
@@ -56,7 +63,11 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each
+        base rate.
+        """
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -72,16 +83,24 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr /
+    initial_lr``.
+    """
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
+        """Store the decay coefficient and initialize scheduler state from
+        ``last_epoch``.
+        """
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -89,11 +108,10 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -103,6 +121,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         # Envelope function divided by r
         env_val = (
             1 / inputs
@@ -115,11 +134,12 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -132,6 +152,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
@@ -140,21 +165,15 @@ class DistanceLayer(nn.Module):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
 def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
-    """
-    Sum atom-pair energies over each dimer's F-SAPT fragment pair.
-
-    Parameters:
-        batch: Output of ``ap3_fused_fsapt_collate_update``; ``frag1_ind`` and
-            ``frag2_ind`` list each dimer's fragment atoms in batch numbering.
-        E_sr, E_elst_sr, E_elst_lr (torch.Tensor): Per-edge energies returned by
-            ``APNet2_AM_MPNN.forward``.
-
-    Returns:
-        torch.Tensor: ``(ndimer, 4)`` elst, exch, indu, disp energies.
+    """Sum selected short-range components and add both ranges of multipole energy to
+    column zero.
     """
     components = sum_fragment_edges(
         batch, E_sr, batch.e_ABsr_source, batch.e_ABsr_target, batch.dimer_ind
@@ -176,6 +195,9 @@ def sum_fragment_pairs(batch, E_sr, E_elst_sr, E_elst_lr):
 
 
 class APNet2_AM_MPNN(nn.Module):
+    """Predict atomic properties internally before evaluating short- and long-range
+    pairs.
+    """
     def __init__(
         self,
         atom_model: AtomMPNN,
@@ -190,6 +212,9 @@ class APNet2_AM_MPNN(nn.Module):
         elst_include_uQ_QQ=False,
         parameter_initialization="pytorch",
     ):
+        """Attach the supplied atom model to the AP-Net2 pair readouts, with separate
+        intra- and intermolecular cutoffs in ångströms.
+        """
         # super().__init__(aggr="add")
         super().__init__()
         self.atom_model = atom_model
@@ -275,7 +300,9 @@ class APNet2_AM_MPNN(nn.Module):
                 module.apply(initialize_tensorflow_defaults)
 
     def get_config(self) -> dict:
-        """Return all hyperparameters required to reconstruct this model."""
+        """Return network dimensions, cutoffs, electrostatic settings and initialization
+        mode.
+        """
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -289,6 +316,9 @@ class APNet2_AM_MPNN(nn.Module):
         }
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim.
         layers.append(
@@ -314,6 +344,12 @@ class APNet2_AM_MPNN(nn.Module):
         dR_ang,
         dR_xyz_ang,
     ):
+        """Evaluate one multipole energy in kcal/mol per supplied A–B edge.
+
+        Distances and B-minus-A displacements are in ångströms. Atomic moments
+        are in atomic units. The model scales both quadrupoles and optionally
+        includes dipole–quadrupole and quadrupole–quadrupole interactions.
+        """
         dR = dR_ang / constants.au2ang
         dR_xyz = dR_xyz_ang / constants.au2ang
         oodR = 1.0 / dR
@@ -371,6 +407,11 @@ class APNet2_AM_MPNN(nn.Module):
         return E_elst
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -397,6 +438,7 @@ class APNet2_AM_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -406,6 +448,7 @@ class APNet2_AM_MPNN(nn.Module):
         return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -417,6 +460,9 @@ class APNet2_AM_MPNN(nn.Module):
 
     @torch.compile
     def readouts(self, H):
+        """Concatenate the four directional readouts in electrostatics, exchange,
+        induction, dispersion order.
+        """
         return torch.cat(
             [
                 self.readout_layer_elst(H),
@@ -431,38 +477,12 @@ class APNet2_AM_MPNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute short-range SAPT components via intramonomer message passing, evaluate multipole electrostatic interactions for intermonomer pairs, and assemble per-edge and per-dimer energy outputs; optionally return atom-pair feature tensors and directional cutoff factors.
+        """Evaluate a fused graph batch without precomputed moments.
 
-        Parameters:
-            batch: fused dimer batch object providing the following attributes used by this method:
-                ZA, RA, ZB, RB (atom types and coordinates for monomers A and B);
-                e_ABsr_source, e_ABsr_target, dimer_ind (short-range intermolecular edge sources, targets, and per-edge dimer indices);
-                e_ABlr_source, e_ABlr_target, dimer_ind_lr (long-range intermolecular edges and dimer indices);
-                e_AA_source, e_AA_target, e_BB_source, e_BB_target (intramonomer edge indices for A and B);
-                batch_atomic_A, batch_atomic_B (inputs consumed by the frozen atom_model);
-                total_charge_A (used for determining ndimer size).
-
-        Returns:
-            If self.return_hidden_states is True:
-                (E_output, E_sr_dimer, E_elst_sr_dimer, E_elst_lr_dimer, hAB, hBA, cutoff)
-                - E_output (torch.Tensor): per-dimer assembled energy tensor (rows = ndimer, columns = 7: 4 SAPT components + padded electrostatic columns).
-                - E_sr_dimer (torch.Tensor): per-dimer summed short-range SAPT components (shape [ndimer, 4]).
-                - E_elst_sr_dimer (torch.Tensor): per-dimer summed short-range multipole electrostatic contributions (unsqueezed to [,1] before expansion).
-                - E_elst_lr_dimer (torch.Tensor): per-dimer summed long-range multipole electrostatic contributions (unsqueezed to [,1] before expansion).
-                - hAB, hBA (torch.Tensor): atom-pair feature matrices used as readout inputs for A→B and B→A edges.
-                - cutoff (torch.Tensor): per-edge distance-based scaling factor used for short-range SAPT (shape matches number of short-range edges).
-            Otherwise:
-                (E_output, E_sr, E_elst_sr, E_elst_lr, hAB, hBA)
-                - E_output (torch.Tensor): per-dimer assembled energy tensor as above.
-                - E_sr (torch.Tensor): per-edge short-range SAPT component predictions (shape [n_edges_sr, 4]).
-                - E_elst_sr (torch.Tensor): per-edge short-range multipole electrostatic contributions.
-                - E_elst_lr (torch.Tensor): per-edge long-range multipole electrostatic contributions.
-                - hAB, hBA (torch.Tensor): atom-pair feature matrices as above.
-
-        Notes:
-            - The function expects the contained atom_model to provide per-atom multipole properties (monopole, dipole, quadrupole) and uses internal distance encodings and message-passing to predict SAPT components.
-            - Per-edge values are summed to per-dimer aggregates; multipole electrostatic outputs are expanded/padded as needed to match the per-dimer output shape.
+        Returns dimer energies, learned short-range terms, short- and long-range
+        multipole terms, and two directional feature tensors. Shapes, component
+        order and hidden-state mode follow
+        :meth:`apnet_pt.AtomPairwiseModels.apnet2.APNet2_MPNN.forward`.
         """
         ZA = batch.ZA
         RA = batch.RA
@@ -726,6 +746,7 @@ class APNet2_AM_MPNN(nn.Module):
 
 
 class APNet2_AM_Model:
+    """Train and evaluate a fused atom and pair checkpoint on dimer graphs."""
     def __init__(
         self,
         dataset=None,
@@ -759,14 +780,11 @@ class APNet2_AM_Model:
         parameter_initialization="pytorch",
         ds_type="total_component_energies",
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Configure a joint atom and pair model from networks or checkpoints.
 
-        ds_type="fsapt_energies" loads F-SAPT fragment-pair energies instead of
-        dimer energies, and `train` then fits sums over each fragment pair.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        ``ds_type='fsapt_energies'`` selects fragment-pair targets rather
+        than whole-dimer targets. Unsupported dataset types raise ValueError.
+        The device can be selected independently of checkpoint loading.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -912,6 +930,9 @@ class APNet2_AM_Model:
         if not ignore_database_null and self.dataset is None and not ds_split_db:
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one fused graph dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return dataset_class(
                     root=ds_root,
                     r_cut=r_cut,
@@ -943,6 +964,9 @@ class APNet2_AM_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the fused graph training and selection datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     dataset_class(
                         root=ds_root,
@@ -997,6 +1021,9 @@ class APNet2_AM_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored batches through the network in evaluation mode without collecting
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1004,10 +1031,8 @@ class APNet2_AM_Model:
         return
 
     def compile_model(self):
-        """
-        Compile the model for optimized execution with dynamic shape support and move it to the configured device.
-
-        This enables PyTorch Dynamo's dynamic-shape configuration, compiles the model using torch.compile(dynamic=True), and ensures the model is placed on self.device.
+        """Move the model to the harness device and compile it with dynamic shapes
+        enabled.
         """
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
@@ -1018,14 +1043,8 @@ class APNet2_AM_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Set every learnable parameter of the model to the given constant value.
-
-        Parameters:
-            value (float): Scalar to assign to all model parameters.
-
-        Notes:
-            Performs one forward pass on an example input to ensure lazy-initialized parameters are created before assignment.
+        """Run an example to initialize lazy layers, then fill model parameters in
+        place.
         """
         batch = self.example_input()
         batch.to(self.device)
@@ -1036,19 +1055,11 @@ class APNet2_AM_Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
-        """
-        Load a pretrained APNet2_AM_MPNN checkpoint into this model instance.
+        """Restore one fused checkpoint and return this harness.
 
-        Parameters:
-            ap2_model_path (str or pathlib.Path, optional): Path to a saved APNet2_AM_MPNN checkpoint file. Mutually exclusive with `model_id`.
-            am_model_path: (ignored) Present for API compatibility but not used by this method.
-            model_id (str or int, optional): If provided, selects a bundled model resource by id; overrides `ap2_model_path`.
-
-        Returns:
-            self: The current APNet2_AM_Model instance with weights loaded from the checkpoint.
-
-        Raises:
-            ValueError: If neither `ap2_model_path` nor `model_id` is provided.
+        ``model_id`` selects ``ap2-fused_ensemble/ap2_{model_id}.pt`` and
+        overrides ``ap2_model_path``. At least one is required. A separate
+        ``am_model_path`` is ignored because the model contains the atom network.
         """
         if model_id is not None:
             ap2_model_path = resolve_pretrained_path(
@@ -1089,6 +1100,9 @@ class APNet2_AM_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         dimer_batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -1101,6 +1115,7 @@ class APNet2_AM_Model:
         return dimer_batch
 
     def set_return_hidden_states(self, value=True):
+        """Toggle per-batch feature returns on the pair network and return this harness."""
         self.model.return_hidden_states = value
         return self
 
@@ -1112,6 +1127,7 @@ class APNet2_AM_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1166,6 +1182,9 @@ class APNet2_AM_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix
+        per dimer.
+        """
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -1224,6 +1243,41 @@ class APNet2_AM_Model:
         return_pairs=False,
         return_elst=False,
     ):
+        """Predict interaction components with one AP-Net2 model.
+
+        Parameters
+        ----------
+        mols : sequence of Molecule
+            QCElemental dimers with fragments A and B.
+        batch_size : int, optional
+            Dimers per batch, default 1.
+        r_cut, r_cut_im : float or None, optional
+            Intra- and intermolecular cutoffs in ångströms for the pair
+            network. None uses the corresponding model setting.
+        verbose : bool, optional
+            Print batch progress.
+        return_pairs : bool, optional
+            Include all four components for each atom pair.
+        return_elst : bool, optional
+            Include only the classical multipole contribution per pair.
+            Setting both pair flags raises AssertionError.
+
+        Returns
+        -------
+        numpy.ndarray or tuple
+            Float64 ``(N, 4)`` array in kcal/mol: electrostatics, exchange,
+            induction, dispersion. A pair flag returns this array and a list
+            of ``(4, nA, nB)`` or ``(nA, nB)`` arrays, respectively.
+            Hidden-state mode takes precedence: the array is followed by five
+            lists, one entry per batch, for AB features, BA features, inverse
+            cubed distances, short-range dimer indices and dimer counts.
+
+        Notes
+        -----
+        Dimers rejected by graph conversion receive a NaN row and, when
+        requested, an empty pair list. Entirely rejected batches contribute
+        no hidden-state entries.
+        """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
         )
@@ -1344,6 +1398,9 @@ class APNet2_AM_Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Build a single-dimer input with cutoffs in ångströms, using two waters if
+        ``mol`` is omitted.
+        """
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -1366,6 +1423,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -1375,12 +1433,14 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     @staticmethod
     def _component_predictions(batch, outputs):
-        """Predicted and reference components: per dimer, or per fragment pair
-        when the batch carries F-SAPT fragments."""
+        """Pair four predicted components with targets, summing over the requested
+        fragment pairs when fragment indices are present.
+        """
         if "frag1_ind" in batch:
             # F-SAPT labels carry the total as a fifth column.
             return sum_fragment_pairs(batch, *outputs[1:4]), batch.y[:, :4]
@@ -1389,8 +1449,8 @@ units angstrom
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
+        """Fit dimer or fragment components and return loss and MAEs in total,
+        electrostatics, exchange, induction and dispersion order.
         """
         self.model.train()
         comp_errors_t = []
@@ -1416,6 +1476,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss followed by total,
+        electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1433,8 +1496,8 @@ units angstrom
     def __train_batches_single_proc_transfer(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
+        """Optimize against total-energy labels and return epoch loss and total MAE,
+        without component metrics.
         """
         self.model.train()
         comp_errors_t = []
@@ -1464,6 +1527,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc_transfer(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1492,6 +1556,9 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1551,6 +1618,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -1618,27 +1688,8 @@ units angstrom
         adam_eps=1e-8,
         checkpoint_metric="component_mse",
     ):
-        """
-        Run a distributed-data-parallel (DDP) training loop for the model, evaluate on validation data, and save the best checkpoint to self.model_save_path.
-
-        Performs an initial evaluation (pre-training), trains for n_epochs across the provided datasets using PyTorch DDP when world_size > 1, evaluates after each epoch, and saves the model checkpoint when validation loss improves. When using multiple processes, this method will initialize and clean up the process group. The method uses self.device to choose the target device and may move the model to/from CPU for checkpointing.
-
-        Parameters:
-            rank (int): Process rank in the distributed group (0 is the primary process).
-            world_size (int): Total number of processes participating in DDP; if 1, runs single-process training.
-            train_dataset (torch.utils.data.Dataset): Dataset used for training.
-            test_dataset (torch.utils.data.Dataset): Dataset used for validation/evaluation.
-            n_epochs (int): Number of training epochs to run.
-            batch_size (int): Batch size for data loaders.
-            lr (float): Initial learning rate for the optimizer.
-            pin_memory (bool): If true, data loaders will use pinned memory.
-            num_workers (int): Number of worker processes for data loading.
-            lr_decay (float | None): Optional decay factor for the inverse-time LR scheduler; if None no scheduler is used.
-
-        Side effects:
-            - May call self.__setup(...) and self.__cleanup() to manage the process group when world_size > 1.
-            - Moves the model to/from devices and may wrap it with torch.distributed.DDP.
-            - Saves the best-performing model checkpoint to self.model_save_path when validation loss decreases.
+        """Optimize component errors on this rank; rank zero selects by validation loss
+        or total MAE.
         """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
@@ -1812,25 +1863,11 @@ units angstrom
         random_seed=42,
     ):
         # (1) Compile Model
-        """
-        Train the model on a single process using provided train and test datasets.
+        """Run the fused Adam loop on one device.
 
-        Performs an optional compile/warmup, constructs dataloaders and optimizer/scheduler, runs an initial evaluation, then executes the main training loop for n_epochs while tracking and saving the best model by test loss.
-
-        Parameters:
-            train_dataset: Dataset providing training fused-dimer batches.
-            test_dataset: Dataset providing validation fused-dimer batches.
-            n_epochs (int): Number of training epochs.
-            batch_size (int): Batch size for data loaders.
-            lr (float): Initial learning rate for the optimizer.
-            pin_memory (bool): Passed to DataLoader to pin memory.
-            num_workers (int): Number of worker processes for data loading.
-            lr_decay (float | None): Decay factor used to construct the learning-rate scheduler; if None no scheduler is used.
-            skip_compile (bool): If True, skip torch.compile step.
-            transfer_learning (bool): If True, use transfer-learning evaluation/training routines that aggregate component predictions before loss.
-            pretrain_test_loss (bool): If True, initialize best-model selection using the pre-training test loss; if False, require strictly better test loss to replace the saved best model.
-            random_seed (int): Seeds the training loader's own shuffling generator so per-epoch batch order is reproducible and independent of how many draws parameter initialization took from the global torch RNG.
-
+        ``pretrain_test_loss`` uses the initial validation score as the
+        baseline for checkpoint selection. Transfer mode compares summed
+        predictions to scalar labels instead of fitting each component.
         """
         rank_device = self.device
         # self.model.to(rank_device)
@@ -2030,30 +2067,57 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        Train the APNet2_AM_Model on the provided dataset using the configured device and training settings.
+        """Train the fused AP-Net2 model on dimer or fragment data.
 
-        Parameters:
-            dataset (optional): Dataset or [train_dataset, test_dataset] to use for training; if omitted the instance's dataset must be set beforehand.
-            n_epochs (int): Number of training epochs.
-            lr (float): Initial learning rate.
-            split_percent (float): Fraction of dataset assigned to training when a single dataset is provided.
-            model_path (str|None): Path where training results and the best model will be saved.
-            shuffle (bool): Whether to shuffle datasets before splitting and batching.
-            dataloader_num_workers (int): Number of worker processes for data loading.
-            world_size (int): Number of processes for distributed (DDP) training; uses single-process training when 1.
-            omp_num_threads_per_process (int): Value for OMP_NUM_THREADS for each training process.
-            lr_decay (callable|None): Learning-rate scheduler factory or configuration passed to training; when None no LR scheduler is used.
-            random_seed (int): Seed used for dataset shuffling and reproducible splits.
-            skip_compile (bool): When True, skip model compilation/optimization steps prior to training.
-            transfer_learning (bool): When True, use the transfer-learning training variant that sums sub-component predictions before loss computation.
-            pretrain_test_loss (bool): Controls best-model tracking behavior when continuing from a pretrained state; affects initialization and updating of the saved best test loss.
+        Parameters
+        ----------
+        dataset : Dataset, list or None, optional
+            Override the harness dataset. Pass a list for separate training
+            and validation sets. Batch size comes from ``training_batch_size``.
+        n_epochs : int, optional
+            Training epochs, default 50.
+        lr : float, optional
+            Initial learning rate, default 0.0005.
+        split_percent : float, optional
+            Training fraction of a single dataset, default 0.9.
+        model_path : path-like or None, optional
+            Checkpoint destination for validation improvements.
+        shuffle : bool, optional
+            Permute indices before selection, default True.
+        dataloader_num_workers : int, optional
+            Loader workers per process, default 4.
+        world_size : int, optional
+            Training processes, default 1.
+        omp_num_threads_per_process : int, optional
+            OpenMP threads per process, default 6.
+        lr_decay : float or None, optional
+            Nonzero rate enables inverse-time decay.
+        random_seed : int, optional
+            Seed for data selection, default 42.
+        skip_compile : bool, optional
+            Skip compilation on the single-process route, default False.
+        transfer_learning : bool, optional
+            Train on totals in single-process mode, default False.
+        pretrain_test_loss : bool, optional
+            Score the initial single-process model before training, default True.
+        adam_eps : float, optional
+            Adam denominator epsilon, default 1e-8.
+        checkpoint_metric : str, optional
+            Select by ``component_mse`` (default) or ``total_mae``.
+        wandb_config : WandbConfig or None, optional
+            Optional tracking configuration for the primary process.
+        _tracker_backend : TrackerBackend, optional
+            Internal tracking backend selector, default W&B.
+        _tracker_event_directory : str or None, optional
+            Output directory for the file-event test backend.
 
-        Raises:
-            ValueError: If no dataset is provided or available on the instance.
-
-        Returns:
-            None
+        Raises
+        ------
+        ValueError
+            If no dataset is available.
+        NotImplementedError
+            For a training set identified as F-SAPT LMDB with multiple
+            processes or transfer learning.
         """
         if dataset is not None:
             self.dataset = dataset
@@ -2201,10 +2265,8 @@ units angstrom
         return
 
     def freeze_parameters_except_readouts(self):
-        """
-        Freeze all model parameters except the AP2 model readout layers named with suffixes 'elst', 'exch', 'indu', or 'disp'.
-
-        This sets requires_grad = False for every parameter not belonging to a readout layer whose top-level module name ends with one of the listed suffixes, and sets requires_grad = True for parameters in those readout layers.
+        """Enable gradients only for readouts in top-level elst, exch, indu and disp
+        blocks.
         """
         for name, param in self.model.named_parameters():
             term = name.split(".")[0]
@@ -2215,10 +2277,8 @@ units angstrom
         return
 
     def unfreeze_all_parameters(self):
-        """
-        Enable gradient updates for all parameters of the AP2 model.
-
-        Sets `requires_grad = True` on every parameter in `self.model`, allowing all layers to be trained.
+        """Enable gradients on every model parameter, including previously frozen
+        submodules.
         """
         for name, param in self.model.named_parameters():
             param.requires_grad = True

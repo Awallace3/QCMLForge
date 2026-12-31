@@ -1,1 +1,1 @@
-"""Data assets for qcml_dftd3."""
+"""Atomic reference data for D3 coordination numbers, radii and dispersion coefficients."""

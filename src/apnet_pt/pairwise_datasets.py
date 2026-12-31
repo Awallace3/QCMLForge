@@ -1,3 +1,5 @@
+"""Construct AP-Net dimer graphs with separate atom index spaces for A and B."""
+
 import os
 import os.path as osp
 import re
@@ -32,10 +34,16 @@ APNET2_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9})
 
 
 def spec_type_uses_split_files(spec_type):
+    """Test whether this specification uses distinct raw files for training and
+    evaluation.
+    """
     return spec_type in APNET2_SPLIT_SPEC_TYPES
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
+    """Recognize a two-item molecule collection whose first item is a list as presplit
+    input.
+    """
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -63,6 +71,7 @@ free_atom_polarizabilities = {
 
 
 def qcel_dimer_to_pyg_data(dimer, r_cut=5.0, custom=False):
+    """Return monomer graphs for fragments 0 and 1, using ``r_cut`` in ångströms."""
     data_A = atomic_datasets.qcel_mon_to_pyg_data(
         dimer.get_fragment(0), r_cut=r_cut, custom=custom
     )
@@ -73,6 +82,7 @@ def qcel_dimer_to_pyg_data(dimer, r_cut=5.0, custom=False):
 
 
 def natural_key(text):
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
@@ -82,6 +92,12 @@ def natural_key(text):
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -103,6 +119,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -131,14 +168,13 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def apnet2_collate_update_prebatched(batch):
+    """Return only the first already-batched record; set the outer batch size to one."""
     return batch[0]
 
 
 def apnet2_collate_update(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
+    """Stack targets and concatenate AP-Net2 multipoles and embeddings, renumbering
+    edge-to-dimer IDs in place.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -209,10 +245,8 @@ def apnet2_collate_update(batch):
 
 
 def apnet2_collate_update_no_target(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
+    """Offset edges independently for A and B and batch predicted atomic properties
+    without labels, replacing input dimer IDs.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -275,10 +309,8 @@ def apnet2_collate_update_no_target(batch):
 
 
 def apnet2_collate_update_no_target_monomer_indices(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
+    """Batch unlabeled AP-Net2 graphs and include atom-to-dimer maps ``indA`` and
+    ``indB`` alongside edge IDs.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -349,14 +381,13 @@ def apnet2_collate_update_no_target_monomer_indices(batch):
 
 
 def apnet3_collate_update_prebatched(batch):
+    """Return only the first already-batched record; set the outer batch size to one."""
     return batch[0]
 
 
 def apnet3_collate_update(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
+    """Stack dimer targets and batch multipoles, volume ratios, valence widths and
+    free-atom polarizabilities by side.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -447,10 +478,8 @@ def apnet3_collate_update(batch):
 
 
 def apnet3_collate_update_no_target(batch):
-    """
-    Need to update the edge_index values so that each molecule has a unique
-    set of indices. Then, the data.molecule_ind can be used to group
-    atoms into molecules during a forward pass.
+    """Collate the AP-Net3 atomic properties and offset AA, BB and AB edges without
+    reading a target.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -541,23 +570,23 @@ def apnet3_collate_update_no_target(batch):
 
 
 class APNet2_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(
@@ -570,6 +599,12 @@ class APNet2_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -595,6 +630,25 @@ class APNet2_DataLoader(torch.utils.data.DataLoader):
 
 
 def apnet2_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
+    """Predict monomer properties and build one CPU graph per paired input.
+
+    Parameters
+    ----------
+    molA_data, molB_data : sequences of Data
+        Corresponding monomer graphs with Cartesian positions in ångströms.
+    atom_model : AtomModel
+        Harness that predicts multipoles and hidden states for each side.
+    r_cut, r_cut_im : float
+        Intramolecular cutoff and short/long intermolecular split in ångströms.
+    index : int, optional
+        Initial dimer ID shared by all output records, default zero.
+
+    Returns
+    -------
+    list of Data
+        Dimer graphs with int64 edge indices, column charges, dipoles,
+        quadrupoles and atom embeddings, in input order.
+    """
     batch_A = atomic_datasets.atomic_collate_update_no_target(molA_data)
     qAs, muAs, thAs, hlistAs = atom_model.predict_multipoles_batch(batch_A)
     batch_B = atomic_datasets.atomic_collate_update_no_target(molB_data)
@@ -658,10 +712,14 @@ def apnet2_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
 
 
 class apnet2_module_dataset(Dataset):
+    """Store dimer graphs with precomputed atomic multipoles for AP-Net2."""
     split_spec_types = APNET2_SPLIT_SPEC_TYPES
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -695,14 +753,8 @@ class apnet2_module_dataset(Dataset):
         energy_labels: Optional[List[float]] = None,
         random_seed=42,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-            None: assumes that data is passed as qcel_molecules and energy labels
+        """Configure AP-Net2 shard storage, optional prebatching and the atomic
+        prediction source for each dimer.
         """
         self.print_level = print_level
         try:
@@ -807,6 +859,9 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
+        """Choose raw dimer pickles by specification, falling back to SPLINTER. For a
+        null spec, create a placeholder.
+        """
         # TODO: enable users to specify data source via QCArchive, url, or local file
         # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
@@ -848,9 +903,18 @@ class apnet2_module_dataset(Dataset):
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def reprocess_file_names(self):
+        """Return naturally sorted shard names for the split and specification.
+
+        The size limit is applied in whole shards, retaining at least one
+        when files exist. Missing files or forced processing produce a
+        placeholder name instead.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -886,23 +950,19 @@ class apnet2_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Drop the memoised shard listing and length.
-
-        Anything that can change the set of shards on disk -- ``process()``
-        writing one -- has to call this.
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
         """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Key the shard listing cache by forced-processing state and size limit."""
         return (bool(self.force_reprocess), self.MAX_SIZE)
 
     @property
     def processed_file_names(self):
-        """Shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs and natural-sorts the whole store; on
-        the 93,750-shard production store over NFS that is seconds per call,
-        and PyG reads this property on every ``processed_paths`` access.
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
         """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
@@ -913,6 +973,9 @@ class apnet2_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch the SPLINTER archives and extract them if the dimer directory is
+        absent. Explicit molecules with labels bypass the download.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
 
@@ -954,18 +1017,16 @@ class apnet2_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:
             self._invalidate_store_listing()
 
     def _process_shards(self):
+        """Compute monomer predictions, assemble AP-Net2 records and optionally collate
+        batches before storage.
+        """
         self.data = []
         idx = 0
         data_objects = []
@@ -1217,6 +1278,11 @@ class apnet2_module_dataset(Dataset):
         return
 
     def len(self):
+        """Count stored objects, which can be batches rather than individual dimers.
+
+        In memory, prebatched data use the first and last block lengths.
+        On disk all but the last shard are assumed full.
+        """
         if self.in_memory and self.prebatched:
             print((len(self.data) - 1) * len(self.data[0]), len(self.data[-1]))
             return (len(self.data) - 1) * len(self.data[0]) + len(self.data[-1])
@@ -1236,6 +1302,9 @@ class apnet2_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
+        """Map a record index to an AP-Net2 shard and offset, reusing the last loaded
+        shard.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1262,7 +1331,9 @@ class apnet2_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Method for retrieving data when in_memory=True"""
+        """Read a cached record by index, resolving shard and within-shard offsets for
+        prebatched data.
+        """
         if self.prebatched:
             idx_datapath = idx // self.datapoint_storage_n_objects
             obj_ind = idx % self.datapoint_storage_n_objects
@@ -1272,6 +1343,9 @@ class apnet2_module_dataset(Dataset):
 
 
 class apnet3_module_dataset(Dataset):
+    """Store dimer graphs with precomputed atomic multipoles and Hirshfeld features for
+    AP-Net3.
+    """
     # class apnet2_module_dataset(torch.utils.data.IterableDataset):
     def __init__(
         self,
@@ -1297,13 +1371,8 @@ class apnet3_module_dataset(Dataset):
         split="all",  # train, test
         print_level=1,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
+        """Configure AP-Net3 shards, including atomic property prediction and separate
+        intra- and intermolecular cutoffs.
         """
         self.print_level = print_level
         try:
@@ -1377,6 +1446,7 @@ class apnet3_module_dataset(Dataset):
 
     @property
     def raw_file_names(self):
+        """Choose raw dimer pickles by specification, falling back to SPLINTER."""
         # TODO: enable users to specify data source via QCArchive, url, or local file
         # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
@@ -1409,6 +1479,12 @@ class apnet3_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
+        """Return naturally sorted shard names for the split and specification.
+
+        The size limit is applied in whole shards, retaining at least one
+        when files exist. Missing files or forced processing produce a
+        placeholder name instead.
+        """
         if self.force_reprocess:
             return ["file"]
         else:
@@ -1444,23 +1520,19 @@ class apnet3_module_dataset(Dataset):
                 return ["dimer_missing.pt"]
 
     def _invalidate_store_listing(self):
-        """Drop the memoised shard listing and length.
-
-        Anything that can change the set of shards on disk -- ``process()``
-        writing one -- has to call this.
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
         """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Key the shard listing cache by forced-processing state and size limit."""
         return (bool(self.force_reprocess), self.MAX_SIZE)
 
     @property
     def processed_file_names(self):
-        """Shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs and natural-sorts the whole store; on
-        the 93,750-shard production store over NFS that is seconds per call,
-        and PyG reads this property on every ``processed_paths`` access.
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
         """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
@@ -1471,6 +1543,9 @@ class apnet3_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch the SPLINTER archives and extract them if the dimer directory is
+        absent.
+        """
         print(
             "Downloading Splinter dataset of ~1.6M Dimers. This might take a while..."
         )
@@ -1509,18 +1584,16 @@ class apnet3_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:
             self._invalidate_store_listing()
 
     def _process_shards(self):
+        """Write AP-Net3 graphs with monomer properties as individual records or
+        collated batches in numbered shards.
+        """
         idx = 0
         batch_size = self.atomic_batch_size
         if self.spec_type in [1, 2, 7]:
@@ -1768,6 +1841,9 @@ class apnet3_module_dataset(Dataset):
         return
 
     def len(self):
+        """Infer the disk record count from full shards and the length of the last
+        shard.
+        """
         d = torch.load(
             osp.join(self.processed_dir, self.processed_file_names[-1]),
             weights_only=False,
@@ -1781,6 +1857,9 @@ class apnet3_module_dataset(Dataset):
         ) * self.datapoint_storage_n_objects + len(d)
 
     def get(self, idx):
+        """Map a record index to an AP-Net3 shard and offset, reusing the last loaded
+        shard.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:

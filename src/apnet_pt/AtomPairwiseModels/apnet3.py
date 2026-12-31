@@ -1,3 +1,7 @@
+"""Pairwise AP-Net3 using externally computed monomer multipoles and Hirshfeld
+properties.
+"""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -42,6 +46,11 @@ hartree2kcal = qcel.constants.conversion_factor("hartree", "kcal/mol")
 
 
 def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True):
+    """Return ``initial_lr / (1 + decay_rate * p)`` at the given step.
+
+    ``p`` is the step divided by ``decay_steps`` and rounded down when
+    ``staircase`` is True (the default).
+    """
     p = step / decay_steps
     if staircase:
         p = np.floor(p)
@@ -49,7 +58,11 @@ def inverse_time_decay(step, initial_lr, decay_steps, decay_rate, staircase=True
 
 
 class InverseTimeDecayLR(torch.optim.lr_scheduler.LambdaLR):
+    """Use staircase inverse-time decay as a multiplier on the optimizer's base rates."""
     def __init__(self, optimizer, initial_lr, decay_steps, decay_rate):
+        """Pass the inverse-time schedule to LambdaLR as a per-step multiplier of each
+        base rate.
+        """
         super().__init__(
             optimizer,
             lr_lambda=lambda step: inverse_time_decay(
@@ -65,16 +78,24 @@ max_Z = 118
 
 
 def lr_lambda(epoch, decay_factor, initial_lr, min_lr=4e-5):
+    """Return a multiplicative exponential schedule factor with a floor of ``min_lr /
+    initial_lr``.
+    """
     lr = initial_lr * (decay_factor**epoch)
     return max(lr, min_lr) / initial_lr
 
 
 class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
+    """Reduce each base rate by a reciprocal function of epoch number."""
     def __init__(self, optimizer, decay_coefficient, last_epoch=-1):
+        """Store the decay coefficient and initialize scheduler state from
+        ``last_epoch``.
+        """
         self.decay_coefficient = decay_coefficient
         super(AsymptoticDecayLR, self).__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        """Divide each base rate by ``1 + last_epoch / decay_coefficient``."""
         return [
             base_lr / (1 + self.last_epoch / self.decay_coefficient)
             for base_lr in self.base_lrs
@@ -82,11 +103,10 @@ class AsymptoticDecayLR(torch.optim.lr_scheduler._LRScheduler):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth reciprocal scaled distances to zero at the radial cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -96,6 +116,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         # Envelope function divided by r
         env_val = (
             1 / inputs
@@ -108,11 +129,12 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Map positive edge lengths to a trainable sine basis with a smooth cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1.0 / r_cut
@@ -125,6 +147,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         d_scaled = d_scaled.unsqueeze(-1)
@@ -133,12 +160,18 @@ class DistanceLayer(nn.Module):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
 # Maybe MessagePassing inheritance is not necessary and slowing down...
 # class APNet2_MPNN(MessagePassing):
 class APNet3_MPNN(nn.Module):
+    """Evaluate intermolecular energy components from monomer properties and directed
+    edges.
+    """
     def __init__(
         self,
         # atom_model,
@@ -149,6 +182,9 @@ class APNet3_MPNN(nn.Module):
         r_cut_im=8.0,
         r_cut=5.0,
     ):
+        """Initialize AP-Net3 message and energy layers with a 5 Å intramolecular cutoff
+        and 8 Å pair split by default.
+        """
         # super().__init__(aggr="add")
         super().__init__()
         # self.atom_model = atom_model
@@ -217,6 +253,9 @@ class APNet3_MPNN(nn.Module):
             )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -240,6 +279,9 @@ class APNet3_MPNN(nn.Module):
         dR_ang,
         dR_xyz_ang,
     ):
+        """Return per-edge charge, dipole and charge–quadrupole electrostatics in
+        kcal/mol from ångström distances.
+        """
         dR = dR_ang / constants.au2ang
         dR_xyz = dR_xyz_ang / constants.au2ang
         oodR = 1.0 / dR
@@ -283,6 +325,9 @@ class APNet3_MPNN(nn.Module):
         return E_elst
 
     def valence_width_exch(self, e_source, e_target, vwA, vwB, r_ij):
+        """Evaluate the exponential overlap polynomial from indexed valence widths and
+        pair distances.
+        """
         # TODO: Implement valence width exchange;
         # vwA and vwB are the valence widths of monomer A and B,
         # respectively. r_ij is the interatomic distance between atoms i
@@ -333,6 +378,9 @@ class APNet3_MPNN(nn.Module):
         omega=0.7,
         smearing=0.39,
     ):
+        """Print distance and polarizability diagnostics; this incomplete path returns
+        None, not an induction energy.
+        """
         # TODO: Implement induced dipole induction
         # https://github.com/jeffschriber/cliff/blob/660871c3949fcea5d907fe8cbe54352fd071e841/cliff/components/induction_calc.py#L122
         print(f"{RA.size() = }, {RB.size() = }")
@@ -367,6 +415,11 @@ class APNet3_MPNN(nn.Module):
         return
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, radial products and radial features.
+
+        The result has one row per directed edge, including a correctly
+        shaped zero-row tensor for an edgeless monomer.
+        """
         nedge = e_source.numel()
         if nedge == 0:
             # No intramolecular edges
@@ -393,6 +446,7 @@ class APNet3_MPNN(nn.Module):
         return m_ij
 
     def get_pair(self, hA, hB, qA, qB, rbf, e_source, e_target):
+        """Gather A and B features and charges by edge and append the radial channels."""
         hA_source = hA.index_select(0, e_source)
         hB_target = hB.index_select(0, e_target)
 
@@ -402,6 +456,7 @@ class APNet3_MPNN(nn.Module):
         return torch.cat([hA_source, hB_target, qA_source, qB_target, rbf], dim=-1)
 
     def get_distances(self, RA, RB, e_source, e_target):
+        """Return edge lengths (minimum ``1e-5``) and unmodified B-minus-A vectors."""
         RA_source = RA.index_select(0, e_source)
         RB_target = RB.index_select(0, e_target)
         dR_xyz = RB_target - RA_source
@@ -463,18 +518,11 @@ class APNet3_MPNN(nn.Module):
         # natomA = ZA.size(0)
         # natomB = ZB.size(0)
         # ndimer = total_charge_A.size(0)
-        """
-        Compute SAPT-like energy components for a batch of dimers from atomic inputs and graph edges.
-        
-        Generates short-range pairwise predictions via intramonomer message passing, applies directional projections and classical corrections (exchange, induction placeholder), computes multipole electrostatics for short- and long-range edges, aggregates per-dimer energies, pads/aligns electrostatic terms, and returns combined and intermediate outputs.
-        
-        Returns:
-            E_output (Tensor): Per-dimer total energy array with shape [ndimer, C_total] combining short-range and electrostatic contributions.
-            E_sr (Tensor): Per-edge short-range SAPT component predictions with shape [n_edges_sr, 4] (elst, exch, indu, disp) after distance scaling and classical exchange correction.
-            E_elst_sr (Tensor): Per-edge short-range multipole electrostatic interactions with shape [n_edges_sr, ...].
-            E_elst_lr (Tensor): Per-edge long-range multipole electrostatic interactions with shape [n_edges_lr, ...].
-            hAB (Tensor): Learned atom-pair feature matrix for A->B edges used by short-range readouts.
-            hBA (Tensor): Learned atom-pair feature matrix for B->A edges used by short-range readouts.
+        """Return dimer components, edge energies and directional pair features.
+
+        The six outputs are dimer energies, short-range learned contributions,
+        short- and long-range multipole electrostatics, and AB and BA features.
+        Electrostatics enters the first of the four dimer columns.
         """
         natomA = ZA.size(0)
         natomB = ZB.size(0)
@@ -747,6 +795,7 @@ class APNet3_MPNN(nn.Module):
 
 
 class APNet3Model:
+    """Couple the six-output monomer model to an AP-Net3 pair network."""
     def __init__(
         self,
         dataset=None,
@@ -772,11 +821,8 @@ class APNet3Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        """Set up monomer property prediction and AP-Net3 pair weights separately, with
+        an optional dimer dataset.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -854,6 +900,9 @@ class APNet3Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one AP-Net3 dataset, overriding the configured reprocessing flag
+                when ``fp`` is supplied.
+                """
                 return apnet3_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -882,6 +931,9 @@ class APNet3Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the AP-Net3 training and test datasets in that order, applying
+                ``fp`` to both.
+                """
                 return [
                     apnet3_module_dataset(
                         root=ds_root,
@@ -933,6 +985,9 @@ class APNet3Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -940,6 +995,7 @@ class APNet3Model:
         return
 
     def compile_model(self):
+        """Replace the harness network with a compiled PyTorch module in place."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -948,6 +1004,9 @@ class APNet3Model:
         return
 
     def set_pretrained_model(self, ap3_model_path, am_model_path):
+        """Load trusted local AP-Net3 and atom checkpoints in place; unlike AP-Net2,
+        this returns None.
+        """
         checkpoint = torch.load(ap3_model_path, weights_only=False)
         if "_orig_mod" not in list(self.model.state_dict().keys())[0]:
             model_state_dict = {
@@ -972,6 +1031,9 @@ class APNet3Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Unpack the graph batch, including monomer Hirshfeld properties, for the pair
+        forward pass.
+        """
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -1018,6 +1080,9 @@ class APNet3Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         for i in range(0, len(mol_data), batch_size):
             batch_mol_data = mol_data[i : i + batch_size]
@@ -1156,6 +1221,12 @@ class APNet3Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Return a float64 ``(N, 4)`` interaction array for N QCElemental dimers.
+
+        Columns are electrostatics, exchange, induction and dispersion in
+        kcal/mol. ``batch_size`` defaults to one dimer. Intra- and intermolecular
+        graph cutoffs default to 5 and 8 Å respectively.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         predictions = np.zeros((len(mol_data), 4))
         for i in range(0, len(mol_data), batch_size):
@@ -1291,6 +1362,7 @@ class APNet3Model:
         return predictions
 
     def example_input(self):
+        """Prepare a water dimer batch with the monomer properties required by AP-Net3."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -1310,6 +1382,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -1319,13 +1392,14 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
+        """Optimize a local epoch and return loss and MAEs in total, electrostatics,
+        exchange, induction and dispersion order.
         """
         self.model.train()
         comp_errors_t = []
@@ -1358,6 +1432,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss followed by total,
+        electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1394,6 +1471,9 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1453,6 +1533,9 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -1518,6 +1601,9 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Optimize AP-Net3 on one distributed rank and report total interaction-energy
+        errors.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1688,6 +1774,7 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
+        """Train AP-Net3 with Adam on a single device, optionally skipping compilation."""
         # (1) Compile Model
         rank_device = self.device
         self.model.to(rank_device)
@@ -1818,9 +1905,13 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        hyperparameters match the defaults in the original code:
-        https://chemrxiv.org/engage/chemrxiv/article-details/65ccd41866c1381729a2b885
+        """Fit the AP-Net3 components from dimer graphs.
+
+        An explicit dataset overrides the harness dataset. Pass a list of
+        training and validation sets to bypass the default 90:10 split.
+        Shuffling is off by default. ``world_size`` above one selects
+        distributed training; ``optimize_for_speed`` is unused. Missing
+        data raises ValueError.
         """
         if dataset is not None:
             self.dataset = dataset

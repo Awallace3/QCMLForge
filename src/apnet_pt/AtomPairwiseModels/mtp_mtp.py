@@ -1,3 +1,5 @@
+"""Fit atom-specific parameters for classical dimer interactions."""
+
 import os
 import re
 import time
@@ -63,11 +65,20 @@ def _polarizability_table_on_device(
     polarizability_table: torch.Tensor,
     device: torch.device,
 ) -> torch.Tensor:
+    """Place the atomic polarizability lookup tensor on the device used for element
+    indices.
+    """
     return polarizability_table.to(device=device)
 
 
 class NoisyConstantEmbedding(nn.Embedding):
+    """Sample embedding rows around a common or element-specific mean with Gaussian
+    noise.
+    """
     def __init__(self, num_embeddings, embedding_dim, mean=3.0, std=0.01):
+        """Add Gaussian noise to a scalar mean or a list with one value or one value per
+        embedding row.
+        """
         super().__init__(num_embeddings, embedding_dim)
         with torch.no_grad():
             if isinstance(mean, (list, tuple)):
@@ -90,6 +101,9 @@ class NoisyConstantEmbedding(nn.Embedding):
 
 
 class DimerProp(nn.Module):
+    """Dispatch classical pair calculations using the selected atomic-property model and
+    interaction terms.
+    """
     def __init__(
         self,
         ATParam,
@@ -98,13 +112,8 @@ class DimerProp(nn.Module):
         d3_damping_parameters=None,
         freeze_atom_model=True,
     ):
-        """
-        Create a DimerProp configured with an AtomTypeParam and selected evaluation and damping modes.
-
-        Parameters:
-            ATParam: An AtomTypeParam instance providing per-atom parameter tensors and an `atom_model` used for multipole predictions. The `atom_model` will be frozen (requires_grad set to False) when freeze_atom_model is True (default).
-            dimer_eval (str): Name of the dimer evaluation forward mode to use (e.g., "elst_damping", "induced_dipole", "elst").
-            elst_damping_type (str): Electrostatic damping scheme to apply for damped elst evaluations; supported values include "CLIFF" and "AMOEBA".
+        """Select the interaction evaluator and D3 damping settings, freezing the
+        underlying atom model by default.
         """
         super().__init__()
         self.AtomTypeParam = ATParam
@@ -116,36 +125,27 @@ class DimerProp(nn.Module):
         return
 
     def set_d3_damping_parameters(self, d3_damping_parameters=None):
+        """Replace the stored D3 parameter mapping with a resolved named set or
+        default-based overrides.
+        """
         self.d3_damping_parameters = resolve_d3_damping_parameters(
             d3_damping_parameters
         )
         return
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
 
     def set_forward(self, dimer_eval):
-        """
-        Configure which forward method the instance will use and set related resources.
+        """Bind ``forward`` to a classical interaction or atom-property evaluator.
 
-        Parameters:
-            dimer_eval (str): Mode selector for the dimer evaluation. Accepted values:
-                - "elst_damping": use damped electrostatics (_elst_damping_forward)
-                - "elst_damping_AMOEBA": use AMOEBA-style damped electrostatics (_elst_damping_AMOEBA_forward)
-                - "elst": use undamped electrostatics (_elst_forward)
-                - "induced_dipole": compute induction via induced dipoles (_indu_induced_dipole_forward)
-                - "induced_dipole_param": induction using parameterized polarizabilities (_indu_induced_dipole_param_forward)
-                - "elst_damping__induced_dipole": combined damped electrostatics and induction (_elst_damping_indu_induced_dipole_forward)
-                - "ap3_elst_damping__induced_dipole": AP3-specific damped electrostatics plus induction (_ap3_elst_damping_indu_induced_dipole_forward)
-                - "ap3_atomMPNN": return AP3 atom multipole parameters only (_ap3_atomMPNN)
-
-        Notes:
-            - This method sets self.forward to the corresponding internal forward implementation.
-            - For modes that compute induction ("induced_dipole", "induced_dipole_param", and the combined induction modes), this method also clones the global polarizability table into self.polarizability_table.
-            - Raises ValueError if dimer_eval is not one of the accepted mode strings.
+        Single terms include ``elst``, ``elst_damping``, ``elst_damping_AMOEBA``,
+        ``induced_dipole``, ``induced_dipole_param`` and ``disp``. The combined
+        AP-Net3 route ``ap3_elst_damping__induced_dipole__disp`` evaluates all
+        three classical contributions. Unknown names raise ValueError.
         """
         if dimer_eval == "elst_damping":
             self.forward = self._elst_damping_forward
@@ -176,11 +176,14 @@ class DimerProp(nn.Module):
             raise ValueError(f"Unknown dimer_eval: {dimer_eval}")
 
     def get_config(self) -> dict:
-        """
-        Return a reconstruction config for this DimerProp hierarchy.
+        """Collect the bound evaluator name, damping settings and available nested model
+        configurations, including the atomic cutoff.
         """
 
         def _infer_nested_r_cut(model):
+            """Follow nested atom models to the first cutoff or return None if none is
+            exposed.
+            """
             current = model
             while current is not None:
                 if hasattr(current, "r_cut"):
@@ -221,21 +224,8 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute the damped electrostatic energy for a batched dimer and return per-atom parameter outputs.
-
-        Parameters:
-            batch: Batched dimer data containing at least the following attributes used for the evaluation:
-                - ZA, ZB: nuclear charges for fragments A and B
-                - RA, RB: Cartesian coordinates for fragments A and B
-                - batch_atomic_A, batch_atomic_B: atom index mappings for AtomTypeParam lookup
-                - e_ABsr_source, e_ABsr_target: edge source/target indices for short-range A–B interactions
-                The function also uses the AtomTypeParam module attached to self and self.elst_damping_type to select the damping variant.
-
-        Returns:
-            Elst: Tensor of electrostatic energy values for the batch (damped MTP–MTP A–B interactions).
-            v_A: Tuple/list of per-atom parameter tensors produced for fragment A (e.g., monopole, dipole, quadrupole, ...).
-            v_B: Tuple/list of per-atom parameter tensors produced for fragment B (e.g., monopole, dipole, quadrupole, ...).
+        """Evaluate pair electrostatics with the configured damping law and retain both
+        monomer outputs.
         """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
@@ -272,16 +262,8 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute the AMOEBA-damped multipole electrostatic energy for a batched dimer and return per-atom parameter tensors.
-
-        Parameters:
-            batch: Batched dimer data object containing at least ZA, ZB (atomic numbers), RA, RB (coordinates), e_ABsr_source, e_ABsr_target (short-range inter-molecular edge index arrays), and batch_atomic_A / batch_atomic_B indices used by the AtomTypeParam module.
-
-        Returns:
-            Elst (torch.Tensor): Batched AMOEBA-damped electrostatic energy for each dimer in the input batch.
-            v_A (tuple): Per-atom multipole parameter tensors produced for molecule A (q, mu, quad, ..., last element used to derive Ka).
-            v_B (tuple): Per-atom multipole parameter tensors produced for molecule B (q, mu, quad, ..., last element used to derive Kb).
+        """Return AMOEBA-damped electrostatic contributions followed by A and B
+        properties.
         """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
@@ -312,6 +294,7 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return undamped pair electrostatics and the two sets of atomic predictions."""
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[-1] =}")
@@ -335,6 +318,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return only short-range electrostatics and monomer predictions, despite the
+        induction suffix.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[-1] =}")
@@ -358,6 +344,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Evaluate induction using the final atomic outputs as overlap parameters;
+        retain both monomer predictions.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # print(f"{v_A[3] =}")
@@ -400,6 +389,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Use predicted site parameters in the iterative induction calculation and
+        return energies and both property sets.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         # Ka = torch.tensor([1.8398, 2.4643, 2.5112, 1.8398, 2.4643, 2.5112], requires_grad=True)
@@ -448,6 +440,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return per-pair electrostatics and induction as two columns, then monomer
+        properties for A and B.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -527,6 +522,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Stack damped electrostatics before induction and return both AP-Net3 atomic
+        outputs alongside the energies.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -597,6 +595,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Predict A and B atomic properties without evaluating any classical energy
+        terms.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
 
@@ -606,8 +607,8 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
-        """
-        Compute only the dispersion energy using DFTD3.
+        """Return dispersion contributions followed by atomic prediction tuples for A
+        and B.
         """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
@@ -619,6 +620,9 @@ class DimerProp(nn.Module):
         self,
         batch,
     ):
+        """Return electrostatics, induction and dispersion as three columns followed by
+        A and B atomic outputs.
+        """
         v_A = self.AtomTypeParam(batch.batch_atomic_A)
         v_B = self.AtomTypeParam(batch.batch_atomic_B)
         Kas = torch.abs(v_A[-1])
@@ -686,6 +690,9 @@ class DimerProp(nn.Module):
 
 
 def _substate_dict(state_dict: dict, prefix: str) -> dict:
+    """Select checkpoint keys beginning with the supplied prefix and strip that prefix
+    from the result.
+    """
     return {
         key[len(prefix) :]: value
         for key, value in state_dict.items()
@@ -694,6 +701,9 @@ def _substate_dict(state_dict: dict, prefix: str) -> dict:
 
 
 def _infer_max_index(state_dict: dict, pattern: str) -> int | None:
+    """Return the largest index captured by the key pattern, or None when no key
+    matches.
+    """
     matches = []
     regex = re.compile(pattern)
     for key in state_dict:
@@ -709,6 +719,9 @@ def _infer_atommpnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
+    """Infer atom-network dimensions from checkpoint tensors and construct the
+    corresponding AtomMPNN.
+    """
     n_message_max = _infer_max_index(
         state_dict,
         r"^charge_update_layers\.(\d+)\.0\.weight$",
@@ -730,6 +743,9 @@ def _infer_atomtypeparamnn_from_state_dict(
     state_dict: dict,
     r_cut: float = 5.0,
 ):
+    """Recover the parameter-network architecture around the atom model from checkpoint
+    keys and shapes.
+    """
     nested_atom_type = any(
         key.startswith("atom_model.param_readout_layers.") for key in state_dict
     )
@@ -771,12 +787,11 @@ def load_dimer_prop_from_checkpoint(
     checkpoint: dict,
     freeze_atom_model: bool = False,
 ):
-    """
-    Reconstruct a DimerProp model from a v1/v2 checkpoint.
+    """Reconstruct a DimerProp from a checkpoint mapping and load its state.
 
-    This supports older v2 checkpoints that embedded the full recursive state
-    dict but did not yet store enough nested config to rebuild the hierarchy
-    directly from config alone.
+    The ``AtomTypeParam.`` keys determine the nested network dimensions.
+    The constructor receives the stored damping settings. Unlike direct
+    construction, this helper defaults to ``freeze_atom_model=False``.
     """
     config = model_io.load_config_from_checkpoint(checkpoint) or {}
     state_dict = model_io.load_state_dict_from_checkpoint(checkpoint)
@@ -821,6 +836,7 @@ def load_dimer_prop_from_checkpoint(
 
 
 class AtomTypeParamNN(nn.Module):
+    """Append learned per-atom parameters to the outputs of a supplied atomic network."""
     def __init__(
         self,
         atom_model: AtomMPNN = AtomMPNN(),
@@ -832,6 +848,9 @@ class AtomTypeParamNN(nn.Module):
         n_params=1,
         freeze_atom_model=True,
     ):
+        """Wrap an atomic model with element-specific parameter guesses and
+        message-dependent corrections.
+        """
         super().__init__()
         self.atom_model = atom_model
         if freeze_atom_model:
@@ -900,13 +919,18 @@ class AtomTypeParamNN(nn.Module):
                 )
 
     def set_weights_excluding_guess(self, value=0.01):
-        """Sets all weights and biases in the model to a specific value."""
+        """Fill every state tensor whose name lacks ``guess_layer`` with ``value``
+        (default 0.01), in place.
+        """
         with torch.no_grad():
             for name, param in self.state_dict().items():
                 if "guess_layer" not in name:
                     param.fill_(value)
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -916,14 +940,8 @@ class AtomTypeParamNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
+        """Return the message and embedding dimensions and the initialization settings
+        for the parameter channels.
         """
         return {
             "n_message": self.n_message,
@@ -935,7 +953,9 @@ class AtomTypeParamNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the site-parameter readout and include the supplied atomic network
+        as a child when present.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel, get_model_info
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -965,7 +985,7 @@ class AtomTypeParamNN(nn.Module):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
@@ -974,9 +994,11 @@ class AtomTypeParamNN(nn.Module):
         self,
         batch,
     ):
-        """
-        Use each h_list to predict a correction to the initial guess, might be
-        overkill for some properties...
+        """Append learned site parameters to the atomic network's prediction tuple.
+
+        The first three outputs are charges, dipoles and quadrupoles. Other
+        atomic outputs retain their original order. The final tensor has shape
+        ``(natom,)`` for one parameter and ``(natom, n_params)`` otherwise.
         """
         x = batch.x
         # current_model_device = next(self.parameters()).device
@@ -1015,6 +1037,7 @@ class AtomTypeParamNN(nn.Module):
 
 
 def get_distances(RA, RB, e_source, e_target):
+    """Return clamped pair distances and the original B-minus-A displacement vectors."""
     RA_source = RA.index_select(0, e_source)
     RB_target = RB.index_select(0, e_target)
     dR_xyz = RB_target - RA_source
@@ -1030,18 +1053,11 @@ def elst_damping_mtp_mtp_torch(
     e_source: torch.tensor,
     e_target: torch.tensor,
 ):
-    """
-    Compute Gordon1-style damping factors for multipole–multipole interactions per edge.
+    """Return exponential multipole damping factors in order 1, 3, 5.
 
-    Parameters:
-        alpha_i (torch.Tensor): Per-atom alpha values for the source ensemble (shape [N_atoms]).
-        alpha_j (torch.Tensor): Per-atom alpha values for the target ensemble (shape [M_atoms]).
-        r (torch.Tensor): Interatomic distances for each edge (shape [n_edges]).
-        e_source (torch.Tensor): Source atom indices for each edge (shape [n_edges]).
-        e_target (torch.Tensor): Target atom indices for each edge (shape [n_edges]).
-
-    Returns:
-        tuple: (lam1, lam3, lam5) — three torch.Tensors of damping factors for each edge (each shape [n_edges]).
+    Index the site exponents by source and target. ``r`` is already in
+    edge order and must use units reciprocal to the exponents. Each
+    output has one value per pair.
     """
     # need to have alpha_i repeated for each atom in j and vice versa
     alpha_i = alpha_i.index_select(0, e_source)
@@ -1088,23 +1104,10 @@ def elst_damping_Z_mtp_torch(
     e_source: torch.tensor,
     e_target: torch.tensor,
 ):
-    """
-    Compute Gordon1-style damping factors for Z (nuclear charge) to multipole (MTP) interactions for each pair defined by edge indices.
+    """Return six exponential nuclear–multipole factors for the indexed pairs.
 
-    Parameters:
-        alpha_i (torch.Tensor): Per-atom polarizabilities for atoms in set A (shape [n_atoms_A]).
-        alpha_j (torch.Tensor): Per-atom polarizabilities for atoms in set B (shape [n_atoms_B]).
-        r (torch.Tensor): Pairwise scalar distances for edges (shape [n_edges]).
-        e_source (torch.Tensor): Source atom indices for each edge (maps entries in `r` to indices in `alpha_i`).
-        e_target (torch.Tensor): Target atom indices for each edge (maps entries in `r` to indices in `alpha_j`).
-
-    Returns:
-        lam1_j (torch.Tensor): First-order damping factor for the j-side (shape [n_edges]).
-        lam3_j (torch.Tensor): Third-order damping factor for the j-side (shape [n_edges]).
-        lam5_j (torch.Tensor): Fifth-order damping factor for the j-side (shape [n_edges]).
-        lam1_i (torch.Tensor): First-order damping factor for the i-side (shape [n_edges]).
-        lam3_i (torch.Tensor): Third-order damping factor for the i-side (shape [n_edges]).
-        lam5_i (torch.Tensor): Fifth-order damping factor for the i-side (shape [n_edges]).
+    The first three factors (orders 1, 3, 5) use the target exponent;
+    the next three use the source exponent. Distances are in edge order.
     """
     # need to have alpha_i repeated for each atom in j and vice versa
     alpha_i = alpha_i.index_select(0, e_source)
@@ -1138,20 +1141,11 @@ def elst_damping_AMOEBA_mtp_mtp_torch(
     e_source: torch.tensor,
     e_target: torch.tensor,
 ):
-    """
-    Compute AMOEBA-style Gordon1 damping factors for multipole–multipole interactions.
+    """Return AMOEBA multipole damping factors in order 1, 3, 5.
 
-    Computes per-edge damping scaling factors lam1, lam3, and lam5 for pairs of atomic sites using their effective damping parameters (alpha_i, alpha_j), inter-site distances r, and edge index mappings (e_source selects sites from alpha_i, e_target selects sites from alpha_j). Handles both same-alpha and different-alpha cases with numerical safeguards.
-
-    Parameters:
-        alpha_i (torch.Tensor): Per-atom damping parameter tensor for the "i" set.
-        alpha_j (torch.Tensor): Per-atom damping parameter tensor for the "j" set.
-        r (torch.Tensor): Interatomic distances for each edge (matches length of e_source/e_target).
-        e_source (torch.Tensor): Index tensor selecting source atoms from alpha_i for each edge.
-        e_target (torch.Tensor): Index tensor selecting target atoms from alpha_j for each edge.
-
-    Returns:
-        tuple: (lam1, lam3, lam5) tensors of the same shape as r containing the computed damping factors.
+    Index the site exponents by source and target. ``r`` is already in
+    edge order and must use units reciprocal to the exponents. Each
+    output has one value per pair.
     """
     # need to have alpha_i repeated for each atom in j and vice versa
     alpha_i = alpha_i.index_select(0, e_source)
@@ -1252,21 +1246,10 @@ def elst_damping_AMOEBA_Z_mtp_torch(
     e_source: torch.tensor,
     e_target: torch.tensor,
 ):
-    """
-    Compute AMOEBA-style Gordon1 damping factors for Z–MTP (core–valence) interactions per edge.
+    """Return six AMOEBA nuclear–multipole factors for the indexed pairs.
 
-    Parameters:
-        alpha_i (torch.Tensor): Per-atom alpha values for the "i" set (will be indexed by e_source).
-        alpha_j (torch.Tensor): Per-atom alpha values for the "j" set (will be indexed by e_target).
-        r (torch.Tensor): Distance scalar per edge (aligned with e_source/e_target).
-        e_source (torch.Tensor): Edge source indices selecting entries from alpha_i.
-        e_target (torch.Tensor): Edge target indices selecting entries from alpha_j.
-
-    Returns:
-        lam1_j, lam3_j, lam5_j, lam1_i, lam3_i, lam5_i (torch.Tensor):
-            Damping factors of orders 1, 3, and 5 for the j-side followed by the i-side,
-            each tensor aligned to the input edge list. If alpha_i and alpha_j differ by
-            less than 1e-3 the j-side uses the same damping values as the i-side.
+    The first three factors (orders 1, 3, 5) use the target exponent;
+    the next three use the source exponent. Distances are in edge order.
     """
     # need to have alpha_i repeated for each atom in j and vice versa
     alpha_i = alpha_i.index_select(0, e_source)
@@ -1323,6 +1306,12 @@ def mtp_elst(
     e_AB_target,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
 ):
+    """Compute per-edge electrostatics in kcal/mol for ångström geometries.
+
+    Nuclear charges are subtracted from ``qA`` and ``qB`` **in place**.
+    The final sum includes the corresponding nuclear terms. Pass copies
+    to preserve original atomic charges.
+    """
     dR_ang, dR_xyz_ang = get_distances(RA, RB, e_AB_source, e_AB_target)
     dR = dR_ang / constants.au2ang
     dR_xyz = dR_xyz_ang / constants.au2ang
@@ -1406,28 +1395,13 @@ def mtp_elst_damping(
     e_AB_target,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
 ):
-    """
-    Compute damped multipole electrostatic interactions for paired atoms using the Gordon2 (CLIFF) damping scheme.
+    """Compute exponential damped electrostatics in kcal/mol per AB edge.
 
-    Parameters:
-        ZA (Tensor): Nuclear charges for atoms in A.
-        RA (Tensor): Cartesian coordinates for atoms in A (au or consistent internal units).
-        qA_0 (Tensor): Monopole (formal) charges for atoms in A.
-        muA (Tensor): Dipole vectors for atoms in A.
-        quadA (Tensor): Quadrupole tensors for atoms in A.
-        Ka (Tensor): Per-atom damping/size parameters for atoms in A used by the Gordon2 scheme.
-        ZB (Tensor): Nuclear charges for atoms in B.
-        RB (Tensor): Cartesian coordinates for atoms in B (same units as RA).
-        qB_0 (Tensor): Monopole (formal) charges for atoms in B.
-        muB (Tensor): Dipole vectors for atoms in B.
-        quadB (Tensor): Quadrupole tensors for atoms in B.
-        Kb (Tensor): Per-atom damping/size parameters for atoms in B used by the Gordon2 scheme.
-        e_AB_source (LongTensor): Source atom indices into A for each A–B interacting pair.
-        e_AB_target (LongTensor): Target atom indices into B for each A–B interacting pair.
-        Q_const (float, optional): Scaling constant applied to quadrupole contributions (default 3.0).
-
-    Returns:
-        Tensor: Per-pair electrostatic interaction energies (one value per entry in the edge index arrays), scaled by the factor 627.509.
+    Provide atomic numbers, ångström positions, net charges, dipoles
+    and Cartesian quadrupoles for both sides. Distances are converted to
+    bohr before applying the site exponents ``Ka`` and ``Kb``. Nuclear
+    and electronic contributions are evaluated separately; the net
+    charge inputs are not modified.
     """
     dR_ang, dR_xyz_ang = get_distances(RA, RB, e_AB_source, e_AB_target)
     dR = dR_ang / constants.au2ang
@@ -1534,28 +1508,13 @@ def mtp_elst_damping_AMOEBA(
     e_AB_target,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
 ):
-    """
-    Compute the AMOEBA-style damped electrostatic interaction energy between multipole-expanded atoms for each A-B edge.
+    """Compute AMOEBA damped electrostatics in kcal/mol per AB edge.
 
-    Parameters:
-        ZA (Tensor): Nuclear charges for atoms in A, shape (nA, 1) or (nA,).
-        RA (Tensor): Coordinates for atoms in A, shape (nA, 3) (atomic units).
-        qA_0 (Tensor): Total monopoles for atoms in A (including nuclear), shape (nA, 1) or (nA,).
-        muA (Tensor): Dipole vectors for atoms in A, shape (nA, 3).
-        quadA (Tensor): Quadrupole tensors for atoms in A, shape (nA, 3, 3).
-        Ka (Tensor): Per-atom damping/alpha-like parameters for atoms in A, shape (nA, ...) as required by damping helpers.
-        ZB (Tensor): Nuclear charges for atoms in B, shape (nB, 1) or (nB,).
-        RB (Tensor): Coordinates for atoms in B, shape (nB, 3) (atomic units).
-        qB_0 (Tensor): Total monopoles for atoms in B (including nuclear), shape (nB, 1) or (nB,).
-        muB (Tensor): Dipole vectors for atoms in B, shape (nB, 3).
-        quadB (Tensor): Quadrupole tensors for atoms in B, shape (nB, 3, 3).
-        Kb (Tensor): Per-atom damping/alpha-like parameters for atoms in B, shape (nB, ...) as required by damping helpers.
-        e_AB_source (LongTensor): Source atom indices from A for each A-B interaction edge, shape (n_edges,).
-        e_AB_target (LongTensor): Target atom indices from B for each A-B interaction edge, shape (n_edges,).
-        Q_const (float, optional): Quadrupole scaling constant; default 3.0 (set to 1.0 to match CLIFF/Gordon2 convention).
-
-    Returns:
-        Tensor: Per-edge electrostatic interaction energies in kcal/mol, shape (n_edges,).
+    Provide atomic numbers, ångström positions, net charges, dipoles
+    and Cartesian quadrupoles for both sides. Distances are converted to
+    bohr before applying the site exponents ``Ka`` and ``Kb``. Nuclear
+    and electronic contributions are evaluated separately; the net
+    charge inputs are not modified.
     """
     dR_ang, dR_xyz_ang = get_distances(RA, RB, e_AB_source, e_AB_target)
     dR = dR_ang / constants.au2ang
@@ -1652,24 +1611,13 @@ def mtp_elst_damping_AMOEBA(
 def distance_tensors(
     Ri, Rj, e_source, e_target, alpha_A=None, alpha_B=None, thole_damping_param=0.39
 ):
-    """
-    Compute Thole-damped distance and interaction tensors for pairs of atoms.
+    """Return the distances, displacements and damped field tensors for E edges.
 
-    Parameters:
-        Ri (Tensor): Coordinates of atom set A with shape (N_A, 3).
-        Rj (Tensor): Coordinates of atom set B with shape (N_B, 3).
-        e_source (LongTensor): Source indices into Ri for each interacting pair.
-        e_target (LongTensor): Target indices into Rj for each interacting pair.
-        alpha_A (Tensor): Per-atom polarizabilities for Ri (shape (N_A,) or (N_A,1)).
-        alpha_B (Tensor): Per-atom polarizabilities for Rj (shape (N_B,) or (N_B,1)).
-        thole_damping_param (float): Thole damping parameter controlling short-range screening (default 0.39).
-
-    Returns:
-        dR (Tensor): Pairwise scalar distances for each edge (in atomic units).
-        dR_xyz (Tensor): Pairwise displacement vectors for each edge (in atomic units), shape (E,3).
-        oodR (Tensor): Elementwise inverse of dR (1 / dR).
-        T1 (Tensor): Thole-damped rank-2 interaction tensor components used for dipole interactions (shape (E,3,3) or broadcastable).
-        T2 (Tensor): Thole-damped rank-3 interaction tensor components used for higher-order interactions (shape (E,3,3) or broadcastable).
+    Coordinates are in ångströms. Despite their None defaults, both
+    per-atom polarizability vectors are indexed unconditionally. The
+    outputs are distances in bohr, target-minus-source displacements in
+    bohr, reciprocal distances, T1 and T2. Their shapes are ``(E,)``,
+    ``(E, 3)``, ``(E,)``, ``(E, 3)`` and ``(E, 3, 3)`` respectively.
     """
     dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
     dR_xyz = dR_xyz_ang / constants.au2ang
@@ -1721,32 +1669,15 @@ def induced_dipole_induction(
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
 ) -> float:
-    """
-    Compute per-edge induced-dipole induction energies for a dimer using Hirshfeld-scaled atomic polarizabilities and Thole damping.
+    """Solve for mutual polarization with an overlap correction.
 
-    Per-edge energies include mutual induction between atoms in molecule A and B, computed via a self-consistent field (SCF) on induced dipoles with optional Thole damping and an exponential overlap correction. The function returns one energy value per A–B interaction edge (indexed by e_AB_source / e_AB_target) in kilocalories per mole.
-
-    Parameters:
-        ZA (Tensor): Atomic numbers for molecule A.
-        RA (Tensor): Coordinates for molecule A (N_A x 3).
-        qA (Tensor): Monopoles for A (N_A).
-        muA (Tensor): Permanent dipoles for A (N_A x 3).
-        quadA (Tensor): Quadrupoles for A (unused by induction here but kept for API parity).
-        ZB, RB, qB, muB, quadB: Same as above for molecule B.
-        e_AB_source, e_AB_target (LongTensor): Per-edge source/target atom indices mapping A->B for intermolecular edges.
-        e_AA_source, e_AA_target, e_BB_source, e_BB_target (LongTensor): Index tensors for intra-molecular interaction edges used in SCF.
-        hirshfeld_volume_ratio_A, hirshfeld_volume_ratio_B (Tensor): Per-atom Hirshfeld volume ratios used to scale free-atom polarizabilities.
-        valence_widths_A, valence_widths_B (Tensor): Per-atom valence-width parameters used for the exponential overlap correction.
-        Ka, Kb (Tensor): Per-atom prefactors used in the overlap correction term for A and B.
-        max_iterations (int): Maximum SCF iterations to converge induced dipoles.
-        convergence_threshold (float): L2-norm threshold for SCF convergence.
-        omega (float): SCF mixing parameter in (0,1] applied to induced-dipole updates.
-        thole_damping_param (float): Thole damping parameter controlling short-range screening.
-        Q_const (float): Multiplicative constant for electrostatic prefactors (keeps internal scaling; default chosen for unit conventions).
-        polarizability_table (Tensor): Lookup table of free-atom isotropic polarizabilities indexed by atomic number.
-
-    Returns:
-        Tensor: Per-interaction induced induction energies (kcal/mol) for each A–B edge (shape equals number of entries in e_AB_source).
+    Positions are in ångströms. The AB indices address opposite
+    monomers; AA and BB address sites within one monomer. Polarizabilities
+    are scaled by Hirshfeld volume ratios to the power 4/3. Return the
+    charge–induced-dipole and dipole–induced-dipole contribution in
+    kcal/mol per AB edge, including the factor of one half.
+    Subtract the overlap term formed from both valence widths and
+    the product of site parameters ``Ka`` and ``Kb``.
     """
     delta = torch.eye(3, device=qA.device)
     h2kcalmol = constants.h2kcalmol  # Hartree to kcal/mol conversion factor
@@ -1930,64 +1861,12 @@ def monomer_induced_dipole_torch(
     compute_energies: bool = False,
     verbose: int = 0,
 ) -> tuple:
-    """
-    Calculate intramolecular induced dipoles for a single molecule using
-    its multipole moments and Hirshfeld volume ratios. This is the PyTorch
-    version of the intramolecular_induced_dipole function, following the
-    classical induction model from CLIFF paper.
+    """Compute only the induced dipole tensor, shape ``(N, 3)``, in atomic units.
 
-    Reference: https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
-
-    Parameters
-    ----------
-    Z : torch.Tensor
-        Atomic numbers (n_atoms,)
-    R : torch.Tensor
-        Atomic positions in Bohr (n_atoms, 3)
-    q : torch.Tensor
-        Atomic charges (n_atoms, 1) or (n_atoms,)
-    mu : torch.Tensor
-        Atomic dipole moments (n_atoms, 3)
-    quad : torch.Tensor
-        Atomic quadrupole moments (n_atoms, 3, 3)
-    e_source : torch.Tensor
-        Source atom indices for intramolecular pairs
-    e_target : torch.Tensor
-        Target atom indices for intramolecular pairs
-    hirshfeld_volume_ratio : torch.Tensor
-        Hirshfeld volume ratios for polarizability scaling (n_atoms,)
-    valence_widths : torch.Tensor, optional
-        Valence widths for each atom (n_atoms,)
-    atom_polarizabilities : torch.Tensor, optional
-        Explicit atomic polarizabilities. If None, calculated from Hirshfeld ratios
-    max_iterations : int
-        Maximum number of SCF iterations (default: 200)
-    convergence_threshold : float
-        Convergence threshold for induced dipoles (default: 1e-8)
-    omega : float
-        Damping parameter for SCF convergence (default: 0.7, recommended)
-    thole_damping_param_mutual : float
-        Thole damping parameter for induced-induced interactions (default: 0.39)
-    thole_damping_param_direct : float
-        Thole damping parameter for permanent-induced interactions (default: 0.34)
-    screening : bool
-        Enable distance-based screening for 1-2, 1-3 interactions (default: True)
-    screening_distance : float
-        Distance threshold in Angstroms for screening (default: 1.8)
-    compute_energies : bool
-        If True, compute and return intramolecular induction energy (default: False)
-    verbose : int
-        Verbosity level: 0=quiet, 1=basic, 2=detailed (default: 0)
-
-    Returns
-    -------
-    tuple
-        (charges, induced_dipoles, quadrupoles) or
-        (charges, induced_dipoles, quadrupoles, energy) if compute_energies=True
-        - charges: original charges (n_atoms,)
-        - induced_dipoles: converged induced dipole moments (n_atoms, 3)
-        - quadrupoles: original quadrupoles (n_atoms, 3, 3)
-        - energy (optional): intramolecular induction energy in kcal/mol
+    This module-level helper requires an explicit ``self`` supplying a
+    polarizability table. It uses ångström coordinates and scales the
+    table by Hirshfeld ratios to the power 4/3. Neither explicit
+    ``atom_polarizabilities`` nor ``compute_energies`` changes this route.
     """
     # Calculate atomic polarizabilities
     alpha_0 = torch.index_select(self.polarizability_table, 0, Z.long())
@@ -2004,30 +1883,8 @@ def monomer_induced_dipole_torch(
         thole_param,
         thole_type="direct",
     ):
-        """
-        Compute Thole-damped interaction tensors and distance measures between two sets of atoms for a list of pair indices.
-
-        Parameters:
-            Ri (Tensor): Coordinates of source atoms (units: atomic units).
-            Rj (Tensor): Coordinates of target atoms (units: atomic units).
-            e_source (LongTensor): 1D indices selecting source atoms for each pair.
-            e_target (LongTensor): 1D indices selecting target atoms for each pair.
-            alpha_i (Tensor): Per-atom polarizabilities for source atoms.
-            alpha_j (Tensor): Per-atom polarizabilities for target atoms.
-            thole_param (float or Tensor): Thole damping parameter (scalar or per-pair).
-            thole_type (str): Either "direct" or "mutual", selects the Thole damping variant.
-
-        Returns:
-            dR (Tensor): Pairwise scalar distances (Angstrom).
-            dR_xyz (Tensor): Pairwise displacement vectors (Angstrom) from source to target.
-            oodR (Tensor): 1.0 / dR (inverse distances).
-            T1 (Tensor): Rank-1 interaction tensor (field) for each pair, Thole-damped.
-            T2 (Tensor): Rank-2 interaction tensor (field gradient) for each pair, Thole-damped.
-
-        Notes:
-            - Distances and displacement vectors are converted from atomic units to Angstrom.
-            - Short-range pairs below the configured screening distance are replaced with safe values and their damping factors set to zero to avoid singularities.
-            - `thole_type="mutual"` applies mutual Thole damping; otherwise direct Thole damping is used.
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
         """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
@@ -2172,41 +2029,15 @@ def induced_dipole_induction_optimized(
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
 ) -> float:
-    """
-    Compute per-pair induced-dipole induction energies for a dimer using an optimized SCF procedure.
+    """Accumulate the mutual response by indexed tensor reductions.
 
-    Parameters:
-        ZA (Tensor): atomic numbers for molecule A (shape [n_A]).
-        RA (Tensor): Cartesian coordinates for molecule A (shape [n_A, 3]).
-        qA (Tensor): monopoles for A (shape [n_A] or [n_A,1]).
-        muA (Tensor): permanent dipoles for A (shape [n_A, 3]).
-        quadA (Tensor): quadrupoles for A (shape [n_A, ...]) — used by the interaction tensors.
-        ZB (Tensor): atomic numbers for molecule B (shape [n_B]).
-        RB (Tensor): Cartesian coordinates for molecule B (shape [n_B, 3]).
-        qB (Tensor): monopoles for B (shape [n_B] or [n_B,1]).
-        muB (Tensor): permanent dipoles for B (shape [n_B, 3]).
-        quadB (Tensor): quadrupoles for B (shape [n_B, ...]) — used by the interaction tensors.
-        e_AB_source (LongTensor): source indices into A for A↔B pair list (shape [n_pairs]).
-        e_AB_target (LongTensor): target indices into B for A↔B pair list (shape [n_pairs]).
-        e_AA_source (LongTensor): source indices into A for intramolecular A–A interactions.
-        e_BB_source (LongTensor): source indices into B for intramolecular B–B interactions.
-        e_AA_target (LongTensor): target indices into A for intramolecular A–A interactions.
-        e_BB_target (LongTensor): target indices into B for intramolecular B–B interactions.
-        hirshfeld_volume_ratio_A (Tensor): Hirshfeld volume ratios for A (shape [n_A]).
-        hirshfeld_volume_ratio_B (Tensor): Hirshfeld volume ratios for B (shape [n_B]).
-        valence_widths_A (Tensor): valence width parameters for A (shape [n_A]).
-        valence_widths_B (Tensor): valence width parameters for B (shape [n_B]).
-        Ka (Tensor): per-atom short-range correction amplitudes for A (shape [n_A]).
-        Kb (Tensor): per-atom short-range correction amplitudes for B (shape [n_B]).
-        max_iterations (int): maximum SCF iterations (default 200).
-        convergence_threshold (float): SCF convergence threshold on induced-dipole change (default 1e-8).
-        omega (float): DIIS-like mixing factor applied each iteration (default 0.7).
-        thole_damping_param (float): Thole damping parameter for interaction tensors (default 0.39).
-        Q_const (float): scaling constant applied in tensor construction (default 3.0).
-        polarizability_table (Tensor): lookup table of free-atom polarizabilities indexed by atomic number.
-
-    Returns:
-        Tensor: per-pair induced induction energy (kcal/mol) for each A–B pair in the order given by e_AB_source/e_AB_target.
+    Positions are in ångströms. The AB indices address opposite
+    monomers; AA and BB address sites within one monomer. Polarizabilities
+    are scaled by Hirshfeld volume ratios to the power 4/3. Return the
+    charge–induced-dipole and dipole–induced-dipole contribution in
+    kcal/mol per AB edge, including the factor of one half.
+    Subtract the overlap term formed from both valence widths and
+    the product of site parameters ``Ka`` and ``Kb``.
     """
 
     delta = torch.eye(3, device=qA.device)
@@ -2394,33 +2225,13 @@ def induced_dipole_induction_optimized_no_correction(
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
 ) -> float:
-    """
-    Compute induction energy from self-consistent induced dipoles for a dimer without overlap/valence-width correction.
+    """Compute the induced-dipole energy without a valence overlap correction.
 
-    Performs a Thole-damped SCF to converge induced dipoles on each monomer due to permanent multipoles and mutual induced dipoles, then returns the induction energy per A–B interaction edge.
-
-    Parameters:
-        ZA (Tensor): Atomic numbers for molecule A (N_A,).
-        RA (Tensor): Cartesian coordinates for molecule A (N_A, 3).
-        qA (Tensor): Nuclear+electronic monopoles for A (N_A,) or (N_A,1).
-        muA (Tensor): Permanent dipoles for A (N_A, 3).
-        quadA (Tensor): Permanent quadrupoles for A (per-atom multipole representation).
-        ZB, RB, qB, muB, quadB: Same as above for molecule B.
-        e_AB_source (LongTensor): Source atom indices in A for A–B interaction edges (n_edges,).
-        e_AB_target (LongTensor): Target atom indices in B for A–B interaction edges (n_edges,).
-        e_AA_source, e_AA_target (LongTensor): Intra-A interaction edge index pairs for AA interactions.
-        e_BB_source, e_BB_target (LongTensor): Intra-B interaction edge index pairs for BB interactions.
-        hirshfeld_volume_ratio_A (Tensor): Per-atom Hirshfeld volume ratios for A (N_A,).
-        hirshfeld_volume_ratio_B (Tensor): Per-atom Hirshfeld volume ratios for B (N_B,).
-        max_iterations (int): Maximum SCF iterations.
-        convergence_threshold (float): Convergence threshold on induced-dipole change.
-        omega (float): DIIS-like mixing factor for SCF updates (0..1).
-        thole_damping_param (float): Thole damping parameter for short-range screening.
-        Q_const (float): Scaling constant applied in electrostatic/tensor prefactors (kept for compatibility).
-        polarizability_table (Tensor): Lookup table mapping atomic number to base polarizability.
-
-    Returns:
-        Tensor: Induction energy per A–B interaction edge (n_edges,) in kcal/mol.
+    Positions are in ångströms. The AB indices address opposite
+    monomers; AA and BB address sites within one monomer. Polarizabilities
+    are scaled by Hirshfeld volume ratios to the power 4/3. Return the
+    charge–induced-dipole and dipole–induced-dipole contribution in
+    kcal/mol per AB edge, including the factor of one half.
     """
 
     delta = torch.eye(3, device=qA.device)
@@ -2593,31 +2404,8 @@ def induced_dipole(
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
     polarizability_table=constants.polarizability_table,
 ) -> float:
-    """
-    Compute self-consistent induced dipoles for a single molecule A from its permanent multipoles and Hirshfeld volume ratios.
-
-    Performs a Thole-damped SCF to converge induced dipoles on each atom of molecule A using its charges (qA), permanent dipoles (muA), quadrupoles (quadA), and atomic coordinates (RA). Iteration continues until the change in induced dipoles falls below convergence_threshold or max_iterations is reached.
-
-    Parameters:
-        ZA (Tensor): Atomic number indices for atoms in molecule A.
-        RA (Tensor): Atomic coordinates for molecule A with shape (n_atoms, 3).
-        qA (Tensor): Atomic charges for A with shape (n_atoms,).
-        muA (Tensor): Permanent atomic dipoles for A with shape (n_atoms, 3).
-        quadA (Tensor): Atomic quadrupoles for A (unused by this function but required for consistency).
-        e_AA_source (Tensor): Source indices for pairwise A->A interactions (edge source).
-        e_AA_target (Tensor): Target indices for pairwise A->A interactions (edge target).
-        hirshfeld_volume_ratio_A (Tensor): Per-atom Hirshfeld volume ratios used to scale free-atom polarizabilities.
-        max_iterations (int, optional): Maximum SCF iterations. Default 200.
-        convergence_threshold (float, optional): Convergence norm threshold for induced dipole changes. Default 1e-8.
-        omega (float, optional): Damping/mixing parameter for SCF updates. Default 0.7.
-        thole_damping_param (float, optional): Thole damping parameter. Default 0.39.
-        Q_const (float, optional): Multiplicative constant for electrostatic scaling (kept for consistency). Default 3.0.
-        polarizability_table (Tensor or array-like, optional): Table of free-atom polarizabilities indexed by ZA.
-
-    Notes:
-        - Polarizabilities are scaled as alpha = alpha_free * (hirshfeld_volume_ratio)^(4/3).
-        - Thole damping is applied via distance_tensors.
-        - This function performs the SCF and computes induced dipoles but does not return a value (implicit None).
+    """Iterate a monomer response for the supplied AA edges but discard the result and
+    return None.
     """
 
     delta = torch.eye(3, device=qA.device)
@@ -2699,21 +2487,12 @@ def induced_dipole(
 
 
 def isolate_atom_parameter_predictions(batch, output):
-    """
-    Split batched per-atom prediction tensors into per-molecule lists.
+    """Split contiguous per-atom predictions using ``batch.natom_per_mol``.
 
-    Parameters:
-        batch: object with attribute `natom_per_mol`, a 1D tensor-like giving the number of atoms for each molecule in the batch.
-        output: sequence where
-            - output[0] is per-atom charges (tensor of length total_atoms),
-            - output[1] is per-atom dipoles,
-            - output[2] is per-atom quadrupoles,
-            - output[3] is per-atom `hlist`,
-            - output[-1] is per-atom parameter tensor `K`.
-
-    Returns:
-        mol_charges, mol_dipoles, mol_qpoles, mol_hlist, mol_K:
-            Five lists of length `batch.natom_per_mol.size(0)`. Each element is a tensor containing the corresponding property restricted to the atoms of that molecule.
+    Return five lists in molecule order: charge, dipole, quadrupole,
+    hidden states and fitted parameters. The first four tensors come
+    from positions 0 through 3 of ``output`` and the parameters from
+    the last position. Additional intermediate outputs are skipped.
     """
     batch_size = batch.natom_per_mol.size(0)
     q = output[0]
@@ -2738,6 +2517,9 @@ def isolate_atom_parameter_predictions(batch, output):
 
 
 def isolate_atom_parameter_predictions_ap3(batch, output):
+    """Split charge, dipole, quadrupole, hidden states, volume ratio, width and
+    parameters into seven molecule lists.
+    """
     batch_size = batch.natom_per_mol.size(0)
     q = output[0]
     mu = output[1]
@@ -2767,6 +2549,7 @@ def isolate_atom_parameter_predictions_ap3(batch, output):
 
 
 class AM_DimerParam_Model:
+    """Fit atomic parameters against classical dimer interaction targets."""
     def __init__(
         self,
         dataset=None,
@@ -2804,53 +2587,8 @@ class AM_DimerParam_Model:
         elst_damping_type="CLIFF",
         freeze_atom_model=True,
     ):
-        """
-        Construct an AtomTypeParamModel wrapper that builds or loads an atom-level model, a parameter-predicting model, and optional dimer evaluators and dataset.
-
-        This initializer will:
-        - Prefer loading a full pretrained model if `pre_trained_model_path` is given (all other model-building parameters are ignored except `dataset`).
-        - Optionally load a pretrained atom model via `atom_model_pre_trained_path`.
-        - Instantiate or use the provided `atom_model` and `model` (controlled by `atom_model_type` and `model_type`), then create dimer evaluators (DimerProp) configured by `dimer_eval_type` and `elst_damping_type`.
-        - Select device automatically (GPU if available unless `use_GPU` is False), move models to that device, and optionally construct an on-disk/in-memory dataset unless `ignore_database_null` is True.
-
-        Parameters:
-            dataset (optional): Preconstructed dataset object to use instead of building one.
-            atom_model (optional): Preconstructed atom-level model instance to use.
-            atom_model_type (str): Type name for constructing a default atom model when `atom_model` is not provided (e.g., "AtomMPNN", "AtomHirshfeldMPNN", "AtomTypeParamNN").
-            model_type (str): Type name for the parameter-predicting model to construct when no pretrained model is loaded (e.g., "AtomTypeParamNN").
-            pre_trained_model_path (str, optional): Path to a checkpoint for the full AtomTypeParam model; when provided this checkpoint is loaded and model-building kwargs are ignored.
-            atom_model_pre_trained_path (str, optional): Path to a checkpoint for an atom-level model; when provided the atom model is re-instantiated to match checkpoint config and its weights are loaded.
-            n_message (int): Number of message-passing steps for the atom/parameter models.
-            n_rbf (int): Number of radial basis functions (used by some atom model types).
-            n_neuron (int): Hidden neuron count used in MLP readouts.
-            n_embed (int): Embedding dimensionality for per-atom embeddings.
-            r_cut (float): Cutoff distance used when constructing datasets.
-            param_start_mean (float or list): Initial mean(s) for parameter embeddings.
-            param_start_std (float or list): Initial stddev(s) for parameter embeddings.
-            n_params (int): Number of per-atom parameters to predict.
-            use_GPU (bool or None): If False, force CPU; if None, use GPU if available.
-            ignore_database_null (bool): If False and no `dataset` is provided, build the dataset(s) from `ds_root` and related dataset args.
-            ds_spec_type (int): Dataset specification / split type forwarded to dataset constructor.
-            ds_root (str): Root directory for datasets.
-            ds_max_size (int, optional): Max dataset size (truncates when set).
-            ds_atomic_batch_size (int): Atomic batch size used by dataset construction.
-            ds_force_reprocess (bool): Force dataset reprocessing.
-            ds_skip_process (bool): Skip dataset processing.
-            ds_skip_compile (bool): Skip any compilation steps when building dataset.
-            ds_num_devices (int): Number of devices used when building dataset metadata.
-            ds_datapoint_storage_n_objects (int): Dataset storage chunking parameter.
-            ds_prebatched (bool): Whether dataset inputs are already prebatched.
-            ds_random_seed (int): RNG seed for dataset construction.
-            ds_in_memory (bool): Whether dataset should be loaded in memory.
-            print_lvl (int): Verbosity level for dataset construction.
-            ds_qcel_molecules (optional): Optional qcel molecules passed into dataset builder.
-            ds_energy_labels (optional): Energy label specifications for dataset builder.
-            dimer_eval_type (str): Dimer evaluation mode used by created DimerProp (e.g., "elst_damping", "elst").
-            elst_damping_type (str): Electrostatic damping variant to use ("CLIFF" or "AMOEBA"); can be overridden by loaded checkpoint config.
-
-        Notes:
-            - When loading checkpoints, model constructor parameters (n_message, n_neuron, n_embed, param_start_*) are read from the checkpoint config to reinstantiate compatible model instances.
-            - The constructed instance exposes `self.model`, `self.atom_model`, `self.dimer_model`, `self.dimer_model_elst` (when applicable), `self.dataset`, and `self.device`.
+        """Configure atomic parameter prediction, classical dimer evaluation and
+        optional training data from models or checkpoint paths.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -3064,6 +2802,9 @@ class AM_DimerParam_Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one fused dimer dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return ap2_fused_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -3100,6 +2841,9 @@ class AM_DimerParam_Model:
                 ds_energy_labels = [None, None]
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the fused dimer training and selection datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     ap2_fused_module_dataset(
                         root=ds_root,
@@ -3158,6 +2902,7 @@ class AM_DimerParam_Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Evaluate the model on stored batches without collecting outputs."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -3165,6 +2910,9 @@ class AM_DimerParam_Model:
         return
 
     def compile_model(self):
+        """Move the model to the harness device and compile it with dynamic shapes
+        enabled.
+        """
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -3174,8 +2922,8 @@ class AM_DimerParam_Model:
         return
 
     def set_all_weights_to_value(self, value: float):
-        """
-        Sets the weights of the model to a constant value for debugging.
+        """Run an example to initialize lazy layers, then fill model parameters in
+        place.
         """
         batch = self.example_input()
         batch.to(self.device)
@@ -3190,6 +2938,9 @@ class AM_DimerParam_Model:
         model_id=None,
         ap2_fused: bool = False,
     ):
+        """Load pair weights by path or legacy member index, optionally restore atom
+        weights, and return self.
+        """
         if model_id is not None:
             ensemble_prefix = "ap2-fused_ensemble" if ap2_fused else "ap2_ensemble"
             ap2_model_path = resolve_pretrained_path(
@@ -3217,8 +2968,8 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
+        """Collect the model state, configuration and metadata, optionally including the
+        underlying atomic network as a submodel.
         """
         if model is None:
             model = self.model
@@ -3276,8 +3027,8 @@ class AM_DimerParam_Model:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by
+        default when available.
         """
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
@@ -3291,6 +3042,9 @@ class AM_DimerParam_Model:
         batch_size=1,
         r_cut=5,
     ):
+        """Extract the A-side atomic batch from a list of dimers and move it to the
+        model device.
+        """
         dimer_batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -3316,6 +3070,7 @@ class AM_DimerParam_Model:
         batch_size=1,
         r_cut=5,
     ):
+        """Build one fused device batch with every AB pair treated as short-range."""
         batch = ap2_fused_collate_update_no_target(
             [
                 qcel_dimer_to_fused_data(
@@ -3335,6 +3090,7 @@ class AM_DimerParam_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Map edge contributions to one ``(4, nA, nB)`` NumPy array per dimer."""
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -3389,6 +3145,9 @@ class AM_DimerParam_Model:
         E_elst_sr,
         E_elst_lr,
     ):
+        """Place short- and long-range multipole energies into one ``(nA, nB)`` matrix
+        per dimer.
+        """
         indA_to_dimer = []
         indB_to_dimer = []
         indA_to_atom = []
@@ -3446,24 +3205,12 @@ class AM_DimerParam_Model:
         return_pairs=False,
         return_elst=False,
     ):
-        """
-        Predict per-dimer energies for a list of qcel dimer molecules using the configured dimer model.
+        """Reduce classical pair predictions over all AB edges of each input dimer.
 
-        Parameters:
-            mols (Sequence): Iterable of qcel dimer objects convertible by qcel_dimer_to_fused_data.
-            batch_size (int): Number of dimers to process per forward pass.
-            r_cut (float or None): Cutoff radius for assembling graph edges; when None, uses the atom model's default if available.
-            verbose (bool): If true, prints a brief progress message after processing batches.
-            return_pairs (bool): If true, also return per-pair (atom-pair) energy components alongside per-dimer totals.
-            return_elst (bool): If true, also return pairwise electrostatic components. Mutually exclusive with `return_pairs`.
-
-        Returns:
-            numpy.ndarray or (numpy.ndarray, list): If neither `return_pairs` nor `return_elst` is set, returns a NumPy array of shape (N, M) with per-dimer predictions (N = number of dimers, M = model-determined number of outputs). If `return_pairs` or `return_elst` is set, returns a tuple (predictions, pairwise_energies) where `pairwise_energies` is a list of per-dimer pairwise energy entries produced during prediction.
-
-        Notes:
-            - Moves the atom_model to the wrapper's configured device.
-            - The number of output columns M is determined from the first batch forward pass.
-            - `return_pairs` and `return_elst` cannot both be true (the function asserts against this).
+        The float64 array has shape ``(N, C)`` where C is the number of model
+        outputs per pair. For an empty input the prediction is None. Either
+        ``return_pairs`` or ``return_elst`` adds an empty list: the current
+        implementation does not append the individual pair contributions.
         """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
@@ -3523,6 +3270,13 @@ class AM_DimerParam_Model:
         verbose=False,
         model_type="atom_model",
     ):
+        """Return separate lists of monomer A and B property tuples in dimer order.
+
+        ``am_type`` selects five fields for ``ap2`` or seven for ``ap3``.
+        The model selection controls cutoff lookup and device placement;
+        both forward calls use ``self.model``. Supply an explicit ångström
+        cutoff if none is defined. Unknown atom types raise ValueError.
+        """
         output_A = []
         output_B = []
         if model_type == "atom_model":
@@ -3592,6 +3346,7 @@ class AM_DimerParam_Model:
         mol=None,
         r_cut=5.0,
     ):
+        """Build one example dimer input with a 5 Å default cutoff."""
         if mol is None:
             mol = qcel.models.Molecule.from_data("""
 0 1
@@ -3616,6 +3371,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -3625,14 +3381,13 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler, y_ind=0
     ):
-        """
-        Single-process training loop body.
-        """
+        """Fit the selected classical dimer target and return summed loss and total MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -3668,6 +3423,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device, y_ind=0):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -3698,6 +3454,7 @@ units angstrom
     def __evaluate_batches_single_proc_elst_no_damping(
         self, dataloader, loss_fn, rank_device
     ):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -3742,28 +3499,8 @@ units angstrom
         skip_compile=False,
     ):
         # (1) Compile Model
-        """
-        Train the model in a single process using provided datasets and hyperparameters.
-
-        Performs optional model compilation, constructs data loaders, runs epoch-wise training and evaluation, tracks and saves the best model (by test loss) to self.model_save_path, and stops early if NaNs are detected. The saved checkpoint includes model state and a config that captures architecture and the active elst_damping_type.
-
-        Parameters:
-            train_dataset: Dataset
-                Training dataset compatible with APNet2_fused_DataLoader.
-            test_dataset: Dataset
-                Validation/test dataset compatible with APNet2_fused_DataLoader.
-            n_epochs (int):
-                Number of training epochs to run.
-            batch_size (int):
-                Batch size for both training and test loaders.
-            lr (float):
-                Initial learning rate for the Adam optimizer.
-            pin_memory (bool):
-                Passed to DataLoader; whether to pin memory.
-            num_workers (int):
-                Number of worker processes for data loading.
-            skip_compile (bool):
-                If True, skip torch compilation step before training.
+        """Fit one classical interaction mode, saving improved checkpoints; unknown
+        evaluation modes raise ValueError.
         """
         rank_device = self.device
         # self.model.to(rank_device)
@@ -3962,6 +3699,12 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Train classical dimer parameters in one process.
+
+        Batch size comes from the training dataset. The learning-rate decay
+        argument is not implemented. ``world_size`` above one raises
+        NotImplementedError.
+        """
         print("NOTE: lr_decay is not implemented.")
         if dataset is not None:
             self.dataset = dataset
@@ -4064,6 +3807,7 @@ units angstrom
 
 ### Atom Type Model Wrapper ####
 class AtomTypeParamModel:
+    """Fit volume ratios and valence widths with an atomic parameter model."""
     def __init__(
         self,
         dataset=None,
@@ -4092,11 +3836,8 @@ class AtomTypeParamModel:
         monomer_eval_type="hirshfeld_volume_ratio__valence_width",
         freeze_atom_model=True,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        """Construct the selected atomic backbone and parameter network, rejecting
+        unknown ``atom_model_type`` names with ValueError.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -4201,6 +3942,7 @@ class AtomTypeParamModel:
         return
 
     def set_pretrained_model(self, model_path):
+        """Restore a local state dictionary and return the updated harness."""
         checkpoint = model_io.load_checkpoint(model_path, map_location=self.device)
         model_state_dict = model_io.load_state_dict_from_checkpoint(checkpoint)
         self.model.load_state_dict(model_state_dict)
@@ -4213,8 +3955,8 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
+        """Collect the model state, configuration and metadata, optionally including the
+        underlying atomic network as a submodel.
         """
         if model is None:
             model = self.model
@@ -4273,8 +4015,8 @@ class AtomTypeParamModel:
         embed_atom_model: bool = True,
         metadata: dict | None = None,
     ) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
+        """Write the parameter checkpoint to ``path``, embedding the atomic submodel by
+        default when available.
         """
         checkpoint = self._create_checkpoint(
             embed_atom_model=embed_atom_model,
@@ -4283,6 +4025,9 @@ class AtomTypeParamModel:
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -4290,15 +4035,31 @@ class AtomTypeParamModel:
         return
 
     def setup(self, rank, world_size):
+        """Initialize a local Gloo process group using port 12355."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
         # torch.manual_seed(42)
 
     def cleanup(self):
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
+        """Take one optimizer step per labeled batch and collect signed errors.
+
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
+
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.train()
@@ -4337,6 +4098,9 @@ class AtomTypeParamModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
+        """Return summed loss followed by signed residual tensors for volume ratio and
+        valence width, in that order.
+        """
         hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -4378,6 +4142,9 @@ class AtomTypeParamModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
+        """Print train and evaluation errors before optimization and return the
+        evaluation loss.
+        """
         t1 = time.time()
         with torch.no_grad():
             (
@@ -4418,6 +4185,9 @@ class AtomTypeParamModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Update the model and return summed batch loss followed by local MAEs for
+        volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4455,6 +4225,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs
+        for volume ratio and valence width.
+        """
         self.model.train()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4506,6 +4279,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Evaluate without updates and return local loss and MAEs for volume ratio and
+        valence width.
+        """
         self.model.eval()
         total_hfvr_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_vw_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -4541,6 +4317,9 @@ class AtomTypeParamModel:
         return total_loss, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Combine evaluation losses and absolute errors across ranks for volume ratio
+        and valence width.
+        """
         self.model.eval()
         total_hfvr_error = 0
         total_vw_error = 0
@@ -4605,6 +4384,9 @@ class AtomTypeParamModel:
         pin_memory,
         num_workers,
     ):
+        """Run the distributed Adam loop on one rank, fitting volume ratio and valence
+        width.
+        """
         # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
@@ -4735,6 +4517,7 @@ class AtomTypeParamModel:
         num_workers,
         skip_compile=False,
     ):
+        """Optimize volume ratio and valence width with Adam on one device."""
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -4849,6 +4632,12 @@ class AtomTypeParamModel:
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit volume ratio and valence width from labeled graphs.
+
+        An explicit dataset replaces the harness dataset. A single dataset is
+        partitioned using ``split_percent``. ``world_size`` above one selects
+        distributed training. Missing data raises ValueError.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -4967,6 +4756,12 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Run the six-output model adapter and detach predictions to CPU.
+
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states. By default the adapter splits predictions by
+        molecule. Requires a network returning all six fields.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hfvrA, vwA, hlistA = self.model_predict(batch)
@@ -4992,6 +4787,12 @@ class AtomTypeParamModel:
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group six-output model predictions by batch and molecule.
+
+        The final batch may contain empty molecule slots. Hidden states stay
+        batched. The loader ignores ``dataloader_num_workers`` and multiple
+        processes raise NotImplementedError.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
@@ -5033,6 +4834,9 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
+        """Collect one tuple per molecule from a network returning multipoles, volume
+        ratios, valence widths and hidden states.
+        """
         output = []
         mol_data = []
         cnt = 0
@@ -5074,19 +4878,8 @@ class AtomTypeParamModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """
-        Run the atom-level model on a batch and return predicted per-atom multipole parameters and related atom properties.
-
-        Parameters:
-            data: A batched graph or input compatible with the wrapped atom model containing node features and batch indices.
-
-        Returns:
-            charge: Per-atom monopole (charge) tensor.
-            dipole: Per-atom dipole tensor.
-            qpole: Per-atom quadrupole (or higher multipole) tensor.
-            hirshfeld_volume_ratios: Per-atom Hirshfeld volume ratio tensor used for scaling polarizabilities.
-            valence_widths: Per-atom valence-width tensor used in overlap/width corrections.
-            hlist: Internal per-atom feature list (message-passing hidden states) used by downstream readouts.
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence
+        widths and hidden states.
         """
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)

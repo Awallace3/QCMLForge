@@ -1,3 +1,5 @@
+"""Interpolate D3 coefficients once per geometry and apply rational damping per edge."""
+
 from functools import lru_cache
 from importlib import resources
 
@@ -28,6 +30,7 @@ params_intermolecular_sapt0_d3i = {
 
 
 def _to_python_float(value) -> float:
+    """Convert one scalar to float, detaching a tensor and rejecting multiple elements."""
     if torch.is_tensor(value):
         if value.numel() != 1:
             raise ValueError("D3 damping parameter tensors must be scalar-valued")
@@ -55,19 +58,24 @@ D3_DAMPING_PARAMETER_SETS = {
 def resolve_d3_damping_parameters(
     params: dict | str | None = None,
 ) -> dict[str, float]:
-    """
-    Resolve D3(BJ) damping parameters, defaulting to ``"sapt-pbe0-d3i"``.
+    """Choose a named parameter set or override individual default values.
 
     Parameters
     ----------
-    params : dict, str or None
-        ``None`` for the default set, a key of ``D3_DAMPING_PARAMETER_SETS``,
-        or a mapping overriding any of ``s6``, ``s8``, ``a1`` and ``a2``.
+    params : str, dict or None, optional
+        ``"sapt-pbe0-d3i"`` (default), ``"sapt0-bj"`` or a partial
+        mapping of ``s6``, ``s8``, ``a1``, ``a2``. A mapping updates the
+        default, not the opt-in SAPT0 fit.
 
     Returns
     -------
-    dict[str, float]
-        A new dictionary holding all four parameters.
+    dict
+        A fresh dictionary of Python floats. Tensor values are detached.
+
+    Raises
+    ------
+    ValueError
+        For unknown sets or keys, or tensors with more or fewer than one element.
     """
     if isinstance(params, str):
         if params not in D3_DAMPING_PARAMETER_SETS:
@@ -90,6 +98,7 @@ def resolve_d3_damping_parameters(
 
 @lru_cache(maxsize=1)
 def _load_reference_c6_cpu() -> torch.Tensor:
+    """Load the packaged reference C6 table on CPU and cache it across calls."""
     ref_path = resources.files("qcml_dftd3.data").joinpath("reference-c6.pt")
     with ref_path.open("rb") as handle:
         return torch.load(handle, map_location="cpu", weights_only=True)
@@ -99,6 +108,7 @@ _REF_C6_CACHE: dict[tuple[str, str], torch.Tensor] = {}
 
 
 def _get_reference_c6(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Reuse a converted reference table for each device and floating-point dtype."""
     cache_key = (str(device), str(dtype))
     ref_c6 = _REF_C6_CACHE.get(cache_key)
     if ref_c6 is None:
@@ -108,6 +118,9 @@ def _get_reference_c6(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
 
 
 def get_distances(RA, RB, e_source, e_target):
+    """Gather B-minus-A vectors by edge and return lengths (minimum ``1e-5``) followed
+    by vectors.
+    """
     RA_source = RA.index_select(0, e_source)
     RB_target = RB.index_select(0, e_target)
     dR_xyz = RB_target - RA_source
@@ -123,6 +136,9 @@ def exp_count(
     cov_r: torch.Tensor,
 ) -> torch.Tensor:
 
+    """Return the logistic coordination contribution using distances and summed radii in
+    like units.
+    """
     k2 = 4.0 / 3.0  # ad hoc factor so the cn is reasonable for molecules
     k1 = 16  # large so distant atoms are not counted so CN does not depend on size of system
 
@@ -133,6 +149,18 @@ def cn_d3_intermolecular(
     batch,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
+    """Accumulate coordination numbers from the supplied intra- and intermolecular edges.
+
+    The batch contains atomic numbers and ångström coordinates for both
+    monomers. Intramonomer edges count at their source; an AB edge counts
+    at both ends. Distances above 25 bohr contribute zero.
+
+    Returns
+    -------
+    tuple of torch.Tensor
+        One vector per monomer, indexed by atom, on the device and in
+        the dtype of ``batch.RA``.
+    """
     RA = batch.RA
     dd = {"device": RA.device, "dtype": RA.dtype}
 
@@ -230,14 +258,20 @@ def cn_d3_intermolecular(
 
 
 def d3_pair_terms(batch) -> dict[str, torch.Tensor]:
-    """
-    Damping-independent intermolecular D3 pair terms of a dimer batch.
+    """Interpolate dispersion coefficients on a dimer graph.
+
+    Parameters
+    ----------
+    batch : torch_geometric.data.Data
+        ``ZA``, ``ZB`` atomic numbers, ``RA``, ``RB`` coordinates in
+        ångströms and edge indices as in :func:`cn_d3_intermolecular`.
 
     Returns
     -------
-    dict[str, torch.Tensor]
-        Per A->B pair: ``c6`` (hartree bohr^6), ``qq`` (C8/C6 quotient,
-        bohr^2) and ``distances`` (bohr).
+    dict of torch.Tensor
+        Vectors ``c6`` (atomic units), ``qq`` (C8/C6) and ``distances``
+        (bohr). Entries follow the full AB edge list when supplied,
+        otherwise short-range edges first, then long-range edges.
     """
     RA = batch.RA
     dd = {"device": RA.device, "dtype": RA.dtype}
@@ -303,11 +337,11 @@ def d3_pair_terms(batch) -> dict[str, torch.Tensor]:
 
 
 def d3_pair_energies(terms: dict[str, torch.Tensor], params: dict) -> torch.Tensor:
-    """
-    Two-body D3(BJ) energies (kcal/mol) from ``d3_pair_terms`` output.
+    """Apply damping to cached :func:`d3_pair_terms` without recomputing geometry.
 
-    ``params`` must hold ``s6``, ``s8``, ``a1`` and ``a2``; tensor values keep
-    their autograd graph, so damping parameters can be fitted directly.
+    ``params`` must supply ``s6`` and ``s8``; ``a1`` and ``a2`` control
+    rational damping. Returns one summed sixth- and eighth-order energy
+    per AB edge in kcal/mol, preserving edge order.
     """
     c6 = terms["c6"]
     qAqB = terms["qq"]
@@ -338,11 +372,20 @@ def d3(
     batch,
     params=params_intermolecular_saptpbe0_d3i,
 ):
-    """
-    Pairwise intermolecular D3(BJ) dispersion energies (kcal/mol).
+    """Compute intermolecular dispersion, without reducing over dimers.
 
-    ``params`` is anything ``resolve_d3_damping_parameters`` accepts, e.g. a
-    mapping or the name of an entry in ``D3_DAMPING_PARAMETER_SETS``.
+    Parameters
+    ----------
+    batch : torch_geometric.data.Data
+        Dimer graphs as described in :func:`d3_pair_terms`.
+    params : dict, str or None, optional
+        Damping selection for :func:`resolve_d3_damping_parameters`.
+
+    Returns
+    -------
+    torch.Tensor
+        Vector of kcal/mol contributions in full AB edge order, or
+        short-range followed by long-range when no full list is present.
     """
     params = resolve_d3_damping_parameters(params)
     return d3_pair_energies(d3_pair_terms(batch), params)

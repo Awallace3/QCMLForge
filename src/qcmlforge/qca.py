@@ -1,3 +1,5 @@
+"""Local QCFractal server and compute-manager configuration."""
+
 import subprocess
 import os
 import yaml
@@ -43,9 +45,33 @@ conda activate p4_qcml
     conda_env="p4_qcml",
     start=False,
 ):
-    """
-    Updating any keys in the db_config dictionary will update the
-    qcfractal_config.yaml file after generation
+    """Initialize a local QCFractal database and write manager configuration.
+
+    Parameters
+    ----------
+    QCF_BASE_FOLDER : str or None, optional
+        Configuration and database directory. Defaults to the environment
+        variable of the same name; a supplied path sets that variable.
+    reset : bool, optional
+        **Destructive**: remove the configuration and local PostgreSQL data
+        before initializing. Leave False to preserve an existing database.
+    db_config : dict, optional
+        Truthy values override generated settings. The manager URL uses
+        the supplied ``api`` port.
+    resources_config : dict, optional
+        Update frequency, CPU cores, worker limit and memory for local workers.
+    worker_sh : str, optional
+        Unused. The function overwrites ``worker.sh`` with whitespace.
+    conda_env : str, optional
+        Worker environment name. A false value selects the manager environment.
+    start : bool, optional
+        Run the server command synchronously before the manager command.
+        False still initializes files and the database.
+
+    Raises
+    ------
+    ValueError
+        If no base folder is configured with the default reset setting.
     """
     if QCF_BASE_FOLDER:
         os.environ["QCF_BASE_FOLDER"] = QCF_BASE_FOLDER
@@ -172,6 +198,7 @@ executors:
 
 
 def main():
+    """Prepare the example local server configuration without starting the server."""
     setup_qcarchive_qcfractal(
         start=False,
         reset=False,

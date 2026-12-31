@@ -1,4 +1,6 @@
-"""TensorFlow-parity controls shared by APNet2 implementations."""
+"""Control AP-Net2 initialization, higher multipole terms and validation checkpoint
+selection.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +17,9 @@ _CHECKPOINT_METRICS = {"component_mse", "total_mae"}
 
 
 def validate_parameter_initialization(value: str) -> ParameterInitialization:
-    """Validate and return an APNet2 parameter-initialization policy."""
+    """Accept ``pytorch`` or ``tensorflow`` and raise ValueError for any other
+    initialization mode.
+    """
     if value not in _PARAMETER_INITIALIZATIONS:
         raise ValueError(
             "parameter initialization must be one of "
@@ -25,19 +29,27 @@ def validate_parameter_initialization(value: str) -> ParameterInitialization:
 
 
 class APNetLazyLinear(nn.LazyLinear):
-    """Lazy linear layer supporting Keras-compatible Glorot initialization."""
+    """Delay input-size inference while keeping the configured PyTorch or TensorFlow
+    initialization policy.
+    """
 
     def __init__(
         self,
         out_features: int,
         parameter_initialization: ParameterInitialization,
     ) -> None:
+        """Validate the initialization convention now and infer the input width on first
+        use.
+        """
         self.parameter_initialization = validate_parameter_initialization(
             parameter_initialization
         )
         super().__init__(out_features)
 
     def reset_parameters(self) -> None:
+        """Apply PyTorch initialization, then Xavier uniform and zero bias for
+        materialized TensorFlow-mode weights.
+        """
         super().reset_parameters()
         if (
             getattr(self, "parameter_initialization", "pytorch") == "tensorflow"
@@ -49,7 +61,9 @@ class APNetLazyLinear(nn.LazyLinear):
 
 
 def initialize_tensorflow_defaults(module: nn.Module) -> None:
-    """Apply TensorFlow/Keras 2.x defaults to initialized dense/embedding layers."""
+    """Set a non-lazy linear layer to Xavier uniform or an embedding to uniform values
+    between ±0.05.
+    """
     if isinstance(module, nn.LazyLinear):
         return
     if isinstance(module, nn.Linear):
@@ -61,10 +75,12 @@ def initialize_tensorflow_defaults(module: nn.Module) -> None:
 
 
 def elst_uQ_QQ(dR, dR_xyz, oodR, delta, muA, muB, quadA, quadB):
-    """Dipole-quadrupole and quadrupole-quadrupole electrostatics, in a.u.
+    """Return the dipole–quadrupole and quadrupole–quadrupole sum per pair.
 
-    ``T3``/``T4`` reproduce ``multipoles.py::T_cart`` at ``593d655^`` verbatim,
-    unsymmetrised ``T3`` included; its extra terms vanish against a traceless Q.
+    Distances, Cartesian displacements, reciprocal distances and moments
+    must already share the same edge order and consistent units. The
+    contractions include factors of -1/3 and 1/9, respectively, with
+    no conversion to kcal/mol.
     """
     dR2 = dR * dR
 
@@ -121,7 +137,9 @@ def checkpoint_score(
     component_mse: torch.Tensor,
     total_mae: torch.Tensor,
 ) -> torch.Tensor:
-    """Return the configured validation quantity used to select a checkpoint."""
+    """Select component MSE or total MAE by metric name, raising ValueError for any
+    other key.
+    """
     if metric not in _CHECKPOINT_METRICS:
         raise ValueError(
             f"checkpoint metric must be one of {sorted(_CHECKPOINT_METRICS)}, "

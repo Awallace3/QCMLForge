@@ -1,8 +1,5 @@
-"""Optional experiment tracking support for model training.
-
-This module deliberately does not import :mod:`wandb` at module import time.  The
-W&B SDK is an optional training dependency and is loaded only when an enabled
-``WandbTrainingTracker`` starts.
+"""Track scalar metrics and model artifacts on the primary process, importing the
+optional W&B SDK only at run start.
 """
 
 from __future__ import annotations
@@ -28,7 +25,12 @@ _VALID_MODES = {"disabled", "online", "offline"}
 
 @dataclass(frozen=True)
 class WandbConfig:
-    """User-facing W&B configuration that is safe to pass through ``mp.spawn``."""
+    """Configure an optional training run without importing the W&B SDK.
+
+    Tags must be a tuple of nonempty strings. The run configuration is
+    copied into a JSON-serializable dictionary. Credentials are not
+    configuration fields; the SDK handles authentication at run start.
+    """
 
     mode: Literal["disabled", "online", "offline"] = "disabled"
     project: str | None = None
@@ -42,6 +44,9 @@ class WandbConfig:
     run_config: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Validate mode, tags and optional strings and copy the JSON-serializable run
+        configuration.
+        """
         if self.mode not in _VALID_MODES:
             expected_modes = sorted(_VALID_MODES)
             raise ValueError(
@@ -75,11 +80,11 @@ class WandbConfig:
         generated_tags: Sequence[str] = (),
         environment: Mapping[str, str] | None = None,
     ) -> WandbConfig:
-        """Return configuration with standard W&B environment fallbacks applied.
+        """Return a copy with missing settings filled from the W&B environment.
 
-        ``environment`` defaults to ``os.environ`` and exists so callers and
-        tests can supply an explicit mapping instead of mutating the process
-        environment.
+        An explicit mapping replaces the process environment for this lookup.
+        Project and job type fall back to ``qcmlforge`` and ``train``.
+        Generated tags follow user tags, retaining only the first occurrence.
         """
 
         env = os.environ if environment is None else environment
@@ -99,7 +104,9 @@ class WandbConfig:
 
 @dataclass(frozen=True)
 class RunContext:
-    """Serializable facts describing the training process that owns a run."""
+    """Describe one training invocation, including model family, ranks, data sizes and
+    checkpoint paths.
+    """
 
     harness_class: str
     model_class: str
@@ -123,6 +130,9 @@ class RunContext:
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Validate class names, model family, positive world size and JSON
+        compatibility.
+        """
         if not self.harness_class or not self.model_class:
             raise ValueError("RunContext class names must not be empty")
         if self.model_family not in {"atomic", "pairwise", "parameter"}:
@@ -133,13 +143,18 @@ class RunContext:
 
     @property
     def generated_tags(self) -> tuple[str, ...]:
+        """Return model family, harness class, world-size tag and, if supplied, the
+        variant.
+        """
         tags = [self.model_family, self.harness_class, f"world-size-{self.world_size}"]
         if self.variant:
             tags.append(self.variant)
         return tuple(tags)
 
     def to_config(self) -> dict[str, Any]:
-        """Convert context to the stable, flat W&B configuration namespace."""
+        """Flatten run fields, using checkpoint basenames and omitting None values after
+        merging versions and extra fields.
+        """
 
         output_name = Path(self.output_path).name if self.output_path else None
         warm_start = Path(self.warm_start_path).name if self.warm_start_path else None
@@ -169,31 +184,49 @@ class RunContext:
 
 
 class TrackerBackend(str, Enum):
-    """Pickle-safe backend selector used by production and spawned tests."""
+    """Select the W&B SDK or local JSONL events with a value that can be sent to spawned
+    workers.
+    """
 
     WANDB = "wandb"
     FILE_EVENT = "file-event"
 
 
 class TrainingTracker(Protocol):
-    """Minimal tracker contract consumed by training harnesses."""
+    """Interface for run configuration, scalar history, checkpoint publication and
+    exception-safe shutdown.
+    """
 
     @property
-    def staging_directory(self) -> Path: ...
+    def staging_directory(self) -> Path:
+        """Directory where an active artifact backend can stage checkpoints."""
+        ...
 
     @property
-    def started(self) -> bool: ...
+    def started(self) -> bool:
+        """Whether the tracker has an active run."""
+        ...
 
     @property
-    def artifacts_enabled(self) -> bool: ...
+    def artifacts_enabled(self) -> bool:
+        """Whether the harness should prepare checkpoint artifacts."""
+        ...
 
-    def start(self, *, config: Mapping[str, Any]) -> None: ...
+    def start(self, *, config: Mapping[str, Any]) -> None:
+        """Open the run with configuration supplied by the training harness."""
+        ...
 
-    def update_config(self, values: Mapping[str, Any]) -> None: ...
+    def update_config(self, values: Mapping[str, Any]) -> None:
+        """Record configuration discovered after the run started."""
+        ...
 
-    def define_metrics(self, metric_names: Sequence[str]) -> None: ...
+    def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Declare the metric names that subsequent epoch logs will use."""
+        ...
 
-    def log(self, metrics: Mapping[str, Scalar]) -> None: ...
+    def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Record one mapping of metric names to scalar measurements."""
+        ...
 
     def log_checkpoint(
         self,
@@ -201,29 +234,45 @@ class TrainingTracker(Protocol):
         *,
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
-    ) -> str: ...
+    ) -> str:
+        """Associate aliases and metadata with a checkpoint and return its reference."""
+        ...
 
-    def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None: ...
+    def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Publish run-level values separately from the metric history."""
+        ...
 
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
-    ) -> None: ...
+    ) -> None:
+        """Update the summary without masking an exception already in flight."""
+        ...
 
-    def finish(self, *, exit_code: int = 0) -> None: ...
+    def finish(self, *, exit_code: int = 0) -> None:
+        """End the run with a process-style exit code, zero for success."""
+        ...
 
-    def finish_safely(self, *, exit_code: int = 0) -> None: ...
+    def finish_safely(self, *, exit_code: int = 0) -> None:
+        """End the run without replacing an active training exception."""
+        ...
 
 
 class _TrackerState(str, Enum):
+    """Distinguish an unused tracker from an active or permanently finished run."""
     NEW = "new"
     STARTED = "started"
     FINISHED = "finished"
 
 
 class _BaseTrainingTracker:
-    """State management and exception-safe operations shared by real trackers."""
+    """Share run state, artifact staging and error-preserving cleanup across W&B and
+    JSONL backends.
+    """
 
     def __init__(self, wandb_config: WandbConfig, run_context: RunContext) -> None:
+        """Resolve generated tags and derive a default name from the harness and
+        checkpoint stem.
+        """
         resolved_config = wandb_config.resolved(run_context.generated_tags)
         if resolved_config.name is None:
             output_stem = (
@@ -242,25 +291,32 @@ class _BaseTrainingTracker:
 
     @property
     def started(self) -> bool:
+        """True between a successful start and completion of the run."""
         return self._state == _TrackerState.STARTED
 
     @property
     def artifacts_enabled(self) -> bool:
+        """Enable checkpoint artifacts only while the run is active."""
         return self.started
 
     @property
     def staging_directory(self) -> Path:
+        """Return the checkpoint directory or raise RuntimeError outside a run."""
         if not self.started or self._staging_directory is None:
             raise RuntimeError("Tracker staging directory is unavailable before start")
         return self._staging_directory
 
     def _require_started(self) -> None:
+        """Raise RuntimeError before the run starts or after it finishes."""
         if not self.started:
             raise RuntimeError("Training tracker has not been started")
 
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
     ) -> None:
+        """Propagate summary errors unless handling another exception; then report them
+        on stderr.
+        """
         active_exception = sys.exc_info()[0] is not None
         try:
             self.set_summary(values)
@@ -274,6 +330,9 @@ class _BaseTrainingTracker:
             raise
 
     def finish_safely(self, *, exit_code: int = 0) -> None:
+        """Propagate finish errors unless handling another exception; then report them
+        on stderr.
+        """
         active_exception = sys.exc_info()[0] is not None
         try:
             self.finish(exit_code=exit_code)
@@ -288,30 +347,39 @@ class _BaseTrainingTracker:
 
 
 class NullTrainingTracker:
-    """Dependency-free no-op tracker used when tracking is disabled/nonprimary."""
+    """Discard run events on nonprimary ranks or when tracking is disabled, without
+    allocating a staging directory.
+    """
 
     @property
     def staging_directory(self) -> Path:
+        """Raise RuntimeError because no staging directory is allocated."""
         raise RuntimeError("Artifacts are disabled for the null tracker")
 
     @property
     def started(self) -> bool:
+        """Always False, even after a call to ``start``."""
         return False
 
     @property
     def artifacts_enabled(self) -> bool:
+        """Always False; nonprimary workers need not stage artifacts."""
         return False
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Accept the configuration without opening a run or importing W&B."""
         return None
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Discard configuration updates without validating serialization."""
         return None
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Accept metric names without registering them."""
         return None
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Discard the measurements without recording an epoch."""
         return None
 
     def log_checkpoint(
@@ -321,25 +389,30 @@ class NullTrainingTracker:
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Return an empty reference without checking or copying the file."""
         return ""
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Discard run-level values without storing state."""
         return None
 
     def set_summary_safely(
         self, values: Mapping[str, Scalar | str | bool]
     ) -> None:
+        """Ignore summary updates, including during failure handling."""
         return None
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Ignore the exit code; there is no run to close."""
         return None
 
     def finish_safely(self, *, exit_code: int = 0) -> None:
+        """Leave exception handling to the caller without invoking a backend."""
         return None
 
 
 class WandbTrainingTracker(_BaseTrainingTracker):
-    """W&B-backed tracker with a lazy SDK import."""
+    """Open a W&B run on demand and stage model artifacts inside its run directory."""
 
     def __init__(
         self,
@@ -347,12 +420,20 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         run_context: RunContext,
         module_loader: Callable[[str], Any] = importlib.import_module,
     ) -> None:
+        """Retain the SDK loader without importing W&B or opening a run."""
         super().__init__(wandb_config, run_context)
         self._module_loader = module_loader
         self._wandb: Any = None
         self._run: Any = None
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Initialize one W&B run and create its checkpoint staging directory.
+
+        Explicit ``config`` overrides context fields, which override the
+        configured run defaults. The merged mapping must be JSON serializable.
+        The SDK is imported here; missing W&B raises ImportError. Starting
+        an active or finished tracker raises RuntimeError.
+        """
         if self.started:
             raise RuntimeError("Training tracker is already started")
         if self._state == _TrackerState.FINISHED:
@@ -395,11 +476,15 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         self._staging_directory.mkdir(parents=True, exist_ok=True)
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Merge JSON-serializable values into the active run, allowing overwrites."""
         self._require_started()
         _ensure_json_serializable(values)
         self._run.config.update(dict(values), allow_val_change=True)
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Use epoch as the step and track minima for ``val/loss_sum`` and
+        ``val/mae/total``.
+        """
         self._require_started()
         self._run.define_metric("epoch")
         for name in metric_names:
@@ -409,6 +494,7 @@ class WandbTrainingTracker(_BaseTrainingTracker):
             self._run.define_metric(name, **kwargs)
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Validate scalar metric values and submit one log entry to the active run."""
         self._require_started()
         self._run.log(_validated_metrics(metrics))
 
@@ -419,6 +505,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Log an existing checkpoint as a W&B model artifact.
+
+        The file keeps its basename. Aliases are deduplicated and metadata
+        must be JSON serializable. Online runs wait for the committed name;
+        offline runs return the artifact name and last alias joined by a colon.
+        Missing files raise FileNotFoundError.
+        """
         self._require_started()
         checkpoint_path = Path(path)
         if not checkpoint_path.is_file():
@@ -442,11 +535,13 @@ class WandbTrainingTracker(_BaseTrainingTracker):
         )
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Merge JSON-serializable run statistics into the W&B summary."""
         self._require_started()
         _ensure_json_serializable(values)
         self._run.summary.update(dict(values))
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Close an active run once, marking it finished even if the SDK raises."""
         if self._state != _TrackerState.STARTED:
             return
         try:
@@ -456,7 +551,9 @@ class WandbTrainingTracker(_BaseTrainingTracker):
 
 
 class FileEventTrainingTracker(_BaseTrainingTracker):
-    """Process-safe JSONL tracker used by unit and spawned integration tests."""
+    """Capture training lifecycle events in a separate JSONL file for each run,
+    including spawned workers.
+    """
 
     def __init__(
         self,
@@ -464,6 +561,9 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         run_context: RunContext,
         event_directory: str,
     ) -> None:
+        """Require a nonempty event directory path, deferring directory creation until
+        start.
+        """
         super().__init__(wandb_config, run_context)
         if not event_directory:
             raise ValueError("File-event tracking requires event_directory")
@@ -473,17 +573,26 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
 
     @property
     def event_file(self) -> Path:
+        """Return the JSONL path or raise RuntimeError before the first start."""
         if self._event_file is None:
             raise RuntimeError("File-event tracker has not been started")
         return self._event_file
 
     def _write_event(self, event: str, **payload: Any) -> None:
+        """Append a sorted JSON object containing the event name, current PID and
+        payload.
+        """
         record = {"event": event, "pid": os.getpid(), **payload}
         _ensure_json_serializable(record)
         with self.event_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     def start(self, *, config: Mapping[str, Any]) -> None:
+        """Create a per-run event file and staging directory using the PID and a UUID.
+
+        Explicit config overrides context values and configured defaults.
+        Starting the same tracker twice raises RuntimeError.
+        """
         if self.started:
             raise RuntimeError("Training tracker is already started")
         if self._state == _TrackerState.FINISHED:
@@ -510,17 +619,20 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         )
 
     def update_config(self, values: Mapping[str, Any]) -> None:
+        """Append a config event containing the changed fields, not a merged snapshot."""
         self._require_started()
         _ensure_json_serializable(values)
         self._write_event("config", values=dict(values))
 
     def define_metrics(self, metric_names: Sequence[str]) -> None:
+        """Record metric names; raise ValueError for nonstrings or empty names."""
         self._require_started()
         if not all(isinstance(name, str) and name for name in metric_names):
             raise ValueError("Metric names must be non-empty strings")
         self._write_event("define_metrics", names=list(metric_names))
 
     def log(self, metrics: Mapping[str, Scalar]) -> None:
+        """Write a single JSONL event containing the validated metric mapping."""
         self._require_started()
         self._write_event("log", metrics=_validated_metrics(metrics))
 
@@ -531,6 +643,10 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         aliases: Sequence[str],
         metadata: Mapping[str, Any],
     ) -> str:
+        """Record a checkpoint path and return a reference ending in the last alias.
+
+        No checkpoint bytes are copied. A missing file raises FileNotFoundError.
+        """
         self._require_started()
         checkpoint_path = Path(path)
         if not checkpoint_path.is_file():
@@ -548,11 +664,13 @@ class FileEventTrainingTracker(_BaseTrainingTracker):
         return reference
 
     def set_summary(self, values: Mapping[str, Scalar | str | bool]) -> None:
+        """Append summary values as an event rather than rewriting prior records."""
         self._require_started()
         _ensure_json_serializable(values)
         self._write_event("summary", values=dict(values))
 
     def finish(self, *, exit_code: int = 0) -> None:
+        """Append the exit code once for an active file-backed run."""
         if self._state != _TrackerState.STARTED:
             return
         try:
@@ -570,7 +688,12 @@ def create_training_tracker(
     event_directory: str | None = None,
     module_loader: Callable[[str], Any] = importlib.import_module,
 ) -> TrainingTracker:
-    """Create a rank-safe tracker without importing the optional W&B SDK."""
+    """Select a backend without starting a run.
+
+    Nonprimary processes and disabled runs receive a null tracker before
+    backend validation. Otherwise an unknown backend or a file-event
+    backend without an event directory raises ValueError.
+    """
 
     config = wandb_config or WandbConfig()
     if not is_primary or config.mode == "disabled":
@@ -604,7 +727,13 @@ def harness_tracking(
     local_rank: int | None = 0,
     variant: str = "single-process",
 ) -> Generator[TrainingTracker, None, None]:
-    """Own a complete rank-aware tracker lifecycle for a model harness."""
+    """Yield the active tracker for a training call and restore the previous one on exit.
+
+    Successful tracked runs publish selected checkpoints and summary
+    values. On failure, record the error type and a truncated message,
+    then propagate the original exception. Disabled trackers skip
+    artifact publication.
+    """
 
     model = getattr(harness, "model", None)
     context = RunContext(
@@ -731,7 +860,9 @@ def run_tracked_single_process(
     backend: TrackerBackend = TrackerBackend.WANDB,
     event_directory: str | None = None,
 ) -> Any:
-    """Execute a single-process training callable inside a tracker lifecycle."""
+    """Run a zero-argument training callable inside the harness tracking context and
+    return its result.
+    """
 
     with harness_tracking(
         harness,
@@ -758,7 +889,9 @@ def configure_distributed_tracking(
     event_directory: str | None = None,
     local_rank: int | None = None,
 ) -> None:
-    """Attach only pickle-safe tracking descriptors before a DDP launch."""
+    """Store a serializable backend and training descriptor on the harness before
+    spawning workers.
+    """
 
     descriptor = {
         "wandb_config": wandb_config,
@@ -779,7 +912,12 @@ def configure_distributed_tracking(
 
 
 def tracked_ddp_worker(rank: int, ddp_callable: Callable[..., Any], *args: Any) -> Any:
-    """Run one internal-spawn DDP rank with global-rank-zero tracking ownership."""
+    """Call a bound training method with the supplied rank and worker arguments.
+
+    Without a tracking descriptor, invoke the method directly. Otherwise
+    bind its signature to recover the datasets, world size and batch
+    size, defaulting the local rank to the worker rank.
+    """
 
     if os.getenv("QCMLFORGE_DETERMINISTIC", "").strip().lower() in {
         "1",
@@ -838,7 +976,9 @@ def run_tracked_distributed(
     event_directory: str | None = None,
     variant: str = "external-ddp",
 ) -> Any:
-    """Execute one DDP rank and independently clean up tracker and process group."""
+    """Return the rank's training result and tear down any initialized process group
+    even if training fails.
+    """
 
     try:
         with harness_tracking(
@@ -878,7 +1018,9 @@ def run_tracked_distributed(
 
 
 def current_harness_tracker(harness: Any) -> TrainingTracker:
-    """Return the active tracker, or a no-op tracker for direct loop calls."""
+    """Return the installed tracker, or a null tracker if the harness has no tracking
+    attribute.
+    """
 
     return getattr(harness, "_training_tracker", NullTrainingTracker())
 
@@ -904,13 +1046,11 @@ def track_pretraining_from_locals(
     metric_labels: Sequence[str] | None = None,
     exclude: Sequence[str] = (),
 ) -> None:
-    """Log an existing pre-training evaluation as epoch 0.
+    """Record the initial validation boundary as the best score at epoch zero.
 
-    ``values`` is the calling loop's ``locals()``; the conventional ``*_MAE_t`` /
-    ``*_MAE_v`` names in :data:`_LOCAL_METRIC_VARIABLES` are picked up from it.
-    The pre-training model is staged as the provisional best checkpoint because
-    it is the only candidate that exists yet; the first epoch that the harness
-    marks as an improvement replaces it.
+    Pass the training loop's local values, not the harness attributes.
+    Vector errors require an ordered label per component. ``exclude``
+    omits named metrics that are unavailable for the chosen model.
     """
 
     _track_evaluation_boundary(
@@ -930,12 +1070,11 @@ def track_epoch_from_locals(
     metric_labels: Sequence[str] | None = None,
     exclude: Sequence[str] = (),
 ) -> None:
-    """Log one completed epoch from the calling loop's ``locals()``.
+    """Log one completed epoch using the loop's zero-based ``epoch`` plus one.
 
-    ``epoch`` is read as the loop's zero-based counter and reported as
-    ``epoch + 1``.  Whether the epoch is a new best is taken from the harness'
-    own ``star_marker``/``test_lowered`` decision rather than recomputed, so the
-    staged artifact always matches the checkpoint the harness itself kept.
+    ``star_marker`` takes precedence over ``test_lowered``. Only True or
+    the string ``'*'`` marks a new best checkpoint. As for pretraining,
+    provide component labels when reporting vector metrics.
     """
 
     marker = values.get("star_marker", values.get("test_lowered", False))
@@ -950,13 +1089,10 @@ def track_epoch_from_locals(
 
 
 def stage_final_weights(harness: Any) -> None:
-    """Stage the final-epoch checkpoint before a loop restores its best weights.
+    """Capture the last trained weights before restoring the best validation model.
 
-    Several harness loops assign ``self.model = best_model`` before returning.
-    Without this call ``harness_tracking`` would serialize those restored best
-    weights and publish them under the ``final``/``latest`` aliases. Staging is
-    skipped when the last epoch was also the best one, since the staged best
-    checkpoint already holds the final weights.
+    No separate file is staged outside a tracked run or if the final
+    epoch was also the best. The active tracking state holds the saved path.
     """
 
     state = getattr(harness, "_training_tracking_state", None)
@@ -983,7 +1119,9 @@ def _track_evaluation_boundary(
     metric_labels: Sequence[str] | None,
     exclude: Sequence[str],
 ) -> None:
-    """Record one train/validation evaluation boundary for an active run."""
+    """Refresh model configuration once, enforce stable metric names and stage the
+    weights when validation improves.
+    """
 
     state = getattr(harness, "_training_tracking_state", None)
     if state is None:
@@ -1039,12 +1177,11 @@ def _metrics_from_locals(
     metric_labels: Sequence[str] | None = None,
     exclude: Sequence[str] = (),
 ) -> tuple[list[str], list[Any], list[Any]]:
-    """Collect conventional ``*_MAE_t``/``*_MAE_v`` locals into aligned lists.
+    """Collect paired training and validation MAE locals in matching order.
 
-    ``metric_labels`` renames the collected components, and is required when a
-    harness' MAE local holds one value per predicted component rather than a
-    single scalar.  ``exclude`` drops conventional names a model does not
-    actually predict (for example dispersion under ``no_disp_nn``).
+    Exclude unavailable metrics by name. Vector values require component
+    labels matching their width. Return three lists: names, training
+    values and validation values.
     """
 
     names: list[str] = []
@@ -1084,6 +1221,7 @@ def _metrics_from_locals(
 
 
 def _value_width(value: Any) -> int:
+    """Count tensor elements or sequence entries, treating a scalar as one value."""
     if hasattr(value, "numel"):
         return int(value.numel())
     if isinstance(value, (list, tuple)):
@@ -1104,7 +1242,12 @@ def log_epoch_metrics(
     epoch_seconds: Any | None = None,
     is_best: bool | None = None,
 ) -> None:
-    """Log one evaluation boundary with stable train/validation metric names."""
+    """Log one payload with parallel ``train/mae`` and ``val/mae`` series.
+
+    Names and both value sequences must have equal lengths or ValueError
+    is raised. Loss sums, learning rate, epoch time and the best-model
+    marker are included only when provided.
+    """
 
     if len(metric_names) != len(train_values) or len(metric_names) != len(
         validation_values
@@ -1139,7 +1282,9 @@ def log_epoch_metrics(
 def define_epoch_metrics(
     tracker: TrainingTracker, metric_names: Sequence[str]
 ) -> None:
-    """Define the exact common and model-specific epoch metric namespace."""
+    """Register paired train/validation loss and MAE names plus learning rate, duration
+    and best-checkpoint marker.
+    """
 
     names = ["train/loss_sum", "val/loss_sum"]
     for name in metric_names:
@@ -1157,12 +1302,17 @@ def define_epoch_metrics(
 def _resolved_training_config(
     harness: Any, initial_config: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Add stable effective model facts without serializing model objects."""
+    """Combine the initial settings with available parameter counts and JSON-compatible
+    model configuration fields.
+    """
 
     model = getattr(harness, "model", None)
     parameters = list(model.parameters()) if model is not None else []
 
     def count_parameters(*, trainable_only: bool) -> int | None:
+        """Count elements, optionally only trainable ones, returning None for
+        uninitialized lazy parameters.
+        """
         total = 0
         try:
             for parameter in parameters:
@@ -1193,6 +1343,7 @@ def _resolved_training_config(
 
 
 def _is_json_serializable(value: Any) -> bool:
+    """Test the standard JSON encoder, returning False on TypeError or ValueError."""
     try:
         json.dumps(value)
     except (TypeError, ValueError):
@@ -1201,7 +1352,9 @@ def _is_json_serializable(value: Any) -> bool:
 
 
 def _model_config_from_attributes(model: Any) -> dict[str, Any]:
-    """Build the same minimal architecture config used by legacy trainers."""
+    """Collect serializable architecture attributes, converting array-like settings to
+    lists when possible.
+    """
 
     attribute_names = (
         "n_message",
@@ -1233,7 +1386,9 @@ def _model_config_from_attributes(model: Any) -> dict[str, Any]:
 def _create_fallback_harness_checkpoint(
     harness: Any, *, metadata: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Create a loadable v2 checkpoint for legacy harnesses without a builder."""
+    """Package the unwrapped network and available submodels for a harness without its
+    own checkpoint builder.
+    """
 
     from . import model_io
 
@@ -1292,7 +1447,12 @@ def stage_harness_checkpoint(
     epoch: int,
     validation_loss: Any | None,
 ) -> Path | None:
-    """Serialize a harness checkpoint into tracker-managed staging storage."""
+    """Validate and save a best or final checkpoint in the run staging directory.
+
+    Returns the saved path, or None if artifacts are disabled. The
+    metadata captures the epoch and optional validation loss. Devices
+    recorded before checkpoint construction are restored even on error.
+    """
 
     if not tracker.artifacts_enabled:
         return None
@@ -1346,7 +1506,12 @@ def publish_harness_artifacts(
     best_epoch: int,
     best_validation_loss: Any | None,
 ) -> None:
-    """Publish staged best/final checkpoints and update the run summary."""
+    """Log best and final weights and record their references in the run summary.
+
+    Enabled runs require both paths or raise RuntimeError. Identical
+    paths produce one artifact with ``best``, ``final`` and ``latest``
+    aliases. Otherwise only the final model receives ``latest``.
+    """
 
     if not tracker.artifacts_enabled:
         return
@@ -1391,12 +1556,11 @@ def publish_harness_artifacts(
 
 
 def scalar_value(value: Any, *, metric_name: str) -> Scalar:
-    """Convert a Python/numpy/torch scalar to a built-in scalar.
+    """Convert a metric to a Python float, preserving booleans.
 
-    NaN and infinity are passed through rather than rejected.  W&B stores them
-    natively, and a diverged epoch must show up in the run instead of raising
-    out of a tracking call and terminating training that would otherwise carry
-    on (several harnesses handle NaN losses themselves).
+    Tensor-like inputs are detached before scalar extraction. Tensors
+    with more than one element or no elements raise ValueError. Nonnumeric
+    values raise TypeError. ``metric_name`` identifies the offending field.
     """
 
     if isinstance(value, bool):
@@ -1426,7 +1590,9 @@ def epoch_metric_payload(
     epoch_seconds: Any | None = None,
     is_best: bool | None = None,
 ) -> dict[str, Scalar]:
-    """Build common epoch, optimizer, timing, and checkpoint metrics."""
+    """Return the integer epoch and any supplied scalar learning rate, elapsed seconds
+    and best-checkpoint marker.
+    """
 
     payload: dict[str, Scalar] = {"epoch": int(epoch)}
     optional = {
@@ -1441,6 +1607,7 @@ def epoch_metric_payload(
 
 
 def _validated_metrics(metrics: Mapping[str, Any]) -> dict[str, Scalar]:
+    """Require nonempty string keys and convert each measurement with ``scalar_value``."""
     if not isinstance(metrics, Mapping):
         raise TypeError("Metrics must be a mapping")
     result: dict[str, Scalar] = {}
@@ -1452,6 +1619,9 @@ def _validated_metrics(metrics: Mapping[str, Any]) -> dict[str, Scalar]:
 
 
 def _validated_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
+    """Deduplicate artifact aliases in order, rejecting empty sequences or invalid
+    names.
+    """
     if not aliases:
         raise ValueError("At least one artifact alias is required")
     clean = tuple(dict.fromkeys(aliases))
@@ -1461,6 +1631,7 @@ def _validated_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
 
 
 def _ensure_json_serializable(value: Any) -> Any:
+    """Return the original value or raise TypeError if JSON encoding fails."""
     try:
         json.dumps(value)
     except (TypeError, ValueError) as exc:

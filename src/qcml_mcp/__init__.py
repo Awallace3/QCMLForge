@@ -1,4 +1,4 @@
-"""QCMLForge MCP server and timing utilities."""
+"""Expose QCMLForge prediction and timing tools through a FastMCP server."""
 
 from . import timings
 

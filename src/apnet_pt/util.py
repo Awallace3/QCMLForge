@@ -1,6 +1,4 @@
-"""
-General utility functions for pre-processing molecules
-"""
+"""Convert QCElemental geometries, read AP-Net training tables and sum graph messages."""
 
 import numpy as np
 import pandas as pd
@@ -16,33 +14,26 @@ from torch_geometric.loader import DataLoader
 
 
 def scatter_sum_compile(src, index, dim_size, reduce="sum", dim=0):
-    """
-    Compile-friendly version of torch_geometric scatter for sum reduction.
-    
-    This function avoids graph breaks in torch.compile by using native PyTorch
-    operations instead of torch_geometric.utils.scatter which contains .item()
-    calls that cause dynamo graph breaks.
-    
+    """Sum rows into bins using native PyTorch operations.
+
     Parameters
     ----------
     src : torch.Tensor
-        Source tensor to scatter (any number of dimensions)
+        Values with shape ``(N, ...)``.
     index : torch.Tensor
-        Index tensor indicating where to scatter each element (1D)
+        Long vector of N destination indices in ``[0, dim_size)``.
     dim_size : int
-        Size of the output dimension 0
-    reduce : str
-        Reduction operation, must be "sum" or "add"
-    
+        Number of bins, including empty ones.
+    reduce : str, optional
+        Ignored. The operation is always addition.
+    dim : int, optional
+        Only zero is supported; other dimensions raise ValueError.
+
     Returns
     -------
     torch.Tensor
-        Scattered tensor with shape (dim_size, *src.shape[1:])
-    
-    Notes
-    -----
-    This function only supports reduce="sum" and reduce="add" which are equivalent.
-    For other reduction types, use torch_geometric.utils.scatter.
+        Shape ``(dim_size, ...)``. Unused bins contain zeros. A compiled
+        single-bin reduction uses ``src.sum`` rather than a scatter.
     """
     # if reduce not in ["sum", "add"]:
     #     raise ValueError(f"Only 'sum' and 'add' reductions supported, got '{reduce}'")
@@ -72,7 +63,17 @@ def scatter_sum_compile(src, index, dim_size, reduce="sum", dim=0):
 
 
 def qcel_to_dimerdata(dimer):
-    """proper qcel mol to ML-ready numpy arrays"""
+    """Split a QCElemental molecule into two sets of atomic inputs.
+
+    Returns
+    -------
+    tuple or None
+        ``(RA, RB, ZA, ZB, aQA, aQB)`` in fragment order. For a fragment
+        of n atoms, R is an ``(n, 3)`` array in ångströms, Z an integer
+        vector of atomic numbers and aQ the fragment charge divided by n.
+        Returns None for a fragment count other than two or a symbol that
+        cannot be mapped to an atomic number.
+    """
 
     # this better be a dimer (not a monomer, trimer, etc.)
     if len(dimer.fragments) != 2:
@@ -101,7 +102,12 @@ def qcel_to_dimerdata(dimer):
 
 
 def qcel_to_monomerdata(monomer):
-    """proper qcel mol to ML-ready numpy arrays"""
+    """Return coordinates in ångströms, atomic numbers and mean charge.
+
+    For n atoms the first two arrays have shapes ``(n, 3)`` and ``(n,)``.
+    Unlike :func:`qcel_to_dimerdata`, this raises AssertionError for the
+    wrong fragment count and KeyError for an unsupported element.
+    """
 
     # this better be a monomer
     if len(monomer.fragments) != 1:
@@ -121,23 +127,29 @@ def qcel_to_monomerdata(monomer):
 
 
 def dimerdata_to_qcel(RA, RB, ZA, ZB, aQA, aQB):
-    """
-    Convert ML-ready dimer arrays into a qcel Molecule representing the two fragments.
-    
-    Parameters:
-        RA (np.ndarray): Coordinates for fragment A with shape (nA, 3) in angstroms.
-        RB (np.ndarray): Coordinates for fragment B with shape (nB, 3) in angstroms.
-        ZA (Sequence[int]): Atomic numbers for fragment A (length nA).
-        ZB (Sequence[int]): Atomic numbers for fragment B (length nB).
-        aQA (float|int|np.integer): Per-atom charge for fragment A, or an integer total charge for fragment A.
-        aQB (float|int|np.integer): Per-atom charge for fragment B, or an integer total charge for fragment B.
-    
-    Returns:
-        qcel.models.Molecule: A qcel Molecule composed of fragment A and fragment B.
-    
-    Notes:
-        - If `aQA`/`aQB` is an integer type, it is treated as the fragment total charge; otherwise it is interpreted as a per-atom charge and multiplied by the fragment atom count and rounded to produce the total fragment charge (with an assertion that the rounded value matches within 1e-6).
-        - The returned molecule string includes "no_com", "no_reorient", and units set to angstrom.
+    """Construct a QCElemental dimer without translation or reorientation.
+
+    Parameters
+    ----------
+    RA, RB : numpy.ndarray
+        Coordinates in ångströms, one row of three values per atom.
+    ZA, ZB : sequence of int
+        Atomic numbers in coordinate order.
+    aQA, aQB : int or float
+        The type of **aQA** selects the convention for both fragments.
+        For a Python or NumPy integer, supply two total charges. Otherwise
+        supply two mean charges per atom.
+
+    Returns
+    -------
+    qcelemental.models.Molecule
+        Two singlet fragments, A followed by B. Geometry is stored in bohr.
+
+    Raises
+    ------
+    AssertionError
+        If either mean charge times its atom count differs from the
+        nearest integer by at least ``1e-6``.
     """
 
     nA = RA.shape[0]
@@ -170,7 +182,13 @@ def dimerdata_to_qcel(RA, RB, ZA, ZB, aQA, aQB):
 
 
 def monomerdata_to_qcel(R, Z, aQ, multiplicity=1):
-    """ML-ready numpy arrays to qcel mol"""
+    """Build a monomer from ångström coordinates and atomic numbers.
+
+    Supply ``R`` of shape ``(n, 3)`` and ``Z`` of length n. The charge
+    ``aQ`` is always per atom, even for integer inputs. The product
+    ``n * aQ`` must be within ``1e-6`` of an integer. The returned
+    QCElemental molecule preserves the input frame and defaults to a singlet.
+    """
 
     n = R.shape[0]
 
@@ -188,23 +206,22 @@ def monomerdata_to_qcel(R, Z, aQ, multiplicity=1):
 
 
 def load_bms_dimer(file):
-    """Load a single dimer from the BMS-xyz format
-
-    This function expects an xyz file in the format used with the 1.66M dimer dataset.
-    The first line contains the number of atoms.
-    The second line contains a comma-separated list of values such as the dimer name, dimer and monomer charges, SAPT labels (at various levels of theory), and number of atoms in the first monomer.
-    The next `natom` lines each contain an atomic symbol follwed by the x, y, and z cooordinates of the atom (Angstrom)
-
-    Parameters
-    ----------
-    file : str
-        The name of a file containing the xyz
+    """Read a BMS XYZ file with a comma-separated energy header.
 
     Returns
     -------
-    dimer : :class:`~qcelemental.models.Molecule`
-    labels : :class:`~numpy.ndarray`
-        The SAPT0/aug-cc-pV(D+d)Z interaction energy labels: [total, electrostatics, exchange, induction, and dispersion].
+    dimer : qcelemental.models.Molecule
+        Two singlet fragments from the final geometry lines in ångströms.
+    labels : numpy.ndarray
+        Five float64 values from header fields 14 through 18 (zero-based):
+        total, electrostatics, exchange, induction and dispersion, without
+        unit conversion.
+
+    Raises
+    ------
+    AssertionError
+        If fragment charges do not sum to the total or the component sum
+        differs from the total energy by at least ``1e-6``.
     """
 
     lines = open(file, "r").readlines()
@@ -237,12 +254,11 @@ def load_bms_dimer(file):
 
 
 def _monomer_atom_indices(indices, offset: int, natom: int) -> list[int]:
-    """Convert 1-based dimer atom numbers to 0-based atoms of one monomer.
+    """Map one-based dimer indices to a list of zero-based monomer positions.
 
-    The monomer's atoms are ``offset + 1`` to ``offset + natom``. The All/All
-    rows of ``90K_fsaptpbe0-d4_fsapt_*.pkl`` start monomer B one too low and
-    list all of it plus the last atom of A. Exactly that list is read as the
-    whole monomer; any other atom outside the monomer is an error.
+    For historical All/All fragment rows, accept the entire monomer
+    preceded by the immediately previous atom and discard that one extra
+    index. Empty selections and other out-of-bounds indices raise ValueError.
     """
     atoms = np.asarray(indices, dtype=np.int64) - offset - 1
     if len(atoms) == natom + 1 and np.array_equal(atoms, np.arange(-1, natom)):
@@ -265,46 +281,48 @@ def load_dimer_dataset(
     return_fragment_indices=False,
     random_seed_shuffle=None,
 ):
-    """
-    Load a dataset of molecular dimers from a pandas DataFrame file in AP‑Net format and return selected representations and labels.
-    
-    This function reads a DataFrame pickle, filters rows missing specified SAPT columns (if provided), optionally shuffles and truncates the dataset, validates element types, and extracts per-dimer data either from explicit columns or from a `qcel_molecule` column when present. Depending on the boolean flags it returns qcel Molecule dimers, qcel monomers, fragment index mappings suitable for monomer contexts, or raw per-fragment arrays, along with optional SAPT labels.
-    
-    Parameters:
-        file (str): Path to a pickle file containing the pandas DataFrame.
-        max_size (int or None): If set, limit the returned dataset to at most this many rows.
-        columns (list of str): SAPT label column names to require and return. Rows with NaN in any of these columns are dropped; if these columns are absent or unreadable, returned labels will be None.
-        return_qcel_mols (bool): If True, return a list of qcelemental Molecule objects representing each dimer.
-        return_qcel_mons (bool): If True, return two lists (monomer A list, monomer B list) of qcelemental Molecule objects for each row.
-        return_fragment_indices (bool): If True, return fragment index lists converted to 0-based monomer indexing (see Returns). Mutually exclusive with return_qcel_mons.
-        random_seed_shuffle (int or None): If set, shuffle the DataFrame deterministically using this seed before further processing.
-    
-    Returns:
-        Depending on the flags:
-        - If return_qcel_mons is True:
-            (monAs, monBs, labels)
-            monAs, monBs: lists of qcelemental.models.Molecule for monomer A and monomer B respectively.
-            labels: numpy.ndarray of SAPT columns or None if labels are not available.
-        - Else if return_qcel_mols is True:
-            (dimers, labels)
-            dimers: list of qcelemental.models.Molecule representing each dimer.
-            labels: numpy.ndarray of SAPT columns or None.
-        - Else if return_fragment_indices is True:
-            (RA, RB, ZA, ZB, TQA, TQB, labels, frag1_indices, frag2_indices)
-            RA, RB: lists of per-atom coordinate arrays (Angstrom) for monomer A and B.
-            ZA, ZB: lists of int arrays of atomic numbers for monomer A and B.
-            TQA, TQB: lists of total fragment charges (int or float) for A and B.
-            labels: numpy.ndarray of SAPT columns or None.
-            frag1_indices: list of lists of 0-based atom indices into monomer A corresponding to original dimer Frag1_indices.
-            frag2_indices: list of lists of 0-based atom indices into monomer B corresponding to original dimer Frag2_indices (converted from dimer 1-based indexing by subtracting monomer A size and 1).
-        - Otherwise (default fallback):
-            (RA, RB, ZA, ZB, TQA, TQB, labels)
-            As above but without fragment index lists.
-    
-    Notes:
-        - The DataFrame must contain ZA, ZB, RA, RB, TQA, and TQB columns (or a valid qcel_molecule column). ZA/ZB should be iterable of atomic numbers; RA/RB should be per-atom coordinate arrays in Angstrom.
-        - Rows containing elements not present in the module's allowed element set are removed.
-        - return_qcel_mons and return_fragment_indices cannot both be True.
+    """Read dimers and aligned energy labels from a trusted pandas pickle.
+
+    Parameters
+    ----------
+    file : path-like
+        Table with ``qcel_molecule`` or the six columns ``RA``, ``RB``,
+        ``ZA``, ``ZB``, ``TQA``, ``TQB``. Molecules take precedence.
+    max_size : int or None, optional
+        Maximum rows after filtering missing labels and unsupported elements.
+    columns : list of str, optional
+        Required labels in output order. Defaults to total, electrostatics,
+        exchange, induction and dispersion with the ``_aug`` suffix.
+        Pass an empty list for zero label columns.
+    return_qcel_mols : bool, optional
+        Reconstruct dimers (default True) rather than return arrays.
+    return_qcel_mons : bool, optional
+        Return separate monomer lists instead, overriding ``return_qcel_mols``.
+    return_fragment_indices : bool, optional
+        In array mode, convert one-based ``Frag1_indices`` and
+        ``Frag2_indices`` to zero-based indices local to A and B.
+        Incompatible with ``return_qcel_mons``.
+    random_seed_shuffle : int or None, optional
+        Shuffle before truncation with this pandas random state.
+
+    Returns
+    -------
+    tuple
+        ``(dimers, labels)`` by default or ``(monAs, monBs, labels)``
+        for monomers. Array mode returns ``(RA, RB, ZA, ZB, TQA, TQB,
+        labels)`` and optionally appends the two lists of fragment indices.
+        R holds per-fragment ``(n, 3)`` coordinates in ångströms, Z holds
+        atomic numbers and TQ holds **total** charges. The molecule path
+        uses float32 coordinates and int64 numbers. Labels retain table
+        units and have one row per retained dimer.
+
+    Raises
+    ------
+    KeyError
+        If a requested label column is absent when filtering missing values.
+    ValueError
+        If a fragment selection is empty or outside its monomer, except
+        for the recognized legacy whole-monomer selection.
     """
 
     df = pd.read_pickle(file)
@@ -337,6 +355,9 @@ def load_dimer_dataset(
 
         def extract_mol_data(mol):
             # Slicing is ~100x faster than get_fragment, which revalidates.
+            """Slice the first two fragments into float32 ångström arrays, int64 atomic
+            numbers and total fragment charges.
+            """
             geometry = np.asarray(mol.geometry, dtype=np.float32).reshape(-1, 3)
             geometry = geometry * np.float32(constants.au2ang)
             numbers = np.asarray(mol.atomic_numbers, dtype=np.int64)
@@ -402,33 +423,32 @@ def load_dimer_dataset(
 def load_atomic_module_graph_dataset(
     file, R_c=5.0, edge_function="Bessel", max_size=None
 ):
-    """Load multiple monomers from a :class:`~pandas.DataFrame`
-    R_c is the cutoff radius for the atomic module graph construction (in Angstrom)
-
-    Loads monomers from the :class:`~pandas.DataFrame` format associated with the original AP-Net publication.
-    Each row of the :class:`~pandas.DataFrame` corresponds to a molecular dimer.
-
-    The columns [`Z`, `R`, and `total_charge`] are required.
-    `Z` is atom types (:class:`~numpy.ndarray` of `int` with shape (`n`,)).
-    `R` is atomic positions in Angstrom (:class:`~numpy.ndarray` of `float` with shape (`n`,3)).
-    `total_charge` are monomer charges (int).
-
-    The columns [`cartesian_multipoles`, `volume_ratios`, and `valence_widths`] are optional.
-    `cartesian_multipoles` describes atom-centered charges, dipoles, and quadrupoles (:class:`~numpy.ndarray` of `float` with shape (`n`, 10). The ordering convention is [q, u_x, u_y, u_z, Q_xx, Q_xy, Q_xz, Q_yy, Q_yz, Q_zz], all in a.u.)
-    `volume_ratios` is the ratio of the volume of the atom-in-molecule to the free atom (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), unitless
-    `valence_widths` is the width describing the valence electron density (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), TODO: check units. a.u. ? inverse width?
+    """Build the legacy, independently shuffled graph and target loaders.
 
     Parameters
     ----------
-    file : str
-        The name of a file containing the :class:`~pandas.DataFrame`
+    file : path-like
+        Trusted pandas pickle with monomer columns ``R`` (ångströms),
+        ``Z``, ``total_charge`` and ``cartesian_multipoles``.
+    R_c : float, optional
+        Strict distance cutoff in ångströms, default 5.
+    edge_function : str, optional
+        Only ``"Bessel"`` is implemented.
+    max_size : int or None, optional
+        Read only the first rows if specified.
 
     Returns
     -------
-    pyg_monomers
+    tuple
+        Two PyG loaders with batch size 32. The first holds atomic numbers,
+        edge lists and dense radial features; the second holds multipoles.
+        Their shuffles are independent: do not zip them to align targets.
     """
 
     def distance_matrix(r):
+        """Return the square matrix of Euclidean distances in the input coordinate
+        units.
+        """
         v = np.sqrt(
             np.sum(np.square(r[:, np.newaxis, :] - r[np.newaxis, :, :]), axis=-1)
         )
@@ -437,6 +457,9 @@ def load_atomic_module_graph_dataset(
     if edge_function == "Bessel":
         # @jit(nopython=True, parallel=True)
         def vec_func(R_ij):
+            """Return a dense Bessel feature matrix and both orientations for every
+            ordered nonself pair below the cutoff.
+            """
             edge_feature_vector = np.zeros((len(R_ij), len(R_ij)), dtype=np.float64)
             edge_index = []
             for i in range(R_ij.shape[0]):
@@ -451,6 +474,9 @@ def load_atomic_module_graph_dataset(
             return edge_feature_vector, edge_index
 
         def edge_function_system(R, r_c):
+            """Print the distances and return edge indices before features, using the
+            enclosing cutoff rather than ``r_c``.
+            """
             edge_index = []
             dis_matrix = distance_matrix(R)
             print("dis_matrix:", dis_matrix)
@@ -460,6 +486,9 @@ def load_atomic_module_graph_dataset(
 
         def edge_function_R(Rs, Zs, r_c):
             # edge_indices = []
+            """Build one graph per geometry, retaining the dense feature matrix as
+            ``edge_attr``.
+            """
             edge_feature_vectors = []
             dataset = []
             for i in range(len(Rs)):
@@ -537,36 +566,34 @@ def load_monomer_dataset(
     hirshfeld_props=False,
     return_qcel_mons=False,
 ):
-    """Load multiple monomers from a :class:`~pandas.DataFrame`
-
-    Loads monomers from the :class:`~pandas.DataFrame` format associated with the original AP-Net publication.
-    Each row of the :class:`~pandas.DataFrame` corresponds to a molecular dimer.
-
-    The columns [`Z`, `R`, and `total_charge`] are required.
-    `Z` is atom types (:class:`~numpy.ndarray` of `int` with shape (`n`,)).
-    `R` is atomic positions in Angstrom (:class:`~numpy.ndarray` of `float` with shape (`n`,3)).
-    `total_charge` are monomer charges (int).
-
-    The columns [`cartesian_multipoles`, `volume_ratios`, `valence_widths`, and `molecular_multiplicity`] are optional.
-    `molecular_multiplicity` is the spin multiplicity (int), 1 when the column is absent.
-    `cartesian_multipoles` describes atom-centered charges, dipoles, and quadrupoles (:class:`~numpy.ndarray` of `float` with shape (`n`, 10). The ordering convention is [q, u_x, u_y, u_z, Q_xx, Q_xy, Q_xz, Q_yy, Q_yz, Q_zz], all in a.u.)
-    `volume_ratios` is the ratio of the volume of the atom-in-molecule to the free atom (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), unitless
-    `valence_widths` is the width describing the valence electron density (:class:`~numpy.ndarray` of `float` with shape (`n`, 1), TODO: check units. a.u. ? inverse width?
+    """Read monomers and aligned atomic properties from a trusted pickle.
 
     Parameters
     ----------
-    file : str
-        The name of a file containing the :class:`~pandas.DataFrame`
+    file : path-like
+        Pandas table with one row per molecule. ``molecular_multiplicity``
+        defaults to 1 if absent.
+    max_size : int or None, optional
+        Limit rows after Hirshfeld filtering and before molecule conversion.
+    R_label, Z_label, TQ_label : str, optional
+        Column names for ``(n, 3)`` ångström coordinates, atomic numbers
+        and total charge. Defaults are ``R``, ``Z`` and ``TQ``.
+    cartesian_multipoles_label : str or None, optional
+        Required column unless disabled with None. The usual atomic-unit
+        layout is charge, x/y/z dipoles, then xx/xy/xz/yy/yz/zz quadrupoles.
+    hirshfeld_props : bool, optional
+        Require ``volume ratios`` and ``valence widths``, drop rows with
+        missing values there and append both properties.
+    return_qcel_mons : bool, optional
+        Ignored. Molecules are always returned.
 
     Returns
     -------
-    monomers : list of :class:`~qcelemental.models.Molecule`
-    cartesian_multipoles : list of :class:`~numpy.ndarray` or None
-        None is returned if the `cartesian_multipoles` column is not present in the :class:`~pandas.DataFrame`
-    volume_ratios : list of :class:`~numpy.ndarray` or None
-        None is returned if the `volume_ratios` column is not present in the :class:`~pandas.DataFrame`
-    valence_widths : list of :class:`~numpy.ndarray` or None
-        None is returned if the `valence_widths` column is not present in the :class:`~pandas.DataFrame`
+    tuple
+        Lists of QCElemental monomers, multipole entries and total charges,
+        followed in Hirshfeld mode by two NumPy arrays in the order above.
+        The multipole list is empty if disabled. Failed molecule conversions
+        are reported and skipped; missing required columns raise KeyError.
     """
 
     df = pd.read_pickle(file)

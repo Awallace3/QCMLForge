@@ -1,5 +1,8 @@
-"""
-Functions for evaluating electrostatics between atom-centered multipoles
+"""Cartesian multipole conversions, pair electrostatics and induced dipoles.
+
+Compact atomic rows contain charge, three dipole components and the upper
+triangle of the quadrupole in xx, xy, xz, yy, yz, zz order. QCElemental
+geometry is in bohr; the graph interfaces use ångströms.
 """
 
 from importlib import resources
@@ -14,8 +17,11 @@ from apnet_pt.util import scatter_sum_compile
 
 
 def proc_molden(name):
-    """Get coordinates (a.u.) and atom types from a molden.
-    Accounts for ghost atoms"""
+    """Read the atom block before ``[GTO]`` and discard rows with a zero third field.
+
+    Returns float64 coordinates in file units and int64 atomic numbers.
+    An unrecognized element prints the filename and returns ``(0, 0)``.
+    """
 
     with open(name, "r") as fp:
         data = fp.read().split("[GTO]")[0].strip()
@@ -41,6 +47,9 @@ def proc_molden(name):
 
 
 def make_quad_np(flat_quad):
+    """Expand ``(n, 6)`` upper triangles to float64 symmetric traceless ``(n, 3, 3)``
+    arrays.
+    """
     natom = flat_quad.shape[0]
     full_quad = np.zeros((natom, 3, 3))
     full_quad[:, 0, 0] = flat_quad[:, 0]  # xx
@@ -63,6 +72,9 @@ def make_quad_np(flat_quad):
 
 
 def qpole_redundant(unique):
+    """Mirror six upper-triangle entries into a float64 matrix without removing the
+    trace.
+    """
     assert len(unique) == 6
     redundant = np.zeros((3, 3))
 
@@ -79,6 +91,9 @@ def qpole_redundant(unique):
 
 
 def ensure_traceless_qpole(qpole):
+    """Subtract one third of each trace from the diagonal of an ``(n, 3, 3)`` tensor out
+    of place.
+    """
     # get device of qpole
     qpole_mask = torch.tensor(
         [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
@@ -98,7 +113,7 @@ def enforce_charge_conservation(
     natom_per_mol: torch.Tensor,
     total_charge: torch.Tensor,
 ) -> torch.Tensor:
-    """Shift each molecule's charges uniformly so they sum to its total charge.
+    """Subtract the mean charge excess per atom separately for each molecule.
 
     Parameters
     ----------
@@ -138,16 +153,7 @@ def enforce_charge_conservation(
 
 
 def qpole_expand_and_traceless(qpole):
-    """
-    Convert a compact or redundant quadrupole representation into a full traceless 3x3 tensor.
-    
-    Parameters:
-        qpole: Array-like or tensor
-            Quadrupole provided in a compact (6-component) or redundant/full (3x3) form.
-    
-    Returns:
-        torch.Tensor: A (3, 3) traceless quadrupole tensor.
-    """
+    """Expand six NumPy-compatible entries to one traceless float64 PyTorch matrix."""
     qpole = torch.tensor(qpole_redundant(qpole))
     qpole = ensure_traceless_qpole(qpole)
     if qpole.shape != (3, 3):
@@ -156,6 +162,9 @@ def qpole_expand_and_traceless(qpole):
 
 
 def ensure_traceless_qpole_torch(qpole):
+    """Return nonempty compact quadrupole rows after trace removal via NumPy and
+    PyTorch.
+    """
     qpoles = []
     for i in range(qpole.shape[0]):
         qpoles.append(qpole_expand_and_traceless(qpole[i]).view(3, 3))
@@ -165,6 +174,11 @@ def ensure_traceless_qpole_torch(qpole):
 
 
 def compact_multipoles_to_charge_dipole_qpoles(multipoles):
+    """Split a nonempty ``(n, 10)`` array into charges, dipoles and quadrupoles.
+
+    The first two outputs are column slices of shape ``(n,)`` and ``(n, 3)``.
+    The last is a new float64 ``(n, 3, 3)`` array with the traces removed.
+    """
     charges = multipoles[:, 0]
     dipoles = multipoles[:, 1:4]
     qpoles = multipoles[:, 4:10]
@@ -177,6 +191,12 @@ def compact_multipoles_to_charge_dipole_qpoles(multipoles):
 
 
 def charge_dipole_qpoles_to_compact_multipoles(charges, dipoles, qpoles):
+    """Pack charges, dipoles and upper quadrupole triangles into float64 rows.
+
+    Input shapes are ``(n,)``, ``(n, 3)`` and ``(n, 3, 3)``. The final
+    six columns of the ``(n, 10)`` result are xx, xy, xz, yy, yz, zz.
+    Neither trace removal nor unit conversion is applied.
+    """
     multipoles = np.zeros((charges.shape[0], 10))
     multipoles[:, 0] = charges
     multipoles[:, 1:4] = dipoles
@@ -186,6 +206,7 @@ def charge_dipole_qpoles_to_compact_multipoles(charges, dipoles, qpoles):
 
 
 def T_cart_Z_MTP(RA, RB, alpha_j=None):
+    """Return Cartesian tensors of ranks zero to two with optional one-center damping."""
     lam_1, lam_3, lam_5 = (1.0, 1.0, 1.0)
 
     dR = RB - RA
@@ -202,6 +223,9 @@ def T_cart_Z_MTP(RA, RB, alpha_j=None):
 
 
 def T_cart(RA, RB, alpha_i=None, alpha_j=None):
+    """Return ranks zero through four for two sites, damping only when both exponents
+    are supplied.
+    """
     lam_1, lam_3, lam_5, lam_7, lam_9 = (1.0, 1.0, 1.0, 1.0, 1.0)
 
     dR = RB - RA
@@ -249,9 +273,11 @@ def T_cart(RA, RB, alpha_i=None, alpha_j=None):
 
 
 def thole_damping_direct(r_ij, alpha_i, alpha_j, a):
-    """
-    Apply Thole damping to interaction tensor from AMOEBA+
-    https://pubs.acs.org/doi/suppl/10.1021/acs.jctc.7b00225/suppl_file/ct7b00225_si_001.pdf
+    """Return the direct Thole exponent and order 3, 5, 7 and 9 factors.
+
+    The exponent is ``a * u**1.5`` for separation u scaled by the sixth
+    root of the polarizability product. See the supporting information
+    for DOI 10.1021/acs.jctc.7b00225.
     """
     # Compute damping factor
     u = r_ij / ((alpha_i * alpha_j) ** (1.0 / 6.0))
@@ -266,7 +292,7 @@ def thole_damping_direct(r_ij, alpha_i, alpha_j, a):
 
 
 def thole_damping_mutual(r_ij, alpha_i, alpha_j, a):
-    """Apply Thole damping to interaction tensor"""
+    """Return the cubic Thole exponent and order 3, 5, 7 and 9 mutual damping factors."""
     # Compute damping factor
     u = r_ij / ((alpha_i * alpha_j) ** (1.0 / 6.0))
     # print(f"{u=:.2f}, {r_ij:.2f}, {alpha_i:.2f}, {alpha_i:.2f}")
@@ -279,9 +305,7 @@ def thole_damping_mutual(r_ij, alpha_i, alpha_j, a):
 
 
 def elst_damping_mtp_mtp(alpha_i, alpha_j, r):
-    """
-    # MTP-MTP interaction from CLIFF
-    """
+    """Return two-center electrostatic damping factors in order 1, 3, 5, 7, 9."""
     r2 = r**2
     r3 = r2 * r
     r4 = r2**2
@@ -363,16 +387,10 @@ def elst_damping_mtp_mtp(alpha_i, alpha_j, r):
 
 
 def elst_damping_z_mtp(alpha_j, r):
-    """
-    # Z-MTP interaction from CLIFF
-    lam_1 = 1.0 - np.exp(-1.0 * np.multiply(alpha2,r))
-    lam_3 = 1.0 - (1.0 + np.multiply(alpha2,r)) * np.exp(-1.0*np.multiply(alpha2,r))
-    lam_5 = 1.0 - (1.0 + np.multiply(alpha2,r) + (1.0/3.0)*np.multiply(np.square(alpha2),r2)) * np.exp(-1.0*np.multiply(alpha2,r))
-    # TODO: remove the damping by setting all lam* = 1.0
-    if damping == False:
-        lam_1 = 1.0
-        lam_3 = 1.0
-        lam_5 = 1.0
+    """Return order 1, 3 and 5 nucleus–multipole damping factors.
+
+    The dimensionless product of inverse length ``alpha_j`` and separation
+    ``r`` enters each exponential. NumPy broadcasting applies.
     """
     # Z-MTP interaction from CLIFF
     lam_1 = 1.0 - np.exp(-1.0 * np.multiply(alpha_j, r))
@@ -388,6 +406,9 @@ def elst_damping_z_mtp(alpha_j, r):
 
 
 def T_cart_Thole_damping(RA, RB, alpha_i, alpha_j, a, damping_term="mutual"):
+    """Build ranks 0–4 using ``direct`` or ``mutual`` damping; other names raise
+    ValueError.
+    """
     dR = RB - RA
     R = np.linalg.norm(dR)
 
@@ -447,10 +468,11 @@ def T_cart_Thole_damping(RA, RB, alpha_i, alpha_j, a, damping_term="mutual"):
 
 
 def eval_qcel_dimer(mol_dimer, qA, muA, thetaA, qB, muB, thetaB):
-    """
-    Evaluate the electrostatic interaction energy between two molecules using
-    their multipole moments. Dimensionalities of qA should be [N], muA should
-    be [N, 3], and thetaA should be [N, 3, 3]. Same for qB, muB, and thetaB.
+    """Sum cross-fragment multipole electrostatics in kcal/mol.
+
+    Supply per-fragment atomic-unit charges, dipoles and writable
+    quadrupoles of shapes ``(n,)``, ``(n, 3)`` and ``(n, 3, 3)`` in
+    QCElemental atom order. Pair evaluation removes traces in place.
     """
     total_energy = 0.0
     RA = mol_dimer.get_fragment(0).geometry
@@ -479,10 +501,11 @@ def eval_qcel_dimer(mol_dimer, qA, muA, thetaA, qB, muB, thetaB):
 def eval_qcel_dimer_individual(
     mol_dimer, qA, muA, thetaA, qB, muB, thetaB, match_cliff=False
 ) -> float:
-    """
-    Evaluate the electrostatic interaction energy between two molecules using
-    their multipole moments. Dimensionalities of qA should be [N], muA should
-    be [N, 3], and thetaA should be [N, 3, 3]. Same for qB, muB, and thetaB.
+    """Group dimer electrostatics by highest interacting multipole rank.
+
+    Returns three kcal/mol values: charge–charge, terms involving dipoles
+    but no quadrupoles, then all terms involving quadrupoles. The
+    ``match_cliff`` argument is unused. Quadrupole traces are removed in place.
     """
     total_energy = np.zeros(3)
     RA = mol_dimer.get_fragment(0).geometry
@@ -513,10 +536,10 @@ def eval_qcel_dimer_individual(
 def eval_qcel_dimer_individual_pairs(
     mol_dimer, qA, muA, thetaA, qB, muB, thetaB, match_cliff=False
 ) -> float:
-    """
-    Evaluate the electrostatic interaction energy between two molecules using
-    their multipole moments. Dimensionalities of qA should be [N], muA should
-    be [N, 3], and thetaA should be [N, 3, 3]. Same for qB, muB, and thetaB.
+    """Return the ``(nA, nB)`` matrix of pair electrostatics in kcal/mol.
+
+    The result is a float64 array despite the scalar annotation.
+    ``match_cliff`` is unused. Quadrupole traces are removed in place.
     """
     total_energy = np.zeros(3)
     RA = mol_dimer.get_fragment(0).geometry
@@ -561,15 +584,21 @@ def eval_qcel_dimer_individual_components(
 ) -> Tuple[
     float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
 ]:
-    """
-    Evaluate the electrostatic interaction energy between two molecules using
-    their multipole moments. Dimensionalities of qA should be [N], muA should
-    be [N, 3], and thetaA should be [N, 3, 3]. Same for qB, muB, and thetaB.
+    """Resolve cross-fragment electrostatics into nine pair matrices.
 
-    NOTE: the mu-Q and Q-Q damping terms do not agree with the CLIFF
-    implementation. If damping is disabled or only care about the q-q, q-u,
-    u-u, and q-Q terms then this function can be used. AP2 only uses these q-q,
-    q-u, u-u, and q-Q terms, so this implementation is sufficient for AP2.
+    Supply atomic-unit multipoles in fragment order and both damping
+    exponents or neither. ``traceless=True`` assumes the input quadrupoles
+    already have zero trace. ``match_cliff=True`` uses unit quadrupole
+    prefactors, not a guarantee of agreement with CLIFF damping.
+
+    Returns
+    -------
+    tuple
+        Total in kcal/mol followed by nine ``(nA, nB)`` arrays in kcal/mol:
+        charge–charge, charge–dipole, dipole–dipole, charge–quadrupole,
+        dipole–quadrupole, quadrupole–quadrupole, nucleus–nucleus, nucleus A
+        with multipoles B and nucleus B with multipoles A. The last three
+        arrays are zero unless ``amoeba_eq=True``.
     """
     RA = mol_dimer.get_fragment(0).geometry
     RB = mol_dimer.get_fragment(1).geometry
@@ -670,6 +699,12 @@ def eval_qcel_dimer_individual_components(
 def eval_interaction_individual(
     RA, qA, muA, thetaA, RB, qB, muB, thetaB, traceless=False
 ):
+    """Return three pair terms in hartree from atomic-unit inputs.
+
+    The terms are charge–charge, charge–dipole plus dipole–dipole, and
+    all quadrupole interactions. Unless ``traceless`` is True, both
+    quadrupole matrices are made traceless in place.
+    """
     T0, T1, T2, T3, T4 = T_cart(RA, RB)
 
     # Most inputs will already be traceless, but we can ensure this is the case
@@ -720,14 +755,11 @@ def eval_interaction_individual_components(
     traceless=False,
     match_cliff=False,
 ):
-    """
-    if alpha_i and alpha_j are provided, Thole damping is applied.
+    """Evaluate one pair in the component order of :func:`eval_qcel_dimer_individual_components`.
 
-    if amoeba_eq is True, evaulate 4 elst terms instead of just MTP-MTP. Note
-    the charge term has Z subtracted from qA and qB, so it is not the same as
-    the MTP-MTP charge term, but these values will ultimately agree if damping
-    is disabled. Need extra flexibility for Z-MTP and MTP-MTP terms when
-    damping.
+    Returns nine terms in hartree without a preceding total. Nuclear terms
+    are None unless both nuclear charges are supplied. ``match_cliff``
+    changes the quadrupole prefactors from 1/3 and 1/9 to one.
     """
     if not match_cliff:
         c_qQ, c_uQ, c_QQ = (1.0 / 3.0), (1.0 / 3.0), (1.0 / 9.0)
@@ -793,7 +825,9 @@ def eval_interaction_individual_components(
 
 
 def interaction_tensor(coord1, coord2, cell=None):
-    """Return interaction tensor up to quadrupoles between two atom coordinates"""
+    """Build the 13-by-13 charge, dipole and full quadrupole interaction matrix, using
+    ``cell.pbc_distance`` if supplied.
+    """
     # Indices for MTP moments:
     # 00  01  02  03  04  05  06  07  08  09  10  11  12
     #  .,  x,  y,  z, xx, xy, xz, yx, yy, yz, zx, zy, zz
@@ -897,6 +931,9 @@ def interaction_tensor(coord1, coord2, cell=None):
 
 
 def eval_interaction(RA, qA, muA, thetaA, RB, qB, muB, thetaB, traceless=False):
+    """Sum :func:`eval_interaction_individual` terms in hartree with the same in-place
+    trace convention.
+    """
     T0, T1, T2, T3, T4 = T_cart(RA, RB)
 
     # Most inputs will already be traceless, but we can ensure this is the case
@@ -934,6 +971,9 @@ def eval_interaction(RA, qA, muA, thetaA, RB, qB, muB, thetaB, traceless=False):
 
 
 def eval_dimer2(RA, RB, ZA, ZB, QA, QB):
+    """Return total kcal/mol for ångström geometries and compact multipoles after
+    filtering atoms with Z below one.
+    """
     maskA = ZA >= 1
     maskB = ZB >= 1
 
@@ -988,6 +1028,12 @@ def eval_dimer2(RA, RB, ZA, ZB, QA, QB):
 
 
 def eval_dimer(RA, RB, ZA, ZB, QA, QB):
+    """Return total and atom-pair electrostatics in kcal/mol.
+
+    Coordinates are in ångströms. Compact multipole rows are in atomic
+    units; expanded quadrupoles are scaled by 3/2. Zero atomic numbers
+    must be trailing padding because the matrix uses uncompressed indices.
+    """
     # Keep R in a.u. (molden convention)
     RA_temp = RA * 1.88973
     RB_temp = RB * 1.88973
@@ -1069,11 +1115,13 @@ def dimer_induced_dipole(
     # CLIFF Thole damping parameter = 0.39
     thole_damping_param: float = 0.39,
 ) -> float:
-    """
-    Calculate the induced dipole interaction energy between two molecules using
-    their multipole moments and Hirshfeld volume ratios. Follow classical
-    induction model from this paper:
-    https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
+    """Estimate the dimer induction energy in kcal/mol with a dense NumPy solve.
+
+    Use fragment-ordered charges, Cartesian dipoles and quadrupoles in
+    atomic units. The geometry comes from QCElemental in bohr. This route
+    scales free-atom polarizabilities **linearly** by the Hirshfeld ratios
+    unless both explicit polarizability arrays are supplied. It prints
+    intermediate dipoles and energies but returns a scalar, not a pair matrix.
     """
 
     # Get molecular fragments
@@ -1417,7 +1465,7 @@ Pair: O-H  E_ind:  0.6634 kcal/mol
 
 
 def thole_damping_torch(r_ij, alpha_i, alpha_j, a):
-    """Apply Thole damping to interaction tensor (mutual damping)"""
+    """Return the cubic screening exponent and order 3 and 5 factors for tensor inputs."""
     # Compute damping factor
     u = r_ij / ((alpha_i * alpha_j) ** (1.0 / 6.0))
     au3 = a * (u**3)
@@ -1427,10 +1475,7 @@ def thole_damping_torch(r_ij, alpha_i, alpha_j, a):
 
 
 def thole_damping_direct_torch(r_ij, alpha_i, alpha_j, a):
-    """
-    Apply Thole damping to interaction tensor for direct (permanent-induced) interactions.
-    From AMOEBA+: https://pubs.acs.org/doi/suppl/10.1021/acs.jctc.7b00225/suppl_file/ct7b00225_si_001.pdf
-    """
+    """Return the direct screening exponent ``a * u**1.5`` and order 3 and 5 factors."""
     u = r_ij / ((alpha_i * alpha_j) ** (1.0 / 6.0))
     au3 = a * (u ** (3 / 2))
     l3 = 1 - torch.exp(-au3)
@@ -1439,7 +1484,7 @@ def thole_damping_direct_torch(r_ij, alpha_i, alpha_j, a):
 
 
 def thole_damping_mutual_torch(r_ij, alpha_i, alpha_j, a):
-    """Apply Thole damping to interaction tensor for mutual (induced-induced) interactions"""
+    """Return the mutual screening exponent ``a * u**3`` and order 3 and 5 factors."""
     u = r_ij / ((alpha_i * alpha_j) ** (1.0 / 6.0))
     au3 = a * (u**3)
     l3 = 1 - torch.exp(-au3)
@@ -1478,25 +1523,20 @@ def dimer_induced_dipole_torch(
     thole_damping_param: float = 0.39,
     Q_const=3.0,  # set to 1.0 to agree with CLIFF
 ) -> float:
-    """
-    Calculate the induced dipole interaction energy between two molecules using
-    their multipole moments and Hirshfeld volume ratios. Follow classical
-    induction model from this paper:
-    https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
+    """Iterate induced dipoles and resolve induction energy by A–B edge.
 
-    vwA = torch.where(vwA > 0.1, vwA, 0.1)
-    vwB = torch.where(vwB > 0.1, vwB, 0.1)
-    sigma_A_source = vwA.index_select(0, e_source)
-    sigma_B_target = vwB.index_select(0, e_target)
-    sigma_ij = sigma_A_source * sigma_B_target
-    B_ij = (1.0 / sigma_ij).squeeze()
-    # print(f"{B_ij = }")
-    # print(f"{r_ij = }")
-    S_ij = (
-        (1.0 / 3.0 * (B_ij * r_ij) ** 2 + B_ij * r_ij + 1.0)
-        * torch.exp(-B_ij * r_ij)
-        * hartree2kcal
-    )
+    Provide ångström coordinates and atomic-unit charges and dipoles for
+    both monomers. Edge indices refer to their respective monomer arrays.
+    Supply both atomic polarizability vectors or let the function scale
+    free-atom values by the Hirshfeld volume ratios to the power 4/3.
+    The quadrupole inputs and ``Q_const`` are not used in this calculation.
+
+    Returns
+    -------
+    torch.Tensor
+        Induction contributions in kcal/mol in intermolecular edge order,
+        not a dimer sum. Supplying both K arrays subtracts an overlap
+        term computed with the valence widths.
     """
     from apnet_pt.AtomPairwiseModels.mtp_mtp import get_distances
 
@@ -1525,6 +1565,9 @@ def dimer_induced_dipole_torch(
 
     # Note: need to include Thole damping here...
     def distance_tensors(Ri, Rj, e_source, e_target, alpha_A=None, alpha_B=None):
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
+        """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -1742,46 +1785,50 @@ def intramolecular_induced_dipole(
     compute_energies: bool = False,
     verbose: int = 0,
 ) -> tuple:
-    """
-    Calculate intramolecular induced dipoles for a single molecule using
-    its multipole moments and Hirshfeld volume ratios. Follow classical
-    induction model from CLIFF paper:
-    https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
+    """Iterate induced atomic dipoles for one QCElemental molecule.
 
     Parameters
     ----------
-    qcel_mol : qcelemental.models.Molecule
-        The molecule object
-    q : np.ndarray
-        Atomic charges (n_atoms,)
-    mu : np.ndarray
-        Atomic dipole moments (n_atoms, 3)
-    theta : np.ndarray
-        Atomic quadrupole moments (n_atoms, 3, 3)
-    hirshfeld_volume_ratio : np.ndarray
-        Hirshfeld volume ratios for polarizability scaling (n_atoms,)
-    valence_widths : np.ndarray
-        Valence widths for each atom (n_atoms,)
-    atom_polarizabilities : np.ndarray, optional
-        Explicit atomic polarizabilities. If None, calculated from Hirshfeld ratios
-    max_iterations : int
-        Maximum number of SCF iterations
-    convergence_threshold : float
-        Convergence threshold for induced dipoles
-    omega : float
-        Damping parameter for SCF convergence (0.7 recommended)
-    thole_damping_param : float
-        Thole damping parameter (0.39 recommended)
-    zero_dipoles : bool
-        If True, set multipole dipoles to zero to see if induced dipoles recover them.
+    qcel_mol : Molecule
+        Atomic numbers and geometry in bohr for N sites.
+    q, mu, theta : numpy.ndarray
+        N charges, ``(N, 3)`` permanent dipoles and ``(N, 3, 3)``
+        Cartesian quadrupoles in atomic units.
+    hirshfeld_volume_ratio : numpy.ndarray, optional
+        N volume ratios. Required unless polarizabilities are supplied.
+        The free-atom values are scaled by the ratios to the power 4/3.
+    valence_widths : numpy.ndarray, optional
+        Unused by this solver.
+    atom_polarizabilities : numpy.ndarray, optional
+        N isotropic polarizabilities in atomic units, overriding volume scaling.
+    max_iterations : int, optional
+        Maximum number of mutual induction updates, default 200.
+    convergence_threshold : float, optional
+        Stop when the norm of the dipole change is below this value (1e-8).
+    omega : float, optional
+        Weight of the new estimate, default 0.7.
+    thole_damping_param_mutual, thole_damping_param_direct : float, optional
+        Mutual and direct damping parameters, default 0.39 and 0.34.
+    zero_dipoles : bool, optional
+        Omit permanent dipoles from the driving field, default False.
+    zero_quadrupoles : bool, optional
+        Unused. Quadrupoles do not enter the induced-dipole update.
+    screening : bool, optional
+        Screen short-range direct interactions by default.
+    screening_distance : float, optional
+        Direct screening threshold in ångströms, default 1.8.
+    heavy_atoms_only : bool, optional
+        Set induced dipoles on hydrogen to zero by default.
+    compute_energies : bool, optional
+        Print energy estimates in kcal/mol; does not change the return tuple.
+    verbose : int, optional
+        Positive values print dipole diagnostics. Coordinates print even at zero.
 
     Returns
     -------
     tuple
-        (charges, induced_dipoles, quadrupoles) as numpy arrays
-        - charges: original charges (n_atoms,)
-        - induced_dipoles: converged induced dipole moments (n_atoms, 3)
-        - quadrupoles: original quadrupoles (n_atoms, 3, 3)
+        Flattened charges, the last ``(N, 3)`` float64 induced dipoles
+        (not permanent plus induced) and the original quadrupoles.
     """
 
     R = qcel_mol.geometry
@@ -2010,64 +2057,14 @@ def monomer_induced_dipole_torch(
     compute_energies: bool = False,
     verbose: int = 0,
 ) -> tuple:
-    """
-    Calculate intramolecular induced dipoles for a single molecule using
-    its multipole moments and Hirshfeld volume ratios. This is the PyTorch
-    version of the intramolecular_induced_dipole function, following the
-    classical induction model from CLIFF paper.
+    """Iterate the monomer response on directed edges of an ångström geometry.
 
-    Reference: https://pubs.aip.org/aip/jcp/article/154/18/184110/200216/CLIFF-A-component-based-machine-learned
-
-    Parameters
-    ----------
-    Z : torch.Tensor
-        Atomic numbers (n_atoms,)
-    R : torch.Tensor
-        Atomic positions in Bohr (n_atoms, 3)
-    q : torch.Tensor
-        Atomic charges (n_atoms, 1) or (n_atoms,)
-    mu : torch.Tensor
-        Atomic dipole moments (n_atoms, 3)
-    quad : torch.Tensor
-        Atomic quadrupole moments (n_atoms, 3, 3)
-    e_source : torch.Tensor
-        Source atom indices for intramolecular pairs
-    e_target : torch.Tensor
-        Target atom indices for intramolecular pairs
-    hirshfeld_volume_ratio : torch.Tensor
-        Hirshfeld volume ratios for polarizability scaling (n_atoms,)
-    valence_widths : torch.Tensor, optional
-        Valence widths for each atom (n_atoms,)
-    atom_polarizabilities : torch.Tensor, optional
-        Explicit atomic polarizabilities. If None, calculated from Hirshfeld ratios
-    max_iterations : int
-        Maximum number of SCF iterations (default: 200)
-    convergence_threshold : float
-        Convergence threshold for induced dipoles (default: 1e-8)
-    omega : float
-        Damping parameter for SCF convergence (default: 0.7, recommended)
-    thole_damping_param_mutual : float
-        Thole damping parameter for induced-induced interactions (default: 0.39)
-    thole_damping_param_direct : float
-        Thole damping parameter for permanent-induced interactions (default: 0.34)
-    screening : bool
-        Enable distance-based screening for 1-2, 1-3 interactions (default: True)
-    screening_distance : float
-        Distance threshold in Angstroms for screening (default: 1.8)
-    compute_energies : bool
-        If True, compute and return intramolecular induction energy (default: False)
-    verbose : int
-        Verbosity level: 0=quiet, 1=basic, 2=detailed (default: 0)
-
-    Returns
-    -------
-    tuple
-        (charges, induced_dipoles, quadrupoles) or
-        (charges, induced_dipoles, quadrupoles, energy) if compute_energies=True
-        - charges: original charges (n_atoms,)
-        - induced_dipoles: converged induced dipole moments (n_atoms, 3)
-        - quadrupoles: original quadrupoles (n_atoms, 3, 3)
-        - energy (optional): intramolecular induction energy in kcal/mol
+    Use atom-indexed charges, dipoles, quadrupoles and volume ratios in
+    the order of ``Z``. Explicit atomic polarizabilities override volume
+    scaling. Screening acts on the direct field with a 1.8 Å default
+    threshold. The result is ``(q.squeeze(-1), mu_induced, quad)``, with
+    one Cartesian induced dipole per atom. ``compute_energies=True``
+    appends the scalar induction energy in kcal/mol.
     """
     from apnet_pt.AtomPairwiseModels.mtp_mtp import get_distances
 
@@ -2091,7 +2088,9 @@ def monomer_induced_dipole_torch(
     def distance_tensors(
         Ri, Rj, e_source, e_target, alpha_i, alpha_j, thole_param, apply_screening=False
     ):
-        """Calculate interaction tensors between atoms with optional screening"""
+        """Convert edge geometry from ångströms to bohr and return distance,
+        displacement, reciprocal distance, T1 and T2.
+        """
         dR_ang, dR_xyz_ang = get_distances(Ri, Rj, e_source, e_target)
         dR_xyz = dR_xyz_ang / constants.au2ang
         dR = dR_ang / constants.au2ang
@@ -2264,30 +2263,17 @@ def monomer_induced_dipole_torch(
 
 
 def multipoles_elst_ind_dimer(mols, dimer, monA, monB):
-    """
-    Compute electrostatic and induction energies for a set of molecules by comparing isolated-monomer multipoles to dimer multipoles.
-    
-    For each entry in mols this function:
-    - Evaluates the electrostatic energy using monomer multipoles from monA and monB.
-    - Evaluates the electrostatic energy using multipoles extracted from the corresponding dimer entry (dimer),
-      selecting fragment multipoles according to the molecule's fragment indices.
-    - Computes the induction contribution as the difference between the dimer-based and monomer-based electrostatic energies.
-    
-    Parameters:
-        mols (Sequence): Sequence of molecule descriptors (expected to provide a .fragments attribute
-            with two indices identifying the two fragments within the corresponding dimer entry).
-        dimer (Sequence): Sequence parallel to mols where each element is a tuple/list
-            (qD, muD, thetaD) containing combined multipoles for the dimer; fragment multipoles
-            are selected as qD[frag], muD[frag, :], thetaD[frag, :, :].
-        monA (Sequence): Sequence parallel to mols of per-monomer multipoles for fragment A; each
-            element is a tuple (qA, muA, thetaA).
-        monB (Sequence): Sequence parallel to mols of per-monomer multipoles for fragment B; each
-            element is a tuple (qB, muB, thetaB).
-    
-    Returns:
-        tuple: Three lists (E_elst, E_elst_dimer, E_induction) where each list contains one energy
-        value per molecule. Energies are the electrostatic energies computed by eval_qcel_dimer
-        (units consistent with eval_qcel_dimer, typically kcal/mol), and E_induction = E_elst_dimer - E_elst.
+    """Compare fragment electrostatics before and after dimer polarization.
+
+    ``dimer``, ``monA`` and ``monB`` must follow the order of ``mols``.
+    Each entry starts with charges, dipoles and quadrupoles. Dimer arrays
+    are indexed by the QCElemental fragment indices.
+
+    Returns
+    -------
+    tuple of lists
+        Isolated-monomer electrostatics, dimer-based electrostatics and
+        their difference (dimer minus isolated), all in kcal/mol.
     """
     E_elst, E_elst_dimer, E_induction = [], [], []
     for i, m in enumerate(mols):

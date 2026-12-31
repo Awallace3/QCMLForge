@@ -1,5 +1,5 @@
-"""
-Fixed constants (units, atom types, etc.)
+"""Unit conversions, element identifiers and atomic polarizability lookups used by
+AP-Net.
 """
 
 import qcelemental as qcel

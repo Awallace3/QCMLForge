@@ -12,18 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-r"""
-Rational (Becke-Johnson) damping function
-=========================================
+r"""Becke–Johnson damping for pairwise D3 dispersion.
 
-This module defines the rational damping function, also known as Becke-Johnson
-damping.
+The factor returned here already includes the inverse distance power.
+Do not divide it by another power of the pair separation.
 
 .. math::
 
-    f^n_{\text{damp}}\left(R_0^{\text{AB}}\right) =
-    \dfrac{R^n_{\text{AB}}}{R^n_{\text{AB}} +
-    \left( a_1 R_0^{\text{AB}} + a_2 \right)^n}
+    \frac{f_n(R)}{R^n} =
+    \frac{1}{R^n + \left(a_1 \sqrt{C_8/C_6} + a_2\right)^n}
 """
 
 import torch
@@ -38,25 +35,12 @@ def rational_damping(
     qq: torch.tensor,
     param: dict[str, torch.tensor],
 ) -> torch.tensor:
-    """
-    Rational damped dispersion interaction between pairs.
+    """Return the reciprocal damped distance power for each pair.
 
-    Parameters
-    ----------
-    order : int
-        Order of the dispersion interaction, e.g.
-        6 for dipole-dipole, 8 for dipole-quadrupole and so on.
-    distances : torch.tensor
-        Pairwise distances between atoms in the system.
-    qq : torch.tensor
-        Quotient of C8 and C6 dispersion coefficients.
-    param : dict[str, torch.tensor]
-        DFT-D3 damping parameters.
-
-    Returns
-    -------
-    torch.tensor
-        Values of the damping function.
+    For order n (6 or 8), the denominator is the sum of the nth powers
+    of the distance in bohr and ``a1 * sqrt(qq) + a2``. ``qq`` is the
+    C8/C6 ratio. Missing coefficients use the module defaults. The
+    result is a factor, not an energy.
     """
     dd = {"device": distances.device, "dtype": distances.dtype}
 

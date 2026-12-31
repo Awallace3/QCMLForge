@@ -1,3 +1,5 @@
+"""Estimate Psi4 wall times using polynomial fits to base-ten log seconds."""
+
 import psi4
 from psi4 import core
 import math
@@ -14,8 +16,11 @@ def compute_psi4_time_estimation_variables(
     mol_qcel,
     basis_set,
 ) -> np.array:
-    """
-    create_mp_js_grimme turns mp_js object into a psi4 job and runs it
+    """Build a Psi4 wavefunction and return four timing predictors.
+
+    The tuple contains occupied and virtual orbital counts, an estimated
+    grid size and the MP2 fitting basis size. Sets the global Psi4 basis
+    option. The grid estimate depends only on atom count.
     """
     n_atoms = len(mol_qcel.atomic_numbers)
     mol = psi4.core.Molecule.from_schema(mol_qcel.dict())
@@ -37,20 +42,25 @@ def compute_psi4_time_estimation_variables(
 
 
 def predict_timing(method, input_values):
-    """
-    Predict timing for a given method and input variables using saved polynomial fits.
+    """Evaluate a method's fitted polynomial combination for one system.
 
-    Args:
-        method (str): The computational method name (e.g., 'MP2', 'B3LYP-D3')
-        input_values (dict): Dictionary with variable names as keys and values as values
-                           e.g., {'nocc': 10, 'nvirt': 50, 'nbf_aux': 200}
+    Parameters
+    ----------
+    method : str
+        Exact, case-sensitive key in the method table.
+    input_values : dict
+        Required variable names mapped to scalar counts. Extra keys are ignored.
 
-    Returns:
-        dict: Dictionary containing:
-            - 'log_time': Predicted log10(time in seconds)
-            - 'time_seconds': Predicted time in seconds
-            - 'variables_used': List of variables used in the prediction
-            - 'method': Method name used
+    Returns
+    -------
+    dict
+        ``log_time`` in log10 seconds, ``time_seconds`` in seconds, the
+        method, ``variables_used`` and the subset of ``input_values`` used.
+
+    Raises
+    ------
+    ValueError
+        For an unknown method or missing predictor.
     """
 
     # Check if method exists in the data
@@ -82,7 +92,9 @@ def predict_timing(method, input_values):
 
     # Evaluate the polynomial combination
     def evaluate_polynomial_combination(coeffs_list, X_values, degrees, operators):
-        """Evaluate the polynomial model for a single data point"""
+        """Evaluate coefficients in ascending powers, then combine variable polynomials
+        from left to right in log-time space.
+        """
         prediction = 0.0
 
         for i, (X_val, degree, poly_coeffs) in enumerate(
@@ -120,15 +132,10 @@ def predict_timing(method, input_values):
 
 
 def predict_timing_batch(method, input_dataframe):
-    """
-    Predict timing for multiple data points using a pandas DataFrame.
+    """Return a copy of the input table with log10 and linear time predictions.
 
-    Args:
-        method (str): The computational method name
-        input_dataframe (pd.DataFrame): DataFrame containing the input variables
-
-    Returns:
-        pd.DataFrame: Original dataframe with added 'predicted_log_time' and 'predicted_time_seconds' columns
+    Adds ``predicted_log_time`` and ``predicted_time_seconds`` in row order.
+    An unknown method or missing predictor column raises ValueError.
     """
 
     df_copy = input_dataframe.copy()
@@ -164,7 +171,10 @@ def predict_timing_batch(method, input_dataframe):
 
 
 def example_usage():
-    """Example of how to use the prediction functions"""
+    """Try the legacy ``MP2`` example; the current table expects ``mp2``.
+
+    The batch call raises ValueError for the uppercase key.
+    """
 
     # Single prediction example
     input_vars = {"nocc": 12, "nvirt": 48, "nbf_aux": 180}
@@ -193,21 +203,11 @@ def estimate_timing_for_qcel_molecule(
     basis_set: str = "aug-cc-pVDZ",
     manybody: bool = True,
 ):
-    """
-    Estimate timing for a given QCElemental molecule using the specified method and basis set.
+    """Sum predicted seconds for a molecule and optionally its explicit fragments.
 
-    This function computes the necessary variables for the timing estimation
-    for monomers and dimers and prints the results. When manybody is True,
-    it computes the timing for dimer and the each monomer separately to
-    mimic a supermolecular interaction energy calculation.
-
-    Args:
-        qcel_molecule (qcel.models.Molecule): The molecule to estimate timing for.
-        method (str): The computational method to use (default: 'MP2').
-        basis_set (str): The basis set to use (default: 'aug-cc-pVDZ').
-        manybody (bool): Whether to compute timing for dimer and monomers separately (default: True).
-    Returns:
-        float: Estimated time in seconds for the computation.
+    This helper always uses aug-cc-pVDZ, ignoring ``basis_set``. It passes
+    ``method`` unchanged to :func:`predict_timing`; use a key matching
+    the case in the fit table.
     """
     mols = [qcel_molecule]
     if manybody and qcel_molecule.fragments_:
@@ -235,6 +235,9 @@ def main():
     # example_usage()
     # return
 
+    """Print example monomer and dimer timing estimates using the built-in water
+    geometries.
+    """
     monA = qcel.models.Molecule.from_data("""
     0 1
     O 0.000000 0.000000  0.000000
@@ -264,4 +267,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

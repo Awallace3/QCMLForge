@@ -1,6 +1,4 @@
-"""
-Main init for the AP-Net package
-"""
+"""PyTorch models and graph datasets for atomic multipoles and interaction energies."""
 
 __version__ = "0.0.1"
 __author__ = "Austin M. Wallace; Zachary M. Glick"

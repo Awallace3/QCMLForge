@@ -1,4 +1,6 @@
-"""Fragment-pair energies and losses shared by the F-SAPT training loops."""
+"""Sum atom-pair terms over selected fragments and score only available F-SAPT component
+labels.
+"""
 
 import torch
 
@@ -6,22 +8,12 @@ from ..util import scatter_sum_compile
 
 
 def sum_fragment_edges(batch, energies, source, target, dimer_ind):
-    """Sum the A-B edge energies that join each dimer's two fragments.
+    """Sum edge energies with both endpoints in the selected fragments.
 
-    Parameters
-    ----------
-    batch
-        Output of ``ap3_fused_fsapt_collate_update``. ``frag1_ind`` and
-        ``frag2_ind`` list each dimer's fragment atoms in batch numbering.
-    energies : torch.Tensor
-        ``(n_edge, n_comp)`` energies.
-    source, target, dimer_ind : torch.Tensor
-        Monomer A atom, monomer B atom and dimer of each edge.
-
-    Returns
-    -------
-    torch.Tensor
-        ``(n_dimer, n_comp)`` fragment-pair energies.
+    ``source`` and ``target`` index the batched A and B atom arrays.
+    The lists ``frag1_ind`` and ``frag2_ind`` must already use those
+    zero-based indices. The result has one row per dimer and the same
+    number of columns as the input edge energies.
     """
     in_frag1 = energies.new_zeros(batch.ZA.size(0))
     in_frag2 = energies.new_zeros(batch.ZB.size(0))
@@ -34,14 +26,8 @@ def sum_fragment_edges(batch, energies, source, target, dimer_ind):
 
 
 def sum_fragment_components(batch, E_sr, E_elst, E_ind, E_disp=None, n_comp=4):
-    """Fragment-pair elst, exch, ind (and disp) of the AP3 models.
-
-    Parameters
-    ----------
-    E_sr : torch.Tensor
-        ``(n_sr, n_comp)`` network energies on the short-range edges.
-    E_elst, E_ind, E_disp : torch.Tensor
-        Classical energies on the full edge list.
+    """Combine selected short-range edges with full-edge electrostatics, induction and
+    optional dispersion.
     """
     classical = E_sr.new_zeros((E_elst.size(0), n_comp))
     classical[:, 0] = E_elst
@@ -60,13 +46,13 @@ def sum_fragment_components(batch, E_sr, E_elst, E_ind, E_disp=None, n_comp=4):
 
 
 def fragment_component_loss(preds, labels, loss_fn=None, include_total_mse=False):
-    """Component loss that skips NaN labels, and the component errors.
+    """Return the selected-component loss and the full signed error tensor.
 
-    A NaN label marks a component that the reference data does not provide for
-    that fragment pair; its error is NaN, which :func:`fragment_maes` skips. A
-    NaN prediction for a known label gives an infinite error instead, so that a
-    diverged model is not mistaken for missing data. The total-energy term only
-    uses rows with every component.
+    NaN labels are omitted from the loss. A NaN residual for a known
+    label becomes infinity in the returned errors, not in the loss input.
+    The default loss averages squared errors; a custom loss sees flattened
+    values if labels are missing. Optional total MSE uses complete rows
+    only, contributing zero when no row is complete.
     """
     known = ~torch.isnan(labels)
     errors = preds - labels
@@ -86,10 +72,8 @@ def fragment_component_loss(preds, labels, loss_fn=None, include_total_mse=False
 
 
 def fragment_maes(errors):
-    """Total, elst, exch, ind and disp MAEs over the labels that are present.
-
-    The total MAE covers the rows with every component. Dispersion is 0 when
-    the model has no dispersion output.
+    """Return total and component MAEs, ignoring NaNs and padding missing trailing
+    metrics with zeros.
     """
     maes = [errors.sum(dim=1).abs().nanmean(), *errors.abs().nanmean(dim=0)]
     return (*maes, *[torch.tensor(0.0)] * (5 - len(maes)))

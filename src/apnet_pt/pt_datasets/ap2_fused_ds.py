@@ -1,3 +1,5 @@
+"""Prepare AP-Net2 dimers for joint atomic and pair inference."""
+
 import os
 import qcelemental as qcel
 from typing import List, Optional, Sequence, Union
@@ -30,22 +32,32 @@ AP2_FUSED_SPLIT_SPEC_TYPES = frozenset({2, 5, 6, 7, 9, 10, "qca"})
 
 
 def spec_type_uses_split_files(spec_type):
+    """Test whether this specification uses distinct raw files for training and
+    evaluation.
+    """
     return spec_type in AP2_FUSED_SPLIT_SPEC_TYPES
 
 
 def reads_raw_file(raw_path, split, spec_type):
-    """Whether a split dataset reads `raw_path`; "all" reads every QCA file."""
+    """Accept any raw file for a combined QCA split, otherwise match the split in the
+    filename stem.
+    """
     if spec_type == "qca" and split == "all":
         return True
     return split in Path(raw_path).stem
 
 
 def remaining_rows(max_size, n_loaded):
-    """Rows still to load so that several raw files share one `max_size`."""
+    """Return the nonnegative difference from the row cap, or None for unlimited
+    loading.
+    """
     return None if max_size is None else max(0, max_size - n_loaded)
 
 
 def qcel_inputs_are_split_db(qcel_molecules):
+    """Recognize a two-item molecule collection whose first item is a list as presplit
+    input.
+    """
     return (
         qcel_molecules is not None
         and len(qcel_molecules) == 2
@@ -54,6 +66,12 @@ def qcel_inputs_are_split_db(qcel_molecules):
 
 
 def qcel_dimer_to_fused_data(dimer, r_cut=5.0, r_cut_im=8.0, **kwargs):
+    """Convert the first two QCElemental fragments to a fused graph.
+
+    Coordinates are converted to ångströms before calling
+    ``dimer_fused_data``. Pass ``dimer_ind`` as a keyword. Failed
+    element or connectivity validation returns None.
+    """
     return dimer_fused_data(
         RA=dimer.get_fragment(0).geometry * constants.au2ang,
         ZA=dimer.get_fragment(0).atomic_numbers,
@@ -68,6 +86,11 @@ def qcel_dimer_to_fused_data(dimer, r_cut=5.0, r_cut_im=8.0, **kwargs):
 
 
 def assert_molecule_featurization_is_valid(atomic_props, dimer_ind):
+    """Accept isolated single atoms but require incident edges for every atom otherwise.
+
+    A failed check saves the graph to ``invalid_molecule_{dimer_ind}.pt``
+    in the current directory and returns False rather than raising.
+    """
     if len(atomic_props.molecule_ind) == 1:
         return True
 
@@ -104,36 +127,30 @@ def dimer_fused_data(
     check_validity=True,
     **kwargs,
 ):
-    """
-    Constructs a PyG Data object representing a fused dimer from two monomer specifications.
+    """Construct a dimer graph before computing atomic properties.
 
-    Creates per-monomer atomic features, optionally validates featurization, computes intra-monomer edges and inter-monomer short- and long-range edges, and returns a Data object containing atom tensors, edge index tensors, molecule indices, and total charges. Returns `None` if validity checks fail.
+    Parameters
+    ----------
+    RA, RB : numpy.ndarray or torch.Tensor
+        Cartesian coordinates in ångströms, shape ``(nA, 3)`` or ``(nB, 3)``.
+    ZA, ZB : sequence of int
+        Atomic numbers in monomer order.
+    TQA, TQB : int
+        Total monomer charges.
+    dimer_ind : int
+        Initial identifier shared by the two intermolecular edge sets.
+    r_cut, r_cut_im : float, optional
+        Intra- and intermolecular cutoffs in ångströms, default 5 and 8.
+    check_validity : bool, optional
+        Check each monomer's features after the mandatory element check.
+    **kwargs
+        Additional fields for the returned graph.
 
-    Parameters:
-        RA (Tensor): Positions for monomer A (cartesian coordinates, expected in angstroms).
-        ZA (Tensor or sequence): Atomic numbers or one-hot/feature tensor for monomer A.
-        TQA (Tensor or sequence): Per-atom quantum labels/properties for monomer A.
-        RB (Tensor): Positions for monomer B.
-        ZB (Tensor or sequence): Atomic numbers or one-hot/feature tensor for monomer B.
-        TQB (Tensor or sequence): Per-atom quantum labels/properties for monomer B.
-        dimer_ind (int): Integer index identifying the dimer (used to populate dimer index fields).
-        r_cut (float, optional): Distance cutoff for intramonomer (AA/BB) edges. Default 5.0.
-        r_cut_im (float, optional): Distance threshold separating short- and long-range inter-monomer AB edges. Default 8.0.
-        check_validity (bool, optional): If True, validate that each atom in a monomer has at least one edge; return `None` when invalid. Default True.
-        **kwargs: Additional attributes to include in the returned Data object.
-
-    Returns:
-        Data or None: A PyG Data object containing at least the following fields when successful:
-            - ZA, RA, ZB, RB: atom features and positions for monomers A and B
-            - e_ABsr_source, e_ABsr_target: short-range AB edge indices
-            - dimer_ind: dimer index for short-range AB edges
-            - e_ABlr_source, e_ABlr_target: long-range AB edge indices
-            - dimer_ind_lr: dimer index for long-range AB edges
-            - e_AA_source, e_AA_target: intramonomer A edge indices
-            - e_BB_source, e_BB_target: intramonomer B edge indices
-            - molecule_ind_A, molecule_ind_B: per-atom molecule indices for A and B
-            - total_charge_A, total_charge_B: total charges for monomers A and B
-        Returns `None` if validation fails.
+    Returns
+    -------
+    torch_geometric.data.Data or None
+        Float32 coordinates, atomic numbers, charges and local edge indices.
+        Unsupported elements or failed validity checks produce None.
     """
     atomic_props_A = atomic_datasets.create_atomic_data(ZA, RA, TQA, r_cut=r_cut)
     atomic_props_B = atomic_datasets.create_atomic_data(ZB, RB, TQB, r_cut=r_cut)
@@ -184,15 +201,7 @@ def dimer_fused_data(
 
 
 def natural_key(text):
-    """
-    Create a sort key that splits a string into alternating non-numeric and numeric parts, converting numeric parts to integers for natural ordering.
-
-    Parameters:
-        text (str): Input string to be split into components.
-
-    Returns:
-        list: A list of parts where contiguous digit sequences are converted to `int` and all other segments remain `str`, suitable for natural/alphanumeric sorting.
-    """
+    """Sort digit runs numerically while preserving the surrounding filename text."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", text)]
 
 
@@ -202,6 +211,12 @@ def natural_key(text):
 
 
 def pairwise_edges(R, r_cut, full_indices=False):
+    """Return int64 source and target vectors for directed intramonomer edges.
+
+    For coordinates ``R`` of shape ``(n, 3)``, keep distances strictly
+    between zero and ``r_cut`` in the coordinate units. ``full_indices``
+    appends two vectors for all positive separations.
+    """
     natom = R.size(0)
 
     RA = R.unsqueeze(0).repeat(natom, 1, 1)  # [natom x natom x 3]
@@ -223,6 +238,27 @@ def pairwise_edges(R, r_cut, full_indices=False):
 
 
 def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
+    """Partition the Cartesian product of A and B atoms by distance.
+
+    Parameters
+    ----------
+    RA, RB : torch.Tensor
+        Monomer coordinates of shape ``(nA, 3)`` and ``(nB, 3)``.
+    r_cut_im : float
+        Intermolecular cutoff in coordinate units (normally ångströms).
+        Equality belongs to the short-range set.
+    full_indices : bool, optional
+        Leave False for standard graph construction. True appends the
+        first two **rows** of the concatenated pair table, not its columns,
+        and raises IndexError when there is only one pair.
+
+    Returns
+    -------
+    tuple
+        Four int64 vectors: A and B indices for short-range pairs, then
+        A and B indices for long-range pairs. Each index is local to its
+        monomer. The optional extra rows each contain two indices.
+    """
     natomA = RA.shape[0]
     natomB = RB.shape[0]
 
@@ -251,27 +287,8 @@ def pairwise_edges_im(RA, RB, r_cut_im, full_indices=False):
 
 
 def ap2_fused_collate_update(batch):
-    """
-    Merge a list of per-dimer PyG Data objects into a single batched Data with unique, offset atom and edge indices.
-
-    Parameters:
-        batch (list[Data]): List of per-dimer Data objects containing fields for monomers A and B (ZA, RA, ZB, RB), per-monomer edge indices (e_AA_*, e_BB_*), inter-monomer edge lists (e_ABsr_*, e_ABlr_*), molecule and dimer index tensors, charges, and target y.
-
-    Returns:
-        Data: A single PyG Data object containing:
-            - y: stacked targets for the batch.
-            - ZA, RA, ZB, RB: concatenated atomic numbers and coordinates for monomers A and B.
-            - e_AA_source, e_AA_target, e_BB_source, e_BB_target: concatenated intramonomer edge index lists with per-item offsets applied.
-            - e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target: concatenated short- and long-range inter-monomer edge lists with atom-index offsets applied so every atom in the batch has a unique index.
-            - dimer_ind, dimer_ind_lr: per-edge tensors indicating the originating dimer index for short- and long-range AB edges.
-            - molecule_ind_A, molecule_ind_B: concatenated per-atom molecule indices for A and B.
-            - natom_per_mol_A, natom_per_mol_B: number of atoms per molecule for A and B.
-            - total_charge_A, total_charge_B: per-dimer total charges for A and B.
-            - batch_atomic_A, batch_atomic_B: Data sub-objects for the batched monomer A and B atom graphs (x, edge_index, R, molecule_ind, total_charge, natom_per_mol).
-
-    Behavior notes:
-        - Per-item molecule and dimer index tensors are replaced with batch-local indices (0..batch_size-1).
-        - All atom indices in edge lists are offset so atoms from different batch entries do not collide.
+    """Stack dimer targets, renumber edge IDs in place and construct separate atomic
+    batches for A and B.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -378,23 +395,11 @@ def ap2_fused_collate_update(batch):
 
 
 def ap2_fused_collate_update_no_target(batch):
-    """
-    Batch-collate a list of fused Data objects into a single batched Data without target labels.
+    """Batch graphs for fused inference, replacing input dimer and molecule IDs.
 
-    This function offsets and concatenates per-item atom and edge indices so every atom in the batch has a unique global index, assembles per-monomer (A and B) batched subgraphs, and produces combined inter-monomer edge lists. The resulting Data includes short- and long-range AB edges, a concatenated full AB edge list, corresponding dimer index vectors (including `dimer_ind_full`), per-molecule indices and counts, total charges, and the per-monomer Data objects `batch_atomic_A` and `batch_atomic_B`.
-
-    Returns:
-        Data: A PyG Data object containing the following notable fields:
-            - ZA, RA, ZB, RB: concatenated atomic numbers and coordinates for monomers A and B
-            - e_AA_source/target, e_BB_source/target: concatenated intra-monomer edge indices
-            - e_ABsr_source/target, e_ABlr_source/target: concatenated short- and long-range AB edge indices
-            - e_ABfull_source/target: concatenated full AB edge indices (short + long)
-            - dimer_ind, dimer_ind_lr, dimer_ind_full: dimer index vectors for AB edges
-            - molecule_ind_A, molecule_ind_B: per-atom molecule indices for A and B
-            - natom_per_mol_A, natom_per_mol_B: atom counts per molecule for A and B
-            - total_charge_A, total_charge_B: per-dimer total charges for A and B
-            - indA, indB: batch-local atom-to-dimer mapping for A and B
-            - batch_atomic_A, batch_atomic_B: Data objects representing the batched A and B atomic graphs
+    The returned graph includes both atomic batches. Full AB edges and
+    their dimer indices concatenate short-range entries before long-range
+    entries. No target is read.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -521,22 +526,8 @@ def ap2_fused_collate_update_no_target(batch):
 
 
 def ap2_fused_collate_update_no_target_monomer_indices(batch):
-    """
-    Merge a list of fused-dimer Data objects (no target) into a single batched Data with unique global atom and edge indices and explicit per-monomer molecule indices.
-
-    Parameters:
-        batch (list[torch_geometric.data.Data]): List of per-dimer Data objects containing atomic features, intra- and inter-monomer edge indices, per-dimer indices, and monomer properties.
-
-    Returns:
-        torch_geometric.data.Data: A single Data object containing concatenated/offset fields:
-            - ZA, RA, ZB, RB: concatenated atomic numbers and positions for monomers A and B.
-            - e_AA_source, e_AA_target, e_BB_source, e_BB_target: batched intra-monomer edge index components.
-            - e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target: batched short- and long-range inter-monomer edge index components.
-            - dimer_ind, dimer_ind_lr: per-edge dimer membership indices for short- and long-range AB edges.
-            - total_charge_A, total_charge_B: per-dimer total charges for monomers A and B.
-            - qA, muA, quadA, hlistA, qB, muB, quadB, hlistB: concatenated per-monomer properties.
-            - indA, indB (molecule_ind): per-atom tensors mapping each atom to its originating dimer (monomer index).
-            - batch_atomic_A, batch_atomic_B: Data sub-objects representing the batched atomic graphs for monomers A and B (with x, edge_index, R, molecule_ind, total_charge).
+    """Batch cached multipoles and embeddings with atomic graphs and per-atom dimer IDs,
+    omitting labels.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -638,23 +629,8 @@ def ap2_fused_collate_update_no_target_monomer_indices(batch):
 
 
 def ap3_fused_collate_update(batch):
-    """
-    Batch-collate a list of fused dimer Data objects into a single batched Data with adjusted intra- and inter-monomer indices.
-
-    Parameters:
-        batch (list[Data]): List of per-dimer PyG Data objects containing atom features, coordinates, intra-monomer edges (e_AA*, e_BB*), inter-monomer edges (e_ABsr_*, e_ABlr_*), dimer index fields, charges, and target `y`.
-
-    Returns:
-        Data: A single PyG Data object that contains:
-            - concatenated atom features and coordinates for monomers A and B (ZA, RA, ZB, RB)
-            - adjusted intra-monomer edge lists (e_AA_source/target, e_BB_source/target)
-            - concatenated short- and long-range inter-monomer edge lists (e_ABsr_*, e_ABlr_*)
-            - full inter-monomer edge lists (e_ABfull_source, e_ABfull_target)
-            - per-edge dimer indices (dimer_ind, dimer_ind_lr, dimer_ind_full)
-            - per-monomer molecule indices and counts (molecule_ind_A/B, natom_per_mol_A/B)
-            - total charges per monomer (total_charge_A/B)
-            - stacked targets `y`
-            - nested batch_atomic_A and batch_atomic_B Data objects for the A and B atom pools
+    """Stack targets and build atomic batches, retaining both short/long and combined AB
+    edges for AP-Net3.
     """
     monA_edge_offset, monB_edge_offset = 0, 0
     local_e_ABsr_source = []
@@ -786,23 +762,23 @@ def ap3_fused_collate_update(batch):
 
 
 class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
-    r"""A data loader which merges data objects from a
-    :class:`torch_geometric.data.Dataset` to a mini-batch.
-    Data objects can be either of type :class:`~torch_geometric.data.Data` or
-    :class:`~torch_geometric.data.HeteroData`.
+    """Batch dimer graphs with an optional model-specific collator.
 
-    Args:
-        dataset (Dataset): The dataset from which to load the data.
-        batch_size (int, optional): How many samples per batch to load.
-            (default: :obj:`1`)
-        shuffle (bool, optional): If set to :obj:`True`, the data will be
-            reshuffled at every epoch. (default: :obj:`False`)
-        follow_batch (List[str], optional): Creates assignment batch
-            vectors for each key in the list. (default: :obj:`None`)
-        exclude_keys (List[str], optional): Will exclude each key in the
-            list. (default: :obj:`None`)
-        **kwargs (optional): Additional arguments of
-            :class:`torch.utils.data.DataLoader`.
+    Parameters
+    ----------
+    dataset : sequence or Dataset
+        Graph records. For an on-disk dataset the loader passes indices
+        to the collator instead of records.
+    batch_size : int, optional
+        Records per batch, default 1.
+    shuffle : bool, optional
+        Reshuffle each epoch, default False.
+    follow_batch, exclude_keys : list of str or None, optional
+        Attributes to track or omit when using the default PyG collator.
+    collate_fn : callable or None, optional
+        Replace the default collator, including its on-disk lookup.
+    **kwargs
+        Forwarded to the PyTorch data loader.
     """
 
     def __init__(
@@ -815,6 +791,12 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
         collate_fn=None,  # atomic_collate_update,
         **kwargs,
     ):
+        """Build a PyTorch loader, using indices for an on-disk dataset.
+
+        Pass the model-specific ``collate_fn`` explicitly. Otherwise the
+        legacy fallback looks for a ``collate_fn`` attribute on ``Collater``
+        instead of calling the collator directly.
+        """
         if collate_fn is None:
             # Save for PyTorch Lightning < 1.6:
             self.follow_batch = follow_batch
@@ -840,6 +822,25 @@ class APNet2_fused_DataLoader(torch.utils.data.DataLoader):
 
 
 def ap2_fused_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
+    """Predict monomer properties and build one CPU graph per paired input.
+
+    Parameters
+    ----------
+    molA_data, molB_data : sequences of Data
+        Corresponding monomer graphs with Cartesian positions in ångströms.
+    atom_model : AtomModel
+        Harness that predicts multipoles and hidden states for each side.
+    r_cut, r_cut_im : float
+        Intramolecular cutoff and short/long intermolecular split in ångströms.
+    index : int, optional
+        Initial dimer ID shared by all output records, default zero.
+
+    Returns
+    -------
+    list of Data
+        Dimer graphs with int64 edge indices, column charges, dipoles,
+        quadrupoles and atom embeddings, in input order.
+    """
     batch_A = atomic_datasets.atomic_collate_update_no_target(molA_data)
     qAs, muAs, thAs, hlistAs = atom_model.predict_multipoles_batch(batch_A)
     batch_B = atomic_datasets.atomic_collate_update_no_target(molB_data)
@@ -903,15 +904,10 @@ def ap2_fused_setup(molA_data, molB_data, atom_model, r_cut, r_cut_im, index=0):
 
 
 def save_hdf5_data_objects(data_objects, filepath):
-    """
-    Save a list of PyG Data objects into an HDF5 file where each object is stored as a separate group.
+    """Overwrite an HDF5 file with one numbered group per dimer graph.
 
-    Each data object is written to a group named "data_<index>". The following attributes, when present on a data object, are persisted: ZA, RA, ZB, RB, e_ABsr_source, e_ABsr_target, e_ABlr_source, e_ABlr_target, e_AA_source, e_AA_target, e_BB_source, e_BB_target, dimer_ind, dimer_ind_lr, molecule_ind_A, molecule_ind_B, total_charge_A, total_charge_B, qA, muA, quadA, hlistA, qB, muB, quadB, hlistB, and y. Tensor attributes are converted to NumPy arrays and saved as datasets; numeric scalar attributes (int/float) are saved as group attributes.
-
-    Parameters:
-        data_objects (Sequence): Sequence of PyG Data-like objects to save. Objects should expose the attributes listed above when applicable.
-        filepath (str or os.PathLike): Destination HDF5 file path.
-
+    Only listed fields are saved. Tensors must support direct NumPy
+    conversion; Python integers and floats become group attributes.
     """
     with h5py.File(filepath, "w") as f:
         for i, data_obj in enumerate(data_objects):
@@ -956,16 +952,10 @@ def save_hdf5_data_objects(data_objects, filepath):
 
 
 def load_hdf5_data_objects(filepath):  # type: ignore
-    """
-    Load a list of PyG Data objects stored in an HDF5 file.
+    """Read HDF5 groups beginning with ``data_`` in lexicographic order.
 
-    Reads groups whose names start with "data_" (sorted lexicographically). For each such group, datasets are converted to torch tensors (array datasets become tensor arrays; scalar datasets become 0-dim tensors) and group attributes are copied as scalar fields. Each group's combined data is used to construct a torch_geometric.data.Data object; the function returns the list of these Data objects in the sorted group order.
-
-    Parameters:
-        filepath (str or os.PathLike): Path to the HDF5 file to read.
-
-    Returns:
-        list[torch_geometric.data.Data]: List of reconstructed Data objects.
+    Returns a list of PyG graphs with datasets converted to tensors.
+    Group attributes are copied last and override same-named datasets.
     """
     data_objects = []
     with h5py.File(filepath, "r") as f:
@@ -989,10 +979,14 @@ def load_hdf5_data_objects(filepath):  # type: ignore
 
 
 class ap2_fused_module_dataset(Dataset):
+    """Shard fused AP-Net2 graphs for joint monomer and dimer evaluation."""
     split_spec_types = AP2_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1027,15 +1021,11 @@ class ap2_fused_module_dataset(Dataset):
         storage_type="pt",  # "pt" or "h5" for storage format
         shard_cache_size=1,
     ):
-        """
-        spec_type definitions:
-            1. regular
-            2. AP2 paper train/test split
-            5. testing small
-            6. testing 12k
-            7. testing 12k but creating batch of 16 to avoid any collating and reduce large I/O issues (potentially)
-            "qca": train/test files written by qcmlforge.qca_training
-            None: assumes that data is passed as qcel_molecules and energy labels
+        """Set up fused dimer shards using the requested split and storage format.
+
+        Use ``spec_type='qca'`` for local QCArchive training files or
+        ``spec_type=None`` with explicit molecules and labels. ``r_cut``
+        and ``r_cut_im`` are in ångströms.
         """
         self.print_level = print_level
         try:
@@ -1142,15 +1132,21 @@ class ap2_fused_module_dataset(Dataset):
 
     @property
     def file_extension(self):
-        """Return the file extension based on storage type"""
+        """Use ``.h5`` for HDF5 storage and ``.pt`` otherwise."""
         return ".h5" if self.storage_type == "h5" else ".pt"
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     @property
     def raw_file_names(self):
+        """Select split pickles or local QCArchive files; a null specification creates a
+        placeholder.
+        """
         # TODO: enable users to specify data source via QCArchive, url, or local file
         # spec_1 = "spec_1" # 'SAPT0/jun-cc-pVDZ'
         if self.spec_type == 2:
@@ -1198,14 +1194,8 @@ class ap2_fused_module_dataset(Dataset):
             ]
 
     def reprocess_file_names(self):
-        """
-        Determine which processed file names should be used (or signal that reprocessing is required).
-
-        If force_reprocess is True, returns ["file"]. Otherwise, searches the processed directory for files matching the dataset split and spec_type, sorts them using natural_key, and trims the list according to MAX_SIZE and datapoint_storage_n_objects. If matching files are found, returns the ordered list of file basenames; if none are found, returns a single marker filename indicating missing data (e.g., "dimer_missing" plus the file extension).
-
-        Returns:
-            list[str]: Ordered list of processed file basenames to use, or a single-element list
-            signaling reprocessing (either ["file"] for forced reprocess or ["dimer_missing{ext}"] when no files exist).
+        """Discover split-specific fused shards or supply a placeholder to trigger
+        processing.
         """
         if self.force_reprocess:
             return ["file"]
@@ -1235,28 +1225,21 @@ class ap2_fused_module_dataset(Dataset):
                 return [f"dimer_missing{self.file_extension}"]
 
     def _invalidate_store_listing(self):
-        """Drop the cached shard listing and length.
-
-        Called wherever the set of shards on disk can have changed under us --
-        i.e. after ``process()`` writes one.
+        """Discard the cached shard filenames and derived length so the next lookup
+        rescans the store.
         """
         self.__dict__.pop("_store_listing_cache", None)
 
     def _store_listing_key(self):
+        """Include the split name, forced-processing state and size limit in the listing
+        cache key.
+        """
         return (bool(self.force_reprocess), self.MAX_SIZE, self.split_name)
 
     @property
     def processed_file_names(self):
-        """The shard listing, globbed once per (force_reprocess, MAX_SIZE).
-
-        ``reprocess_file_names`` globs a directory holding 206k entries and
-        natural-sorts the 93,750 that match: 4.7 s per call against the
-        project NFS mount.  PyG reads this property on every
-        ``processed_paths`` access and ``len()`` read it twice, which put ~14 s
-        into a single length query and ran once per dataset construction --
-        and the model constructs each split twice.  The listing only changes
-        when ``process()`` writes a shard or ``force_reprocess`` flips; the
-        first invalidates the cache explicitly and the second is in the key.
+        """Cache the shard filename list until the store key changes or processing
+        invalidates it.
         """
         key = self._store_listing_key()
         cached = self.__dict__.get("_store_listing_cache")
@@ -1267,6 +1250,11 @@ class ap2_fused_module_dataset(Dataset):
         return names
 
     def download(self):
+        """Fetch SPLINTER archives unless molecules and labels are supplied.
+
+        QCArchive inputs must already be present locally; missing files raise
+        FileNotFoundError rather than triggering an archive query.
+        """
         if self.energy_labels and self.qcel_molecules:
             return
         if self.spec_type == "qca":
@@ -1303,32 +1291,19 @@ class ap2_fused_module_dataset(Dataset):
         return
 
     def process(self):
-        """Build the store, then drop anything memoised about its shape.
-
-        ``processed_file_names``/``len`` cache the shard listing; writing a
-        shard is the one thing that invalidates it. try/finally so a partial
-        or failed process leaves no stale listing behind either.
-        """
+        """Process shards and invalidate the cached file listing even if writing fails."""
         try:
             return self._process_shards()
         finally:
             self._invalidate_store_listing()
 
     def _process_shards(self):
-        """
-        Builds fused PyG Data objects from raw dimers or provided QCElemental molecules and writes them to disk or stores them in memory.
+        """Prepare fused graph records from labeled molecules or split files.
 
-        Processes either self.qcel_molecules with self.energy_labels or files listed in self.raw_paths, converts each dimer into a fused Data object via dimer_fused_data (respecting r_cut, r_cut_im, and monomer-validity checks), applies self.pre_filter when provided, and accumulates data objects in chunks of self.points_per_file. Depending on configuration, the method:
-        - appends chunks to self.data when in_memory is True, or
-        - saves chunks to processed files under self.processed_dir using either HDF5 or PT format per self.storage_type.
-
-        Behavioral details:
-        - Honors self.MAX_SIZE to limit the number of processed dimers.
-        - Skips already-processed files when self.skip_processed is True.
-        - Uses self.print_level to control progress output.
-        - Uses self.random_seed when loading raw datasets.
-        - Populates self.data (when in_memory) and creates processed files named like dimer_ap2_fused_{split_name}_spec_{spec_type}_{file_index}{file_extension}.
-        - Skips dimers for which dimer_fused_data returns None or that fail self.pre_filter.
+        Targets are converted to float32. Reject failed graph conversions
+        and apply the optional filter before storage. Full shards and the
+        final partial shard are kept in memory or written in the selected
+        PyTorch or HDF5 format.
         """
         self.data = []
         idx = 0
@@ -1490,12 +1465,8 @@ class ap2_fused_module_dataset(Dataset):
         return
 
     def len(self):
-        """Dimer count, memoised alongside the shard listing.
-
-        Every call used to re-glob the store and deserialise the tail shard to
-        find out how short it was -- 9.2 s on the 93,750-shard store.  The
-        answer cannot change unless the listing does, so it is cached in the
-        same slot and dropped by the same invalidation.
+        """Count stored records, not necessarily dimers, caching disk length from the
+        shard listing and final shard size.
         """
         if self.in_memory:
             return len(self.data)
@@ -1519,50 +1490,28 @@ class ap2_fused_module_dataset(Dataset):
         return length
 
     def _load_shard(self, datapath: str):
-        """Deserialise one shard from disk.
-
-        Parameters
-        ----------
-        datapath : str
-            Absolute path to the shard file.
-
-        Returns
-        -------
-        list
-            The shard's data objects, in store order.
-
-        Notes
-        -----
-        The one seam between the cache bookkeeping in ``get`` and the actual
-        read, so a subclass can count or redirect reads without restating the
-        storage-type branch or reaching into the module.
+        """Load a whole HDF5 shard or deserialize a trusted PyTorch shard, including its
+        graph objects.
         """
         if self.storage_type == "h5":
             return load_hdf5_data_objects(datapath)
         return torch.load(datapath, weights_only=False)
 
     def set_shard_cache_size(self, n: int) -> "ap2_fused_module_dataset":
-        """Resize the multi-shard LRU in place.
+        """Change the number of shards kept in memory by this dataset instance.
 
         Parameters
         ----------
         n : int
-            Shards to keep resident.  Clamped to at least 1; anything at or
-            below 1 drops the cache entirely and restores the single
-            most-recent-shard behaviour.
+            Values of one or less disable the multi-shard cache but keep the
+            active shard. Shrinking the cache evicts least-recently used
+            shards first.
 
         Returns
         -------
         ap2_fused_module_dataset
-            ``self``, so the call can be chained where the loader is built.
-
-        Notes
-        -----
-        The cache is sized where the loader is built rather than where the
-        dataset is constructed, because the size that makes sense is the
-        sampler's block size and only the loader knows that.  Attributes set
-        here are inherited by the fork that starts each loader worker, which is
-        where the cache actually earns anything.
+            The same dataset. Set the size before starting loader workers
+            so their copies use the same limit.
         """
         n = max(1, int(n))
         self.shard_cache_size = n
@@ -1576,6 +1525,9 @@ class ap2_fused_module_dataset(Dataset):
         return self
 
     def get(self, idx):
+        """Read one stored record by shard and offset, reusing the active shard or
+        optional LRU cache.
+        """
         idx_datapath = idx // self.datapoint_storage_n_objects
         obj_ind = idx % self.datapoint_storage_n_objects
         if self.active_idx_data == idx_datapath:
@@ -1617,15 +1569,19 @@ class ap2_fused_module_dataset(Dataset):
         return self.active_data[obj_ind]
 
     def get_in_memory(self, idx):
-        """Method for retrieving data when in_memory=True"""
+        """Return the cached graph or batch directly, without copying its tensors."""
         return self.data[idx]
 
 
 class ap2_fused_module_dataset_lmdb(Dataset):
+    """Store fused AP-Net2 graphs in LMDB with worker-local access and a record cache."""
     split_spec_types = AP2_FUSED_SPLIT_SPEC_TYPES
 
     @classmethod
     def is_split_db_config(cls, spec_type, qcel_molecules=None):
+        """Use separate splits for a split-file specification or presplit molecular
+        inputs.
+        """
         return spec_type_uses_split_files(spec_type) or qcel_inputs_are_split_db(
             qcel_molecules
         )
@@ -1659,6 +1615,11 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         lmdb_readonly=False,
         cache_size=1000,
     ):
+        """Configure the fused graph store with a 5 Å neighbor cutoff and 8 Å pair split by default.
+
+        LMDB is required. Explicit molecule and label collections must
+        have the same length or initialization raises ValueError.
+        """
         try:
             import json
             import lmdb
@@ -1763,15 +1724,22 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._init_lmdb()
 
     def _init_lmdb_path(self, root):
+        """Choose the processed LMDB path from the split suffix and fused AP-Net2 spec."""
         self.lmdb_path = osp.join(
             root, "processed", f"lmdb_ap2_fused{self.split_name}_spec_{self.spec_type}"
         )
 
     @property
     def split_name(self):
+        """Return the underscored split suffix, or an empty string for unsplit or
+        combined inputs.
+        """
         return f"_{self.split}" if self.split_db and self.split != "all" else ""
 
     def _init_lmdb(self):
+        """Open the fused store and recover its output length and raw input cursor from
+        metadata.
+        """
         if not osp.exists(self.lmdb_path):
             os.makedirs(self.lmdb_path, exist_ok=True)
 
@@ -1815,11 +1783,13 @@ class ap2_fused_module_dataset_lmdb(Dataset):
                 return
 
     def _close_lmdb(self):
+        """Release the worker's environment reference if it holds an open database."""
         if self.lmdb_env is not None:
             release_lmdb_env(self.lmdb_path, self.lmdb_env)
             self.lmdb_env = None
 
     def __del__(self):
+        """Release the LMDB handle when the dataset is collected."""
         try:
             self._close_lmdb()
         except Exception:
@@ -1827,10 +1797,14 @@ class ap2_fused_module_dataset_lmdb(Dataset):
 
     @property
     def raw_file_names(self):
+        """Use the same raw filenames as the sharded AP-Net2 fused dataset."""
         return ap2_fused_module_dataset.raw_file_names.fget(self)
 
     @property
     def processed_file_names(self):
+        """Report the LMDB store only for positive metadata length, otherwise a
+        processing placeholder.
+        """
         if self.force_reprocess:
             return ["file"]
         if not hasattr(self, "lmdb_path") or self.lmdb_path is None:
@@ -1862,9 +1836,15 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return ["lmdb_missing"]
 
     def download(self):
+        """Delegate SPLINTER retrieval and local QCArchive file checks to the sharded
+        dataset.
+        """
         return ap2_fused_module_dataset.download(self)
 
     def _store_to_lmdb(self, data_objects, start_idx, raw_cursor):
+        """Commit consecutive pickled graphs with metadata recording the next raw input
+        position.
+        """
         import pickle
 
         if self.lmdb_env is None:
@@ -1885,6 +1865,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         self._raw_cursor = raw_cursor
 
     def process(self):
+        """Build CPU dimer graphs from supplied or file-backed inputs and write filtered
+        records to LMDB.
+        """
         stored_idx = self._length if self.skip_processed and self._length else 0
         resume_raw_cursor = (
             self._raw_cursor if self.skip_processed and self._raw_cursor else 0
@@ -1977,6 +1960,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._store_to_lmdb([], stored_idx, processed_raw_cursor)
 
     def len(self):
+        """Read the stored length once from LMDB metadata, returning zero if
+        unavailable.
+        """
         if self._length is not None:
             return self._length
         if self.lmdb_env is None:
@@ -1993,6 +1979,9 @@ class ap2_fused_module_dataset_lmdb(Dataset):
         return self._length
 
     def _check_worker_init(self):
+        """Reopen the store and discard cached records when the data-loader worker
+        changes.
+        """
         import torch.utils.data
 
         worker_info = torch.utils.data.get_worker_info()
@@ -2006,6 +1995,11 @@ class ap2_fused_module_dataset_lmdb(Dataset):
             self._cache_keys = []
 
     def get(self, idx):
+        """Read a cached graph or deserialize the LMDB record keyed by decimal index.
+
+        Raises RuntimeError without a database handle and IndexError when the
+        key is missing. Only open databases containing trusted pickles.
+        """
         import pickle
 
         self._check_worker_init()

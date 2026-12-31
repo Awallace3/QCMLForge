@@ -1,3 +1,5 @@
+"""Joint prediction of atomic multipoles, Hirshfeld volume ratios and valence widths."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -39,7 +41,11 @@ from .ap2_atom_model import (
 
 # HIRSHFELD MODEL
 class AtomHirshfeldMPNN(MessagePassing):
+    """Update multipoles and two scalar properties on an atomic graph."""
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
+        """Extend the multipole architecture with volume-ratio and valence-width updates
+        at each message step.
+        """
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -130,15 +136,7 @@ class AtomHirshfeldMPNN(MessagePassing):
             )
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return the five architecture arguments needed to construct an untrained copy."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -148,7 +146,9 @@ class AtomHirshfeldMPNN(MessagePassing):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the joint multipole, volume-ratio and width readouts and count their
+        parameters.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -168,12 +168,15 @@ class AtomHirshfeldMPNN(MessagePassing):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -182,6 +185,9 @@ class AtomHirshfeldMPNN(MessagePassing):
         return nn.Sequential(*layers)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Combine initial and current endpoint embeddings, radial outer products and
+        basis channels for each edge.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -207,25 +213,13 @@ class AtomHirshfeldMPNN(MessagePassing):
         batch,
     ):
         # Extract variables from batch
-        """
-        Compute per-atom multipole predictions and updated atom embeddings for a batch of molecular graphs.
+        """Predict six outputs from one collated atomic graph.
 
-        Parameters:
-            batch: A batch object containing graph and atom data with attributes:
-                - x: tensor of atomic numbers (Z) shaped [n_atoms, ...]
-                - edge_index: tensor of edge indices shaped [2, n_edges]
-                - R: tensor of atomic positions shaped [n_atoms, 3]
-                - molecule_ind: tensor mapping each atom to its molecule index shaped [n_atoms]
-                - total_charge: tensor of total molecular charges shaped [n_molecules] or [n_molecules, 1]
-                - natom_per_mol: tensor of atom counts per molecule shaped [n_molecules]
-
-        Returns:
-            charge (torch.Tensor): Per-atom partial charges shaped [n_atoms]. Values adjusted to conserve total molecular charge.
-            dipole (torch.Tensor): Per-atom dipole vectors shaped [n_atoms, 3].
-            qpole (torch.Tensor): Per-atom quadrupole tensors shaped [n_atoms, 3, 3]; enforced to be traceless.
-            volume_ratio (torch.Tensor): Per-atom Hirshfeld volume ratios shaped [n_atoms].
-            valence_width (torch.Tensor): Per-atom valence width scalars shaped [n_atoms].
-            h_list (torch.Tensor): Stacked hidden states for each atom across message steps shaped [n_atoms, n_message+1, hidden_dim].
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states in that order. With edges, scalar properties are
+        squeezed and the last two scalar predictions for connected atoms are
+        rectified and shifted by ``1e-4``. An entirely edgeless graph takes
+        an early return with unit volume ratios and unrefined widths.
         """
         x = batch.x
         edge_index = batch.edge_index
@@ -406,10 +400,14 @@ class AtomHirshfeldMPNN(MessagePassing):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
 def isolate_atomic_property_predictions(batch, output):
+    """Split the six network outputs into lists by contiguous per-molecule atom counts."""
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -436,6 +434,7 @@ def isolate_atomic_property_predictions(batch, output):
 
 
 class AtomHirshfeldModel:
+    """Train or apply a six-output atomic model with multipole and Hirshfeld targets."""
     def __init__(
         self,
         dataset=None,
@@ -456,11 +455,10 @@ class AtomHirshfeldModel:
         ds_in_memory=True,
         model_save_path=None,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Build or restore the joint atomic network, using available CUDA unless explicitly disabled.
 
-        use_GPU will check for a GPU and use it if available unless set to false.
+        Without an explicit dataset, ``ignore_database_null=False`` requests
+        the Hirshfeld monomer store. Inference needs no training store.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -516,20 +514,8 @@ class AtomHirshfeldModel:
         return
 
     def set_pretrained_model(self, model_path):
-        """
-        Load a pretrained model from a checkpoint file.
-
-        Supports both v1 (legacy) and v2 checkpoint formats.
-
-        Parameters
-        ----------
-        model_path : str
-            Path to a checkpoint file
-
-        Returns
-        -------
-        self
-            Returns self for method chaining
+        """Load compatible weights from a local checkpoint into the existing network and
+        return self.
         """
         checkpoint = model_io.load_checkpoint(model_path)
         version = model_io.get_checkpoint_version(checkpoint)
@@ -549,18 +535,8 @@ class AtomHirshfeldModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Checkpoint dictionary in v2 format
+        """Return a v2 AtomHirshfeldMPNN checkpoint with the joint network's
+        configuration and optional metadata.
         """
         return model_io.create_checkpoint(
             model=self.model,
@@ -570,20 +546,16 @@ class AtomHirshfeldModel:
         )
 
     def save_model(self, path: str, metadata: dict | None = None) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint
-        metadata : dict, optional
-            Additional metadata to include
+        """Write a versioned state dictionary and architecture to ``path`` with optional
+        metadata.
         """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -591,15 +563,31 @@ class AtomHirshfeldModel:
         return
 
     def setup(self, rank, world_size):
+        """Initialize a local Gloo process group using port 12355."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
         # torch.manual_seed(42)
 
     def cleanup(self):
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
+        """Take one optimizer step per labeled batch and collect signed errors.
+
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
+
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.train()
@@ -638,6 +626,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
+        """Return summed loss followed by signed residual tensors for charge, dipole,
+        quadrupole, volume ratio and valence width, in that order.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t, hfvr_errors_t, vw_errors_t = (
             [],
             [],
@@ -648,6 +639,9 @@ class AtomHirshfeldModel:
         total_loss = 0.0
 
         def _concat_or_empty(error_tensors):
+            """Concatenate residuals along the first axis or return an empty vector if
+            no batches contributed.
+            """
             if error_tensors:
                 return torch.cat(error_tensors)
             return torch.empty(0)
@@ -714,9 +708,13 @@ class AtomHirshfeldModel:
         )
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
+        """Print train and evaluation errors before optimization and return the
+        evaluation loss.
+        """
         t1 = time.time()
 
         def _mean_abs(error_tensor):
+            """Return the scalar MAE, using zero for an empty residual tensor."""
             if error_tensor.numel() == 0:
                 return 0.0
             return torch.mean(torch.abs(error_tensor)).item()
@@ -778,6 +776,9 @@ class AtomHirshfeldModel:
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Update the model and return summed batch loss followed by local MAEs for
+        charge, dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -830,6 +831,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Apply optimizer steps on this rank and return reduced loss and global MAEs
+        for charge, dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -908,6 +912,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Evaluate without updates and return local loss and MAEs for charge, dipole,
+        quadrupole, volume ratio and valence width.
+        """
         self.model.eval()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -958,6 +965,9 @@ class AtomHirshfeldModel:
         return total_loss, charge_mae, dipole_mae, qpole_mae, hfvr_mae, vw_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Combine evaluation losses and absolute errors across ranks for charge,
+        dipole, quadrupole, volume ratio and valence width.
+        """
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1046,6 +1056,9 @@ class AtomHirshfeldModel:
         pin_memory,
         num_workers,
     ):
+        """Run the distributed Adam loop on one rank, fitting charge, dipole,
+        quadrupole, volume ratio and valence width.
+        """
         # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
@@ -1203,6 +1216,9 @@ class AtomHirshfeldModel:
         num_workers,
         skip_compile=False,
     ):
+        """Optimize charge, dipole, quadrupole, volume ratio and valence width with Adam
+        on one device.
+        """
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -1320,6 +1336,12 @@ class AtomHirshfeldModel:
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit charge, dipole, quadrupole, volume ratio and valence width from labeled graphs.
+
+        An explicit dataset replaces the harness dataset. A single dataset is
+        partitioned using ``split_percent``. ``world_size`` above one selects
+        distributed training. Missing data raises ValueError.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -1434,6 +1456,12 @@ class AtomHirshfeldModel:
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Run the six-output model adapter and detach predictions to CPU.
+
+        Returns charges, dipoles, quadrupoles, volume ratios, valence widths
+        and hidden states. By default the adapter splits predictions by
+        molecule. Requires a network returning all six fields.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hfvrA, vwA, hlistA = self.model_predict(batch)
@@ -1459,6 +1487,12 @@ class AtomHirshfeldModel:
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group six-output model predictions by batch and molecule.
+
+        The final batch may contain empty molecule slots. Hidden states stay
+        batched. The loader ignores ``dataloader_num_workers`` and multiple
+        processes raise NotImplementedError.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
@@ -1500,6 +1534,12 @@ class AtomHirshfeldModel:
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
+        """Return one prediction tuple per QCElemental molecule in input order.
+
+        Each tuple holds charges, dipoles, quadrupoles, volume ratios,
+        valence widths and hidden states. ``batch_size`` counts molecules,
+        not atoms, and defaults to two.
+        """
         output = []
         mol_data = []
         cnt = 0
@@ -1539,6 +1579,9 @@ class AtomHirshfeldModel:
 
     @torch.inference_mode()
     def model_predict(self, data):
+        """Unpack a six-output graph model into three multipoles, volume ratios, valence
+        widths and hidden states.
+        """
         charge, dipole, qpole, hirshfeld_volume_ratios, valence_widths, hlist = (
             self.model(data)
         )

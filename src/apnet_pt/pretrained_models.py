@@ -1,3 +1,11 @@
+"""Predict multipoles, interaction energies and corrections from checkpoints.
+
+The atom, AP-Net2 and delta routes check the Hugging Face cache first.
+Set ``QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1`` before the first cache miss
+to permit downloads in a noninteractive process. If downloads are disabled
+or fail and no packaged copy exists, resolution raises ``RuntimeError``.
+"""
+
 import copy
 import logging
 import os
@@ -32,6 +40,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def _hf_hub_download(rel_path: str, local_files_only: bool) -> str:
+    """Look up one checkpoint in the Hub cache, optionally fetching it on a miss."""
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as exc:
@@ -48,11 +57,13 @@ def _hf_hub_download(rel_path: str, local_files_only: bool) -> str:
 
 
 def _packaged_model_path(rel_path: str) -> str | None:
+    """Return the path under ``apnet_pt/models`` if the file exists, else None."""
     model_path = resources.files("apnet_pt").joinpath("models", *rel_path.split("/"))
     return str(model_path) if model_path.is_file() else None
 
 
 def _allow_model_download(missing_paths: list[str]) -> bool:
+    """Cache one decision per process from the environment or a terminal prompt."""
     global _DOWNLOAD_APPROVED
 
     if _DOWNLOAD_APPROVED is not None:
@@ -99,6 +110,7 @@ def _allow_model_download(missing_paths: list[str]) -> bool:
 
 
 def _resolve_pretrained_paths(rel_paths: list[str]) -> dict[str, str]:
+    """Map Hub names to cached, downloaded or packaged files in that priority order."""
     resolved = {}
     missing = []
 
@@ -152,13 +164,11 @@ FUSED_APNET2_WEIGHTS = "qcmlforge_v1"
 
 
 def _check_fused_weights(weights: str) -> None:
-    """Validate ``weights`` against the one fused ensemble that is published.
+    """Check compatibility with the published legacy fused AP-Net2 ensemble.
 
-    The fused route ignores the weight-set registry and always loads
-    ``ap2-fused_ensemble/``, so it cannot honour a ``weights=`` request. Asking
-    for the default set warns instead of silently passing pre-fix weights off as
-    the current default; asking for anything else with no fused counterpart
-    raises.
+    The legacy name is accepted directly. Requesting the current default
+    emits a warning because the fused files predate its atomic weights.
+    Other names raise ValueError; use the separate atom/pair route for them.
     """
     if weights == FUSED_APNET2_WEIGHTS:
         return
@@ -188,12 +198,31 @@ def atom_model_predict(
     weights: str = DEFAULT_APNET2_WEIGHTS,
     use_GPU: bool | None = None,
 ):
-    """Ensemble-average atomic multipoles over a pretrained atom-model ensemble.
+    """Average atom-centered multipoles over all members of one weight set.
 
-    ``weights`` names the ensemble: QCMLForge-trained by default, or
-    ``"ap2_tf_paper"`` for the atom models published with the AP-Net2 paper.
-    ``use_GPU`` is passed to the model harness: None uses CUDA when available,
-    False forces the CPU.
+    Parameters
+    ----------
+    mols : list of Molecule
+        Nonempty sequence of QCElemental molecules, each treated as one graph.
+    compile : bool, optional
+        Compile each member after loading its weights (default True).
+    batch_size : int, optional
+        Molecules per forward pass, default 3.
+    return_mol_arrays : bool, optional
+        Split each property by molecule (default) rather than concatenate atoms.
+    weights : str, optional
+        AP-Net2 weight set, default ``"qcmlforge"``.
+    use_GPU : bool or None, optional
+        False selects CPU; None uses CUDA when available.
+
+    Returns
+    -------
+    tuple
+        Three lists of float64 arrays in input order: charges ``(n,)``,
+        dipoles ``(n, 3)`` and quadrupoles ``(n, 3, 3)`` in atomic units
+        for each molecule of n atoms. With ``return_mol_arrays=False``,
+        returns three arrays with the combined atom axis and a fourth item:
+        a list of exclusive end offsets, including the total atom count.
     """
     num_models = apnet2_weight_set_size(weights)
     atom_rel_paths = [
@@ -277,17 +306,34 @@ def apnet2_model_predict(
     weights: str = DEFAULT_APNET2_WEIGHTS,
     use_GPU: bool | None = None,
 ):
-    """Ensemble-average APNet2 interaction energies for ``mols``.
+    """Average interaction energies over AP-Net2 checkpoints.
 
-    ``weights`` names the ensemble, as in :func:`atom_model_predict`. Returns an
-    ``(N, 5)`` array: total, elst, exch, indu, disp, all in kcal/mol.
+    Parameters
+    ----------
+    mols : list of Molecule
+        QCElemental dimers with two fragments each.
+    compile : bool, optional
+        Compile the loaded models (default True).
+    batch_size : int, optional
+        Dimers per forward pass, default 16.
+    ensemble_model_dir : str, optional
+        Unused. Checkpoints are resolved by repository-relative name.
+    ap2_fused : bool, optional
+        False (default) uses matched atom and pair models. The experimental
+        fused route averages four copies loaded from members 1, 1, 2 and 3.
+    weights : str, optional
+        ``"qcmlforge"`` (default), ``"qcmlforge_v1"`` or ``"ap2_tf_paper"``.
+        Only v1 has fused weights. Fused inference warns and substitutes v1
+        for the default, and rejects the paper weights with ``ValueError``.
+    use_GPU : bool or None, optional
+        False forces CPU; None selects CUDA when available.
 
-    ``ap2_fused=True`` ignores ``weights`` and loads the only published fused
-    ensemble, which is the ``"qcmlforge_v1"`` generation; see
-    :data:`FUSED_APNET2_WEIGHTS`.
-
-    ``use_GPU`` is passed to the model harnesses, as in
-    :func:`atom_model_predict`.
+    Returns
+    -------
+    numpy.ndarray
+        Float64 array of shape ``(len(mols), 5)`` in kcal/mol. Each row
+        contains total, electrostatics, exchange, induction and dispersion.
+        The total is the sum of the four components, up to rounding.
     """
     if ap2_fused:
         _check_fused_weights(weights)
@@ -356,44 +402,54 @@ def apnet2_model_predict_pairs(
     weights: str = DEFAULT_APNET2_WEIGHTS,
     use_GPU: bool | None = None,
 ):
-    """
-    Compute ensemble-averaged APNet2 pairwise interaction energies for specified fragment pairs and return per-molecule energies, per-atom pairwise arrays, and a fragment-pair breakdown DataFrame.
+    """Sum AP-Net2 atom-pair contributions over named groups of atoms.
 
-    Parameters:
-        mols: Iterable of Molecule
-            Molecules to evaluate.
-        fAs: list[dict[str, list[int]]]
-            Per-molecule fragment-A definitions: a list with one dict per molecule mapping fragment names to 1-based atom indices belonging to fragment A.
-        fBs: list[dict[str, list[int]]]
-            Per-molecule fragment-B definitions: a list with one dict per molecule mapping fragment names to 1-based atom indices belonging to fragment B.
-        compile: bool, optional
-            If True, compile models before prediction.
-        batch_size: int, optional
-            Prediction batch size used by the model.
-        ensemble_model_dir: str, optional
-            Directory containing ensemble model files.
-        print_results: bool, optional
-            If True, print a formatted per-fragment summary to stdout.
-        ap2_fused: bool, optional
-            If True, use the fused APNet2 variant; otherwise use the standard APNet2 ensemble.
-            The fused variant ignores ``weights`` and always loads the only
-            published fused ensemble, whose atom weights predate the AtomMPNN
-            scatter fix; pass ap2_fused=False to get the default weights.
-        weights: str, optional
-            Named weight set from ``apnet_pt.hf_pretrained.apnet2_weight_sets()``.
-            Defaults to the QCMLForge-trained ensemble; ``"ap2_tf_paper"`` selects
-            the ensemble published with the AP-Net2 paper and requires ap2_fused=False.
-        use_GPU: bool | None, optional
-            Passed to the model harnesses: None uses CUDA when available,
-            False forces the CPU.
+    Parameters
+    ----------
+    mols : list of Molecule
+        QCElemental dimers, with all atoms of A before those of B.
+    compile : bool, optional
+        Compile each model after loading (default True).
+    batch_size : int, optional
+        Number of dimers per batch, default 16.
+    ensemble_model_dir : str, optional
+        Unused; this does not override checkpoint resolution.
+    fAs, fBs : list of dict
+        Required, one mapping per dimer from group name to a nonempty list
+        of **one-based dimer** atom numbers. For two waters, for example,
+        use ``fAs=[{"A": [1, 2, 3]}]`` and ``fBs=[{"B": [4, 5, 6]}]``.
+    print_results : bool, optional
+        Print a formatted table. Group indices and molecules are printed
+        even when False.
+    ap2_fused : bool, optional
+        Defaults to True here, unlike :func:`apnet2_model_predict`. Set
+        False for the separate atom and pair ensemble.
+    weights : str, optional
+        Defaults to ``"qcmlforge"``. Fused inference warns and uses
+        ``"qcmlforge_v1"`` instead (members 1, 1, 2, 3).
+    use_GPU : bool or None, optional
+        False forces CPU; None selects CUDA when available.
 
-    Returns:
-        pred_IEs (numpy.ndarray):
-            Array of shape (N, 5) where N is the number of molecules. Column 0 is the ensemble-averaged total interaction energy; columns 1–4 are the ensemble-averaged energy components in the order: electrostatics, exchange, induction, dispersion.
-        pairwise_energies (list):
-            Per-molecule pairwise energy arrays averaged over the ensemble. For each molecule this contains component arrays indexed by component (elst, exch, indu, disp) and atom indices for fragment A and fragment B (component, nA_atoms, nB_atoms).
-        df (pandas.DataFrame):
-            Fragment-pair breakdown with columns ["fA-fB", "total", "elst", "exch", "indu", "disp"], one row per fragment-A/fragment-B pair.
+    Returns
+    -------
+    energies : numpy.ndarray
+        Float64 ``(N, 5)`` array in kcal/mol: total, electrostatics,
+        exchange, induction and dispersion for each of N dimers.
+    pairs : list of numpy.ndarray
+        One ``(4, nA, nB)`` array per dimer in the same component order
+        without the total. Atom axes are zero-based and local to each monomer.
+    groups : pandas.DataFrame
+        One row per group combination in dimer and mapping order. Columns
+        are ``fA-fB``, ``total``, ``elst``, ``exch``, ``indu``, ``disp``.
+        All energies are in kcal/mol. There is no dimer ID column.
+
+    Raises
+    ------
+    AssertionError
+        If either mapping list is None or a B index is at most nA.
+    ValueError
+        If the requested weight set is unknown or unavailable for fusion
+        (except for the default fallback).
     """
     if ap2_fused:
         _check_fused_weights(weights)
@@ -542,11 +598,33 @@ def apnet3_model_predict_pairs(
     fBs: list[dict[str, list[int]]] | None = None,
     print_results: bool = False,
 ):
-    """
-    Predicts AP2 pairwise energies that correspond to an FSAPT calculation. fA
-    and fB are LISTS of dictionaries that specify the atom indices for fragment
-    A and B to sum their contributions. The syntax is identical to the Psi4
-    FSAPT updates from https://github.com/psi4/psi4/pull/3222
+    """Evaluate one experimental AP-Net3 model on named atom groups.
+
+    This requires local test checkpoints in ``tests/test_models/ap3_ensemble_0``;
+    it does not resolve published weights. Neither ``compile`` nor
+    ``ensemble_model_dir`` is used.
+
+    Parameters
+    ----------
+    mols : list of Molecule
+        QCElemental dimers with fragment A first.
+    compile : bool, optional
+        Ignored.
+    batch_size : int, optional
+        Dimers per prediction batch, default 16.
+    ensemble_model_dir : str, optional
+        Ignored.
+    fAs, fBs : list of dict
+        Required group names and one-based dimer indices, as for
+        :func:`apnet2_model_predict_pairs`.
+    print_results : bool, optional
+        Print geometries and group energies in addition to progress messages.
+
+    Returns
+    -------
+    tuple
+        Dimer energies, atom-pair arrays and group DataFrame in the layout
+        of :func:`apnet2_model_predict_pairs`, without ensemble averaging.
     """
 
     current_file_path = os.path.dirname(os.path.realpath(__file__))
@@ -759,10 +837,12 @@ _DAPNET2_TARGET_SUFFIX = f"_{clean_str_for_filename('CCSD(T)/CBS/CP')}.pt"
 
 
 def _decode_dapnet2_method(method: str) -> str:
+    """Restore parentheses and plus signs in a checkpoint's method label."""
     return method.replace("_LP_", "(").replace("_RP_", ")").replace("plus", "+")
 
 
 def _format_dapnet2_level_of_theory(filename: str) -> str:
+    """Parse a source level ending in a known basis and correction or ``_adz``."""
     level = filename.removesuffix(_DAPNET2_TARGET_SUFFIX)
     if level.endswith("_adz"):
         return f"{_decode_dapnet2_method(level.removesuffix('_adz'))}/adz"
@@ -786,16 +866,17 @@ DAPNET2_PRETRAINED_LEVELS = {
 
 
 def dapnet2_levels_of_theory_pretrained() -> list[str]:
-    """Return user-facing source levels with pretrained dAPNet2 models.
+    """List the source levels accepted as ``m1`` for published corrections.
 
-    Each value uses ``method/basis/correction`` notation and can be passed
-    directly as ``m1`` to :func:`dapnet2_model_predict`. All models predict a
-    correction to ``CCSD(T)/CBS/CP``.
+    Most use ``method/basis/correction`` notation. Short labels such as
+    ``B3LYP-D3BJ/adz`` have no correction suffix. This lists registered
+    names, not locally cached files.
     """
     return list(DAPNET2_PRETRAINED_LEVELS)
 
 
 def _resolve_dapnet2_pretrained_path(m1: str, m2: str) -> str:
+    """Try both filename conventions and registered aliases before raising RuntimeError."""
     m1_clean = clean_str_for_filename(m1)
     m2_clean = clean_str_for_filename(m2)
     rel_paths = [
@@ -832,6 +913,40 @@ def dapnet2_model_predict(
     batch_size: int = 16,
     use_GPU: bool = None,
 ) -> np.ndarray:
+    """Predict a signed interaction-energy error, not a corrected total.
+
+    Parameters
+    ----------
+    mols : list of Molecule
+        Two-fragment QCElemental dimers.
+    m1 : str
+        Source level from :func:`dapnet2_levels_of_theory_pretrained`.
+    m2 : str
+        Target level. Published models require ``"CCSD(T)/CBS/CP"``.
+    compile : bool, optional
+        Unused; the function does not call the harness compilation method.
+    pre_trained_model_path : str or None, optional
+        Local delta checkpoint. Supplying a path bypasses both level names
+        but does not replace the pretrained atom and AP-Net2 backbones.
+    batch_size : int, optional
+        Dimers per batch, default 16.
+    use_GPU : bool or None, optional
+        False forces CPU; None uses CUDA when available.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float64 vector of length ``len(mols)``. For published weights,
+        the training target is ``E(m1) - E(m2)`` in kcal/mol. Subtract
+        this estimate from the source energy to approximate the target.
+
+    Raises
+    ------
+    ValueError
+        If no explicit delta path is given and the target is unsupported.
+    RuntimeError
+        If the required pretrained files cannot be resolved.
+    """
     base_model_paths = _resolve_pretrained_paths(
         list(DAPNET2_BACKBONE_PATHS.values())
     )

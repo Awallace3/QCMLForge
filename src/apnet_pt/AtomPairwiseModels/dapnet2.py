@@ -1,3 +1,5 @@
+"""Predict level-of-theory differences from AP-Net2 pair features."""
+
 import torch
 import torch.nn as nn
 from apnet_pt.util import scatter_sum_compile
@@ -45,6 +47,7 @@ from copy import deepcopy
 
 
 class APNet2_dAPNet2_MPNN(nn.Module):
+    """Evaluate AP-Net2 and a scalar correction readout in the same forward pass."""
     def __init__(
         self,
         apnet2_model: APNet2_MPNN,
@@ -55,6 +58,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         r_cut_im=8.0,
         r_cut=5.0,
     ):
+        """Attach a scalar correction network to the supplied AP-Net2 backbone."""
         super().__init__()
 
         self.n_message = n_message
@@ -87,6 +91,9 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -98,14 +105,8 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the model configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Configuration dictionary containing all hyperparameters needed
-            to reconstruct this model.
+        """Return message depth, basis and layer widths and both cutoffs, excluding the
+        AP-Net2 weights.
         """
         return {
             "n_message": self.n_message,
@@ -117,7 +118,7 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the scalar correction readout and the attached AP-Net2 backbone."""
         from apnet_pt.model_print import ModelInfo, get_model_info, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -171,31 +172,12 @@ class APNet2_dAPNet2_MPNN(nn.Module):
         quadB,
         hlistB,
     ):
-        """
-        Compute per-dimer energy outputs by running the inner APNet2 model and applying the frozen readout to short-range interaction embeddings.
+        """Return a delta column followed by five AP-Net2 intermediates.
 
-        Parameters:
-            ZA (Tensor): Atomic numbers for monomer A, batched for all dimers.
-            RA (Tensor): Positions for atoms in monomer A.
-            ZB (Tensor): Atomic numbers for monomer B.
-            RB (Tensor): Positions for atoms in monomer B.
-            e_ABsr_source, e_ABsr_target (Tensor): Short-range intermolecular edge index tensors (source and target).
-            dimer_ind (Tensor): Mapping from short-range edge/global entries to dimer indices used for aggregation.
-            e_ABlr_source, e_ABlr_target (Tensor): Long-range intermolecular edge index tensors (source and target).
-            dimer_ind_lr (Tensor): Mapping for long-range entries to dimer indices.
-            e_AA_source, e_AA_target (Tensor): Intramonomer edge indices for monomer A.
-            e_BB_source, e_BB_target (Tensor): Intramonomer edge indices for monomer B.
-            total_charge_A, total_charge_B (Tensor): Total charges for monomer A and B for each dimer.
-            qA, muA, quadA, hlistA (Tensor): Predicted atomic multipole and descriptor arrays for monomer A.
-            qB, muB, quadB, hlistB (Tensor): Predicted atomic multipole and descriptor arrays for monomer B.
-
-        Returns:
-            E_output (Tensor): Per-dimer aggregated energy tensor expanded to match the original number of dimers; shape (ndimer, C) where C is readout output channels.
-            E_sr (Tensor): Short-range energy contributions from the inner APNet2 model prior to readout aggregation.
-            E_elst_sr (Tensor): Short-range electrostatic energy components from the inner APNet2 model.
-            E_elst_lr (Tensor): Long-range electrostatic energy components from the inner APNet2 model.
-            hAB (Tensor): Short-range embedding/features for interactions A->B produced by the inner APNet2 model.
-            hBA (Tensor): Short-range embedding/features for interactions B->A produced by the inner APNet2 model.
+        The first output is the sum of distance-weighted directional readouts
+        per dimer, not the backbone energy plus that sum. It is followed by
+        learned short-range terms, short- and long-range electrostatic terms
+        and the two directional feature matrices.
         """
         E_pairmodel, E_sr, E_elst_sr, E_elst_lr, hAB, hBA, cutoff = self.apnet2_model(
             ZA,
@@ -249,10 +231,14 @@ class APNet2_dAPNet2_MPNN(nn.Module):
 
 
 class dAPNet2_MPNN(nn.Module):
+    """Map precomputed directional AP-Net2 features to a scalar delta per dimer."""
     def __init__(
         self,
         n_neuron=128,
     ):
+        """Initialize the scalar readout with a lazy input projection for cached pair
+        features.
+        """
         super().__init__()
 
         self.n_neuron = n_neuron
@@ -274,6 +260,9 @@ class dAPNet2_MPNN(nn.Module):
         )
 
     def _make_layers(self, layer_nodes, activations):
+        """Infer the input width lazily, then connect successive readout widths with the
+        requested activations.
+        """
         layers = []
         # Start with a LazyLinear so we don't have to fix input dim
         layers.append(nn.LazyLinear(layer_nodes[0]))
@@ -285,21 +274,13 @@ class dAPNet2_MPNN(nn.Module):
         return nn.Sequential(*layers)
 
     def get_config(self) -> dict:
-        """
-        Return the model configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Configuration dictionary containing all hyperparameters needed
-            to reconstruct this model.
-        """
+        """Return the hidden width ``n_neuron`` needed to build the scalar readout."""
         return {
             "n_neuron": self.n_neuron,
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Summarize feature inputs and parameter counts for the delta readout alone."""
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -323,18 +304,11 @@ class dAPNet2_MPNN(nn.Module):
         dimer_ind,
         ndimer,
     ):
-        """
-        Compute aggregated per-dimer energy predictions from pairwise readout embeddings.
+        """Sum AB and BA readouts after weighting each pair by ``cutoff``.
 
-        Parameters:
-            h_AB (Tensor): Readout embeddings for AB-directed pairs.
-            h_BA (Tensor): Readout embeddings for BA-directed pairs.
-            cutoff (Tensor or float): Per-pair multiplicative cutoff weights applied to predicted pair energies.
-            dimer_ind (LongTensor): 1D index tensor mapping each pair row to a dimer index for aggregation.
-            ndimer (int): Total number of dimers in the original batch; determines the first dimension of the output.
-
-        Returns:
-            Tensor: Aggregated energy tensor of shape (ndimer, C) where C is the number of output channels from the readout; each row is the sum of scaled pair contributions for that dimer.
+        ``h_AB`` and ``h_BA`` have one row per short-range pair. ``dimer_ind``
+        must be a nonempty vector of zero-based dimer indices. Returns shape
+        ``(ndimer, 1)`` with zero rows for dimers without contributions.
         """
         EAB_sr = self.readout_layer_energy(h_AB)
         EBA_sr = self.readout_layer_energy(h_BA)
@@ -353,6 +327,7 @@ class dAPNet2_MPNN(nn.Module):
 
 
 class APNet2_dAPNet2Model:
+    """Fit or evaluate the combined AP-Net2 backbone and delta readout on dimer graphs."""
     def __init__(
         self,
         apnet2_mpnn,
@@ -381,11 +356,8 @@ class APNet2_dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        """Attach the required AP-Net2 network and optional atomic model to the combined
+        correction harness.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -466,6 +438,9 @@ class APNet2_dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one delta graph dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return dapnet2_module_dataset(
                     root=ds_root,
                     r_cut=r_cut,
@@ -496,6 +471,9 @@ class APNet2_dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the delta graph training and test datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     dapnet2_module_dataset(
                         root=ds_root,
@@ -550,7 +528,9 @@ class APNet2_dAPNet2Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the dAPNet2 harness."""
+        """Group the atomic, backbone and correction summaries under the name
+        ``dAPNet2Model``.
+        """
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         children = []
@@ -581,6 +561,9 @@ class APNet2_dAPNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run each stored batch through ``eval_fn`` in evaluation mode, discarding
+        predictions.
+        """
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -588,6 +571,7 @@ class APNet2_dAPNet2Model:
         return
 
     def compile_model(self):
+        """Configure Dynamo capture and compile the combined model in place."""
         # self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -598,22 +582,11 @@ class APNet2_dAPNet2Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
-        """
-        Load pretrained model weights from checkpoint files.
+        """Load compatible pair and atom states into the existing models and return self.
 
-        Parameters
-        ----------
-        ap2_model_path : str, optional
-            Path to the dAPNet2 checkpoint file
-        am_model_path : str, optional
-            Path to the atom model checkpoint file
-        model_id : int, optional
-            Model ID to load from bundled ensemble models
-
-        Returns
-        -------
-        self
-            The model instance with loaded weights
+        An ensemble index overrides the two paths and resolves legacy AP-Net2
+        and atomic filenames. Without an index both paths are required or
+        ValueError is raised. The pair state must match the combined network.
         """
         if model_id is not None:
             model_paths = resolve_pretrained_paths(
@@ -657,20 +630,8 @@ class APNet2_dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the apnet2_model and atom_model as submodels.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Complete v2 checkpoint dictionary
+        """Collect combined-model weights with separate AP-Net2 and atomic submodel
+        entries when available.
         """
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
@@ -727,15 +688,8 @@ class APNet2_dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint to
-        metadata : dict, optional
-            Additional metadata to include
+        """Write the harness checkpoint with optional metadata and print the destination
+        path.
         """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
@@ -745,6 +699,9 @@ class APNet2_dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Pass graph edges and monomer properties to the combined backbone and delta
+        readout.
+        """
         return self.model(
             ZA=batch.ZA,
             RA=batch.RA,
@@ -779,6 +736,9 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         for i in range(0, len(mol_data), batch_size):
             batch_mol_data = mol_data[i : i + batch_size]
@@ -864,6 +824,9 @@ class APNet2_dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Return a float64 delta column of shape ``(N, 1)`` for N dimers using graph
+        cutoffs in ångströms.
+        """
         mol_data = [[*qcel_dimer_to_pyg_data(mol)] for mol in mols]
         predictions = np.zeros((len(mol_data), 1))
         for i in range(0, len(mol_data), batch_size):
@@ -946,6 +909,7 @@ class APNet2_dAPNet2Model:
         return predictions
 
     def example_input(self):
+        """Prepare a water dimer graph with atomic predictions for the combined model."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -965,6 +929,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -974,14 +939,13 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
-        """
+        """Optimize scalar errors from dimer graphs and return epoch loss and delta MAE."""
         self.model.train()
         comp_errors_t = []
         total_loss = 0.0
@@ -1012,6 +976,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -1047,6 +1012,10 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs. This legacy loop indexes four error
+        columns, unlike the scalar delta readout.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -1106,6 +1075,10 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs. This legacy
+        loop indexes four error columns, unlike the scalar delta readout.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -1171,6 +1144,9 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Run the legacy distributed loop, whose four-component metric indexing is
+        incompatible with scalar delta labels.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -1329,6 +1305,9 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
+        """Optimize the combined delta model on one device and restore the selected
+        model.
+        """
         # (1) Compile Model
         rank_device = self.device
         self.model.to(rank_device)
@@ -1452,9 +1431,13 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        hyperparameters match the defaults in the original code:
-        https://chemrxiv.org/engage/chemrxiv/article-details/65ccd41866c1381729a2b885
+        """Fit a signed delta using the combined backbone and readout.
+
+        An explicit dataset overrides the harness dataset. Pass a list of
+        training and validation sets to bypass the default 90:10 split.
+        Shuffling is off by default. ``world_size`` above one selects
+        distributed training; ``optimize_for_speed`` is unused. Missing
+        data raises ValueError.
         """
         if dataset is not None:
             self.dataset = dataset
@@ -1585,6 +1568,9 @@ units angstrom
 
 
 class dAPNet2Model:
+    """Fit scalar energy differences from cached pair features or obtain them from an
+    AP-Net2 harness.
+    """
     def __init__(
         self,
         apnet2_model=None,
@@ -1613,11 +1599,8 @@ class dAPNet2Model:
         ds_prebatched=False,
         print_lvl=0,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
-
-        use_GPU will check for a GPU and use it if available unless set to false.
+        """Configure the scalar readout and optional AP-Net2 harness for generating
+        directional features.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -1685,6 +1668,9 @@ class dAPNet2Model:
         ):
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one cached feature dataset, overriding the configured
+                reprocessing flag when ``fp`` is supplied.
+                """
                 return dapnet2_module_dataset_apnetStored(
                     root=ds_root,
                     r_cut=r_cut,
@@ -1715,6 +1701,9 @@ class dAPNet2Model:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the cached feature training and test datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     dapnet2_module_dataset_apnetStored(
                         root=ds_root,
@@ -1769,7 +1758,7 @@ class dAPNet2Model:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the dAPNet2 harness."""
+        """Summarize the delta readout and any attached atomic and AP-Net2 networks."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         children = []
@@ -1799,6 +1788,7 @@ class dAPNet2Model:
 
     @torch.inference_mode()
     def predict_from_dataset(self):
+        """Run stored feature batches in evaluation mode without retaining predictions."""
         self.model.eval()
         for batch in self.dataset:
             batch = batch.to(self.device)
@@ -1806,6 +1796,7 @@ class dAPNet2Model:
         return
 
     def compile_model(self):
+        """Replace the harness network with a compiled PyTorch module in place."""
         self.model.to(self.device)
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = False
@@ -1816,6 +1807,11 @@ class dAPNet2Model:
     def set_pretrained_model(
         self, ap2_model_path=None, am_model_path=None, model_id=None
     ):
+        """Load AP-Net2 and atom backbone weights, not delta readout weights.
+
+        Provide both local paths or a legacy ensemble index. The index takes
+        precedence. Returns self after loading state into both backbone objects.
+        """
         if model_id is not None:
             model_paths = resolve_pretrained_paths(
                 [
@@ -1852,20 +1848,8 @@ class dAPNet2Model:
         return self
 
     def _create_checkpoint(self, metadata: dict = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        The checkpoint embeds the apnet2_model and atom_model as submodels.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Complete v2 checkpoint dictionary
+        """Package the scalar readout, adding backbone and atomic weights when attached
+        to the harness.
         """
         cpu_model = model_io.unwrap_model(self.model).to("cpu")
         config = cpu_model.get_config()
@@ -1928,15 +1912,8 @@ class dAPNet2Model:
         return checkpoint
 
     def save_model(self, path: str, metadata: dict = None) -> None:
-        """
-        Save the model to a checkpoint file.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint to
-        metadata : dict, optional
-            Additional metadata to include
+        """Write the harness checkpoint with optional metadata and print the destination
+        path.
         """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
@@ -1946,6 +1923,9 @@ class dAPNet2Model:
     # The main forward/eval function
     ############################################################################
     def eval_fn(self, batch):
+        """Forward cached directional features, pair weights, dimer indices and count to
+        the delta network.
+        """
         return self.model(
             h_AB=batch.h_AB,
             h_BA=batch.h_BA,
@@ -1961,6 +1941,9 @@ class dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ):
+        """Prepare a dimer batch for the model device using intra- and intermolecular
+        cutoffs in ångströms.
+        """
         dimers = []
         for i in range(0, len(mols) + len(mols) % batch_size + 1, batch_size):
             upper_bound = min(i + batch_size, len(mols))
@@ -1994,6 +1977,13 @@ class dAPNet2Model:
         r_cut=5.0,
         r_cut_im=8.0,
     ) -> np.ndarray:
+        """Return one float64 delta prediction per input dimer as a NumPy vector.
+
+        ``batch_size`` counts QCElemental dimers. The AP-Net2 backbone supplies
+        the cutoffs and must return hidden states; the ``r_cut`` and ``r_cut_im``
+        arguments are ignored. For published checkpoints the result is the
+        source minus reference interaction energy in kcal/mol.
+        """
         predictions = np.zeros((len(mols)))
         for i in range(0, len(mols) + len(mols) % batch_size + 1, batch_size):
             upper_bound = min(i + batch_size, len(mols))
@@ -2022,6 +2012,7 @@ class dAPNet2Model:
         return predictions
 
     def example_input(self):
+        """Build an example of the cached hidden-feature input from a water dimer."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -2041,6 +2032,7 @@ units angstrom
     ########################################################################
 
     def __setup(self, rank, world_size):
+        """Initialize the rank's distributed process group using NCCL or Gloo."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         if torch.cuda.is_available():
@@ -2050,13 +2042,14 @@ units angstrom
         torch.manual_seed(43)
 
     def __cleanup(self):
+        """Release the distributed process group after this rank finishes training."""
         dist.destroy_process_group()
 
     def __train_batches_single_proc(
         self, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
-        """
-        Single-process training loop body.
+        """Optimize scalar errors from cached pair features and return epoch loss and
+        delta MAE.
         """
         self.model.train()
         comp_errors_t = []
@@ -2085,6 +2078,7 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches_single_proc(self, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps and return loss and total MAE."""
         self.model.eval()
         comp_errors_t = []
         total_loss = 0.0
@@ -2120,6 +2114,10 @@ units angstrom
     def __train_batches(
         self, rank, dataloader, loss_fn, optimizer, rank_device, scheduler
     ):
+        """Update weights across ranks and return loss followed by total, electrostatic,
+        exchange, induction and dispersion MAEs. This legacy loop indexes four error
+        columns, unlike the scalar delta readout.
+        """
         self.model.train()
         total_loss = 0.0
         total_error = 0.0
@@ -2179,6 +2177,10 @@ units angstrom
 
     # @torch.inference_mode()
     def __evaluate_batches(self, rank, dataloader, loss_fn, rank_device):
+        """Evaluate without optimizer steps across ranks and return loss followed by
+        total, electrostatic, exchange, induction and dispersion MAEs. This legacy
+        loop indexes four error columns, unlike the scalar delta readout.
+        """
         self.model.eval()
         total_loss = 0.0
         total_error = 0.0
@@ -2244,6 +2246,9 @@ units angstrom
         num_workers,
         lr_decay=None,
     ):
+        """Run the legacy distributed loop, whose four-component metric indexing is
+        incompatible with scalar delta labels.
+        """
         print(f"{self.device.type=}")
         if self.device.type == "cpu":
             rank_device = "cpu"
@@ -2402,6 +2407,9 @@ units angstrom
         lr_decay=None,
         skip_compile=False,
     ):
+        """Fit the scalar readout on stored directional features with one Adam
+        optimizer.
+        """
         # (1) Compile Model
         rank_device = self.device
         self.model.to(rank_device)
@@ -2519,9 +2527,13 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
-        """
-        hyperparameters match the defaults in the original code:
-        https://chemrxiv.org/engage/chemrxiv/article-details/65ccd41866c1381729a2b885
+        """Fit a signed delta from stored AP-Net2 directional features.
+
+        An explicit dataset overrides the harness dataset. Pass a list of
+        training and validation sets to bypass the default 90:10 split.
+        Shuffling is off by default. ``world_size`` above one selects
+        distributed training; ``optimize_for_speed`` is unused. Missing
+        data raises ValueError.
         """
         if dataset is not None:
             self.dataset = dataset

@@ -1,4 +1,6 @@
 # t = n_occ, n_virt, np_total, nbf_aux
+"""Polynomial forms for the interaction-energy estimator's CPU time models."""
+
 polynomial_expressions = {
     "HF": {
         "res_coeffs":[

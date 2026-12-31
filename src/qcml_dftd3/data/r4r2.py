@@ -12,9 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Data: Expectation values
-========================
+"""Atomic radial expectation values for constructing D3 dispersion ratios.
 
 PBE0/def2-QZVP atomic values calculated by S. Grimme in Gaussian (2010),
 rare gases recalculated by J. Mewes with PBE0/aug-cc-pVQZ in Dirac (2018).
@@ -28,20 +26,8 @@ import torch
 def R4R2(
     dtype: torch.dtype | None = None, device: torch.device | None = None
 ) -> torch.Tensor:
-    """
-    Returns the r⁴ over r² expectation values as a tensor.
-
-    Parameters
-    ----------
-    dtype : torch.dtype | None, optional
-        The desired data type of the returned tensor. Defaults to None.
-    device : torch.device | None, optional
-        The desired device of the returned tensor. Defaults to None.
-
-    Returns
-    -------
-    Tensor
-        A tensor containing the r⁴ over r² expectation values.
+    """Return ``sqrt(0.5 * (r⁴/r²) * sqrt(Z))`` indexed by atomic number, with zero for
+    padding.
     """
 
     # Actually calculated r⁴ over r² expectation values
@@ -84,20 +70,8 @@ def R4R2(
 def R4R2_alt(
     dtype: torch.dtype | None = None, device: torch.device | None = None
 ) -> torch.Tensor:
-    """
-    Returns the r⁴ over r² expectation values as a tensor.
-
-    Parameters
-    ----------
-    dtype : torch.dtype | None, optional
-        The desired data type of the returned tensor. Defaults to None.
-    device : torch.device | None, optional
-        The desired device of the returned tensor. Defaults to None.
-
-    Returns
-    -------
-    Tensor
-        A tensor containing the r⁴ over r² expectation values.
+    """Apply the same atomic-number scaling as :func:`R4R2` to the alternative
+    expectation table.
     """
 
     # Actually calculated r⁴ over r² expectation values

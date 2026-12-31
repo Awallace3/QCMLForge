@@ -1,3 +1,5 @@
+"""AP-Net2 atomic message passing, charge conservation and monomer prediction."""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -47,17 +49,7 @@ max_Z = 118  # largest atomic number
 
 
 def unsorted_segment_sum_2d(data, segment_ids, num_segments):
-    """
-    Computes the sum along segments of a tensor. This function supports 2D data.
-
-    Parameters:
-    - data: Tensor of shape (N, F)
-    - segment_ids: Tensor of shape (N,)
-    - num_segments: int, Number of unique segments
-
-    Returns:
-    - Tensor of sum along segments of shape (num_segments, D, F) or (num_segments, F)
-    """
+    """Sum ``(N, F)`` rows by segment into ``(num_segments, F)``, zeroing empty bins."""
     N, F = data.size()
     result = torch.zeros((num_segments, F), dtype=data.dtype, device=data.device)
     segment_ids = segment_ids.unsqueeze(-1).expand(-1, F)
@@ -66,16 +58,8 @@ def unsorted_segment_sum_2d(data, segment_ids, num_segments):
 
 
 def unsorted_segment_sum_3d(data, segment_ids, num_segments):
-    """
-    Computes the sum along segments of a tensor. This function supports 3D data.
-
-    Parameters:
-    - data: Tensor of shape (N, D, F)
-    - segment_ids: Tensor of shape (N,)
-    - num_segments: int, Number of unique segments
-
-    Returns:
-    - Tensor of sum along segments of shape (num_segments, D, F) or (num_segments, F)
+    """Sum ``(N, D, F)`` edge features into ``(num_segments, D, F)`` by first-axis
+    index.
     """
     N, D, F = data.size()
     result = torch.zeros((num_segments, D, F), dtype=data.dtype, device=data.device)
@@ -85,6 +69,9 @@ def unsorted_segment_sum_3d(data, segment_ids, num_segments):
 
 
 def make_quad(flat_quad):
+    """Expand xx, xy, xz, yy, yz, zz rows to traceless symmetric matrices on the input
+    device.
+    """
     natom = flat_quad.size()[0]
     full_quad = torch.zeros(
         (natom, 3, 3), device=flat_quad.device, dtype=flat_quad.dtype
@@ -110,6 +97,7 @@ def make_quad(flat_quad):
 
 # @torch.jit.script
 def get_distances(RA, RB, e_source, e_target):
+    """Return edge lengths and B-minus-A displacements in the input coordinate units."""
     RA_source = torch.index_select(RA, dim=0, index=e_source)
     # print(RA_source[:10])
     # print(np.load(f"tf_outputs/am/am__RA_source.npy")[:10])
@@ -126,11 +114,10 @@ def get_distances(RA, RB, e_source, e_target):
 
 
 class Envelope(nn.Module):
-    """
-    Envelope function that ensures a smooth cutoff in PyTorch.
-    """
+    """Smooth a reciprocal distance with a polynomial up to the unit cutoff."""
 
     def __init__(self, exponent):
+        """Precompute the three polynomial coefficients using ``p = exponent + 1``."""
         super(Envelope, self).__init__()
         self.exponent = exponent
 
@@ -140,6 +127,7 @@ class Envelope(nn.Module):
         self.c = -self.p * (self.p + 1) / 2
 
     def forward(self, inputs):
+        """Evaluate at positive scaled distances, returning zero at and beyond one."""
         # Envelope function divided by r
         env_val = (
             1 / inputs
@@ -154,11 +142,12 @@ class Envelope(nn.Module):
 
 
 class DistanceLayer(nn.Module):
-    """
-    Projects a distance 0 < r < r_cut into an orthogonal basis of Bessel functions in PyTorch.
-    """
+    """Expand distances in a trainable sine basis with a finite cutoff."""
 
     def __init__(self, num_radial=8, r_cut=5.0, envelope_exponent=5):
+        """Store the inverse cutoff and initialize trainable radial frequencies at
+        positive multiples of π.
+        """
         super(DistanceLayer, self).__init__()
         self.num_radial = num_radial
         self.inv_cutoff = 1 / r_cut
@@ -171,6 +160,11 @@ class DistanceLayer(nn.Module):
         self.frequencies = nn.Parameter(freq_init, requires_grad=True)
 
     def forward(self, inputs):
+        """Append a radial feature axis to the input distance tensor.
+
+        Distances must be positive and in the same units as ``r_cut``.
+        An edge vector of length E gives shape ``(E, num_radial)``.
+        """
         # scale to range [0, 1]
         d_scaled = inputs * self.inv_cutoff
         # # print(d_scaled[:10], np.load(f"tf_outputs/am/am__d_scaled.npy")[:10])
@@ -184,7 +178,25 @@ class DistanceLayer(nn.Module):
 
 
 class AtomMPNN(MessagePassing):
+    """Predict atom-centered multipoles from a batch of monomer graphs.
+
+    Parameters
+    ----------
+    n_message : int, optional
+        Number of updates after the initial embedding, default 3.
+    n_rbf : int, optional
+        Radial features per edge, default 8.
+    n_neuron : int, optional
+        Hidden width used to construct update and readout layers, default 128.
+    n_embed : int, optional
+        Features per atom at each step, default 8.
+    r_cut : float, optional
+        Radial cutoff in ångströms, default 5. Supply a matching edge list.
+    """
     def __init__(self, n_message=3, n_rbf=8, n_neuron=128, n_embed=8, r_cut=5.0):
+        """Build element embeddings, charge guesses and separate multipole update and
+        readout layers for each message step.
+        """
         super().__init__(aggr="add")
         self.n_message = n_message
         self.n_rbf = n_rbf
@@ -256,15 +268,7 @@ class AtomMPNN(MessagePassing):
             self.qpole_readout_layers.append(nn.Linear(n_embed, 1))
 
     def get_config(self) -> dict:
-        """
-        Return the configuration dictionary for this model.
-
-        Returns
-        -------
-        dict
-            Dictionary containing all hyperparameters needed to reconstruct
-            this model architecture.
-        """
+        """Return the five architecture arguments needed to construct an untrained copy."""
         return {
             "n_message": self.n_message,
             "n_rbf": self.n_rbf,
@@ -274,7 +278,9 @@ class AtomMPNN(MessagePassing):
         }
 
     def get_model_info(self):
-        """Return a ModelInfo describing this module for print_model_tree."""
+        """Describe the four outputs and count initialized trainable and total
+        parameters.
+        """
         from apnet_pt.model_print import ModelInfo, _safe_numel
 
         n_total = sum(_safe_numel(p) for p in self.parameters())
@@ -291,12 +297,15 @@ class AtomMPNN(MessagePassing):
         )
 
     def info(self):
-        """Print a Unicode model tree for this model."""
+        """Print the Unicode model tree to standard output."""
         from apnet_pt.model_print import model_tree_string
 
         print(model_tree_string(self, unicode=True))
 
     def _make_layers(self, layer_nodes, activations):
+        """Build a sequential network with one linear map per adjacent width pair and
+        optional activations.
+        """
         layers = []
         for i in range(len(layer_nodes) - 1):
             layers.append(nn.Linear(layer_nodes[i], layer_nodes[i + 1]))
@@ -305,6 +314,9 @@ class AtomMPNN(MessagePassing):
         return nn.Sequential(*layers)
 
     def get_messages(self, h0, h, rbf, e_source, e_target):
+        """Concatenate endpoint embeddings, their outer products with the radial basis,
+        and that basis.
+        """
         nedge = e_source.size(0)
 
         h0_source = h0.index_select(0, e_source)
@@ -331,6 +343,27 @@ class AtomMPNN(MessagePassing):
         self,
         batch,
     ):
+        """Update atomic moments without removing isolated atoms.
+
+        Parameters
+        ----------
+        batch : torch_geometric.data.Data
+            Batched ``x`` (atomic numbers), ``R`` (ångströms), directed
+            ``edge_index`` of shape ``(2, E)``, and ``molecule_ind`` per atom.
+            ``total_charge`` and ``natom_per_mol`` each have one entry per graph.
+
+        Returns
+        -------
+        charge : torch.Tensor
+            Shape ``(N,)`` for N atoms, adjusted to conserve charge per graph.
+        dipole : torch.Tensor
+            Atomic dipoles of shape ``(N, 3)``.
+        qpole : torch.Tensor
+            Traceless symmetric quadrupoles of shape ``(N, 3, 3)``.
+        h_list : torch.Tensor
+            Shape ``(N, n_message + 1, n_embed)`` including step zero.
+            All outputs preserve input atom order; moments use atomic units.
+        """
         # Extract variables from batch
         x = batch.x
         edge_index = batch.edge_index
@@ -455,10 +488,16 @@ class AtomMPNN(MessagePassing):
 
 
 def unwrap_model(model):
+    """Return the wrapped module for DistributedDataParallel and leave other objects
+    unchanged.
+    """
     return model.module if isinstance(model, DDP) else model
 
 
 def isolate_atomic_property_predictions(batch, output):
+    """Slice the first four outputs into four lists using contiguous
+    ``batch.natom_per_mol`` counts.
+    """
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -479,6 +518,9 @@ def isolate_atomic_property_predictions(batch, output):
 
 
 def isolate_atomic_property_predictions_q_mu_theta_hlist_hfvr_vw(batch, output):
+    """Split charges, dipoles, quadrupoles and hidden states only; subsequent outputs
+    are ignored.
+    """
     batch_size = batch.natom_per_mol.size(0)
     qA = output[0]
     muA = output[1]
@@ -499,6 +541,15 @@ def isolate_atomic_property_predictions_q_mu_theta_hlist_hfvr_vw(batch, output):
 
 
 class AtomModel:
+    """Train a monomer network or predict multipoles with a single checkpoint.
+
+    With no checkpoint, the architecture arguments initialize an untrained
+    ``AtomMPNN``. Use ``pre_trained_model_path`` to reconstruct a trained
+    network, or load matching weights with :meth:`set_pretrained_model`.
+    CUDA is used when available unless ``use_GPU=False``. No dataset is
+    built by default; pass one directly or set ``ignore_database_null=False``
+    and configure the dataset root and specification.
+    """
     def __init__(
         self,
         dataset=None,
@@ -518,11 +569,12 @@ class AtomModel:
         ds_in_memory=True,
         model_save_path=None,
     ):
-        """
-        If pre_trained_model_path is provided, the model will be loaded from
-        the path and all other parameters will be ignored except for dataset.
+        """Initialize the atom network, recording a supplied dataset without loading another one.
 
-        use_GPU will check for a GPU and use it if available unless set to false.
+        If no dataset is supplied, ``ignore_database_null=False`` requests
+        construction from the dataset root. Outside testing, the presence
+        of ``raw/monomers_qca_train.pkl`` selects the QCArchive split.
+        Checkpoint loading does not disable device or dataset selection.
         """
         if torch.cuda.is_available() and use_GPU is not False:
             device = torch.device("cuda:0")
@@ -577,6 +629,9 @@ class AtomModel:
             print("Setting up dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Open one multipole dataset, overriding the configured reprocessing
+                flag when ``fp`` is supplied.
+                """
                 return atomic_module_dataset(
                     root=ds_root,
                     testing=ds_testing,
@@ -596,6 +651,9 @@ class AtomModel:
             print("Processing Split dataset...")
 
             def setup_ds(fp=ds_force_reprocess):
+                """Return the multipole training and selection datasets in that order,
+                applying ``fp`` to both.
+                """
                 return [
                     atomic_module_dataset(
                         root=ds_root,
@@ -628,7 +686,7 @@ class AtomModel:
         return
 
     def get_model_info(self):
-        """Return a ModelInfo tree for the AtomModel harness."""
+        """Return a harness node with the atomic network as its only child."""
         from apnet_pt.model_print import ModelInfo, get_model_info
 
         child = get_model_info(self.model)
@@ -644,28 +702,22 @@ class AtomModel:
     def set_pretrained_model(
         self, model_path=None, model_id=None, weights=DEFAULT_APNET2_WEIGHTS
     ):
-        """
-        Load a pretrained model from a checkpoint file.
-
-        Supports both v1 (legacy) and v2 checkpoint formats.
+        """Load an atom checkpoint into the current architecture and return self.
 
         Parameters
         ----------
-        model_path : str, optional
-            Path to a checkpoint file
-        model_id : int, optional
-            Ensemble member of ``weights`` to load
+        model_path : path-like or None, optional
+            Local checkpoint to use when no member index is supplied.
+        model_id : int or None, optional
+            Zero-based member index. Overrides ``model_path``.
         weights : str, optional
-            Named weight set to take ``model_id`` from, one of
-            ``apnet_pt.hf_pretrained.apnet2_weight_sets()``. Defaults to the
-            QCMLForge-trained ensemble; pass ``"ap2_tf_paper"`` for the atom
-            models published with the AP-Net2 paper. Ignored when
-            ``model_path`` is given.
+            Ensemble name for index lookup, default ``"qcmlforge"``.
 
-        Returns
-        -------
-        self
-            Returns self for method chaining
+        Raises
+        ------
+        ValueError
+            If both selectors are missing, the set is unknown or the index
+            is outside the set.
         """
         if model_id is not None:
             model_path = resolve_pretrained_path(
@@ -701,18 +753,8 @@ class AtomModel:
         return self
 
     def _create_checkpoint(self, metadata: dict | None = None) -> dict:
-        """
-        Create a v2 checkpoint dictionary for this model.
-
-        Parameters
-        ----------
-        metadata : dict, optional
-            Additional metadata to include in the checkpoint
-
-        Returns
-        -------
-        dict
-            Checkpoint dictionary in v2 format
+        """Return a v2 AtomMPNN checkpoint with configuration from the unwrapped module
+        and optional metadata.
         """
         return model_io.create_checkpoint(
             model=self.model,
@@ -722,20 +764,16 @@ class AtomModel:
         )
 
     def save_model(self, path: str, metadata: dict | None = None) -> None:
-        """
-        Save the model to a checkpoint file in v2 format.
-
-        Parameters
-        ----------
-        path : str
-            Path to save the checkpoint
-        metadata : dict, optional
-            Additional metadata to include
+        """Write a versioned state dictionary and architecture to ``path`` with optional
+        metadata.
         """
         checkpoint = self._create_checkpoint(metadata=metadata)
         model_io.save_checkpoint(checkpoint, path)
 
     def compile_model(self):
+        """Enable dynamic Dynamo capture settings and replace the network with a
+        compiled module.
+        """
         torch._dynamo.config.dynamic_shapes = True
         torch._dynamo.config.capture_dynamic_output_shape_ops = True
         torch._dynamo.config.capture_scalar_outputs = True
@@ -743,15 +781,20 @@ class AtomModel:
         return
 
     def setup(self, rank, world_size):
+        """Initialize a local Gloo process group using port 12355."""
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "12355"
         dist.init_process_group("gloo", rank=rank, world_size=world_size)
         # torch.manual_seed(42)
 
     def cleanup(self):
+        """Destroy the default distributed process group."""
         dist.destroy_process_group()
 
     def _qcel_example_input(self, mols, batch_size=1):
+        """Partition QCElemental monomers into graph batches for the atomic forward
+        pass.
+        """
         mol_data = [qcel_mon_to_pyg_data(mol) for mol in mols]
         batches = []
         for i in range(0, len(mol_data), batch_size):
@@ -761,6 +804,7 @@ class AtomModel:
         return batches
 
     def example_input(self):
+        """Return a one-item list containing an unlabeled water graph batch."""
         mol = qcel.models.Molecule.from_data("""
 0 1
 8   -0.702196054   -0.056060256   0.009942262
@@ -771,6 +815,20 @@ units angstrom
         return self._qcel_example_input([mol], batch_size=1)
 
     def evaluate_model_collate_train(self, data_loader, optimizer=None, loss_fn=None):
+        """Take one optimizer step per labeled batch and collect signed errors.
+
+        ``optimizer`` is required despite its None default. With no ``loss_fn``
+        the batch objective sums three means of squared errors. A custom
+        loss must produce a scalar for charges; the other two losses are averaged.
+
+        Returns
+        -------
+        tuple
+            Sum of batch losses as a float, then detached prediction-minus-label
+            tensors for charges, dipoles and quadrupoles. For n atoms with
+            Cartesian targets their shapes are ``(n,)``, ``(3*n,)`` and
+            ``(3*n, 3)``: the latter two concatenate individual atoms.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.train()
@@ -809,6 +867,11 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def evaluate_model_collate_eval(self, data_loader, loss_fn=None):
+        """Evaluate without gradients and return summed loss and CPU residuals.
+
+        The loss covers the entire loader, but the three residual tensors
+        (charge, dipole, quadrupole) come from the **last batch only**.
+        """
         charge_errors_t, dipole_errors_t, qpole_errors_t = [], [], []
         total_loss = 0.0
         self.model.eval()
@@ -845,6 +908,9 @@ units angstrom
         return total_loss, charge_errors_t, dipole_errors_t, qpole_errors_t
 
     def pretrain_statistics(self, train_loader, test_loader, criterion):
+        """Print last-batch train and test MAEs and return the summed test loss;
+        ``criterion`` is unused.
+        """
         t1 = time.time()
         with torch.no_grad():
             _, charge_errors_t, dipole_errors_t, qpole_errors_t = (
@@ -878,6 +944,9 @@ units angstrom
     def train_batches_single_proc(
         self, rank, dataloader, criterion, optimizer, rank_device
     ):
+        """Optimize charge, dipole and quadrupole MSEs and return summed loss and three
+        per-component MAEs.
+        """
         self.model.train()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -918,6 +987,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def train_batches(self, rank, dataloader, criterion, optimizer, rank_device):
+        """Update atomic weights on this rank and reduce loss and three multipole MAEs
+        across ranks.
+        """
         self.model.train()
         total_charge_error = 0
         total_dipole_error = 0
@@ -960,6 +1032,12 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches_single_proc(self, rank, dataloader, criterion, rank_device):
+        """Return summed batch loss and three componentwise MAEs without gradients.
+
+        The loss sums mean squared charge, dipole and quadrupole errors per
+        batch. MAEs divide absolute errors by the atom count times 1, 3 and 9,
+        respectively. ``criterion`` does not change these calculations.
+        """
         self.model.eval()
         total_charge_error = torch.zeros([], dtype=torch.float32, device=rank_device)
         total_dipole_error = torch.zeros([], dtype=torch.float32, device=rank_device)
@@ -998,6 +1076,9 @@ units angstrom
         return total_loss, charge_mae, dipole_mae, qpole_mae
 
     def evaluate_batches(self, rank, dataloader, criterion, rank_device):
+        """Reduce evaluation loss and absolute errors over ranks, normalizing by 1, 3
+        and 9 entries per atom.
+        """
         self.model.eval()
         total_charge_error = 0
         total_dipole_error = 0
@@ -1049,6 +1130,9 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
+        """Fit atomic moments on one distributed rank; only rank zero writes validation
+        checkpoints.
+        """
         # print(f"{self.device.type = }")
         if self.device.type == "cpu":
             # rank = "cpu"
@@ -1183,6 +1267,9 @@ units angstrom
         num_workers,
         skip_compile=True,
     ):
+        """Optimize the sum of three atomic MSEs with Adam, saving improvements when a
+        path is configured.
+        """
         if self.device.type == "cpu":
             rank_device = "cpu"
         else:
@@ -1277,6 +1364,47 @@ units angstrom
         _tracker_backend=TrackerBackend.WANDB,
         _tracker_event_directory=None,
     ):
+        """Fit atomic multipoles using Adam and optionally save validation improvements.
+
+        Parameters
+        ----------
+        dataset : Dataset, list or None, optional
+            Override the harness dataset. A list supplies training and evaluation
+            datasets in that order; a single dataset is partitioned by index.
+        n_epochs : int, optional
+            Epoch count, default 500.
+        batch_size : int, optional
+            Molecules per loader batch, default 16.
+        lr : float, optional
+            Initial Adam learning rate, default 0.0005.
+        split_percent : float, optional
+            Fraction allocated to training for an unsplit dataset, default 0.9.
+        model_path : path-like or None, optional
+            Destination for improved checkpoints. None disables that file.
+        skip_compile : bool, optional
+            Bypass model compilation, default False.
+        shuffle : bool, optional
+            Permute indices before selection, default True.
+        dataloader_num_workers : int, optional
+            Data loading workers per process, default zero.
+        world_size : int, optional
+            Use one process by default; larger values spawn distributed workers.
+        omp_num_threads_per_process : int or None, optional
+            Written to ``OMP_NUM_THREADS`` as a string.
+        random_seed : int, optional
+            Seed NumPy and PyTorch when nonzero, default 42.
+        wandb_config : WandbConfig or None, optional
+            Optional run tracking configuration.
+        _tracker_backend : TrackerBackend, optional
+            Internal tracking backend selector, default W&B.
+        _tracker_event_directory : str or None, optional
+            Output directory for the file-event test backend.
+
+        Raises
+        ------
+        ValueError
+            If neither the harness nor the call supplies a dataset.
+        """
         self.model_save_path = model_path
         if self.model_save_path is not None:
             print(f"Saving model to {self.model_save_path}")
@@ -1408,6 +1536,12 @@ units angstrom
 
     @torch.inference_mode()
     def predict_multipoles_batch(self, batch, isolate_predictions=True):
+        """Run one collated graph batch and move it and its predictions to CPU.
+
+        By default return four lists of tensors sliced by molecule: charges,
+        dipoles, quadrupoles and hidden states. Set ``isolate_predictions=False``
+        to keep the four tensors concatenated as in :meth:`AtomMPNN.forward`.
+        """
         batch.to(self.device)
         self.model.to(self.device)
         qA, muA, thA, hlistA = self.model(batch)
@@ -1431,6 +1565,14 @@ units angstrom
         world_size=1,  # Default to 1 for single-process operation
         # omp_num_threads_per_process=None,
     ):
+        """Group multipoles into batches, then by molecule within each batch.
+
+        The last batch can contain empty trailing molecule slots. Hidden
+        states are not regrouped. ``world_size`` above one raises
+        NotImplementedError and ``dataloader_num_workers`` is not forwarded.
+        This legacy route calls ``model_predict`` rather than the batch
+        prediction interface.
+        """
         output = []
         data = AtomicDataLoader(self.dataset, batch_size=batch_size, shuffle=False)
         if world_size > 1:
@@ -1459,19 +1601,21 @@ units angstrom
 
     @torch.inference_mode()
     def predict_qcel_mols(self, mols, batch_size=2):
-        """
-        Predict per-atom multipole properties for a list of QCEL-formatted molecules by batching them through the model.
+        """Predict atomic multipoles and embeddings in molecule order.
 
-        Parameters:
-            mols (Iterable): Iterable of molecules in QCEL/monomer format accepted by qcel_mon_to_pyg_data.
-            batch_size (int): Number of molecules to process per model forward pass.
+        Parameters
+        ----------
+        mols : sequence of Molecule
+            QCElemental molecules. Each becomes one graph with a 5 Å cutoff.
+        batch_size : int, optional
+            Molecules per forward pass, default 2.
 
-        Returns:
-            List[Tuple]: A list, one entry per input molecule, of tuples (charges, dipoles, qpoles, hlists) where:
-                - charges: Tensor of shape (n_atoms,) containing predicted atomic charges.
-                - dipoles: Tensor of shape (n_atoms, 3) containing predicted atomic dipole vectors.
-                - qpoles: Tensor of shape (n_atoms, 3, 3) containing predicted atomic quadrupole tensors.
-                - hlists: Tensor or list containing per-atom hidden-state vectors returned by the model.
+        Returns
+        -------
+        list of tuple
+            One tuple per molecule of n atoms: atomic-unit charges ``(n,)``,
+            dipoles ``(n, 3)``, quadrupoles ``(n, 3, 3)`` and hidden states
+            ``(n, n_message + 1, n_embed)``. These are tensors, not arrays.
         """
         output = []
         mol_data = []
@@ -1498,15 +1642,10 @@ units angstrom
 
     @torch.inference_mode()
     def predict_qcel_mols_dimer(self, mols, batch_size=2):
-        """
-        Predict multipole outputs for each dimer and its two monomer fragments.
+        """Predict whole dimers and their first two fragments independently.
 
-        Parameters:
-            mols (Sequence): Sequence of QCEngine/QCEL molecule objects representing dimers; each molecule must support `get_fragment`.
-            batch_size (int): Number of molecules to process per inference batch.
-
-        Returns:
-            tuple: (dimer_output, monA_output, monB_output) where each element is the list of per-molecule prediction tuples produced by `predict_qcel_mols` (e.g., (charges, dipoles, qpoles, hlists) per molecule).
+        Returns three lists in order: dimer, isolated A, isolated B. Each uses
+        the per-molecule tensor layout of :meth:`predict_qcel_mols`.
         """
         monA = [mol.get_fragment([0]) for mol in mols]
         monB = [mol.get_fragment([1]) for mol in mols]
@@ -1516,17 +1655,11 @@ units angstrom
         return dimer_output, monA_output, monB_output
 
     def predict_elst_ind_dimer(self, mols, batch_size=2):
-        """
-        Compute per-dimer electrostatic energies, dimer electrostatic energies after model prediction, and their difference (induction) for a list of QCELEM dimer molecules.
+        """Compare electrostatics from isolated and whole-dimer predictions.
 
-        Parameters:
-            mols (Sequence): Iterable of QCEL dimer molecules; each molecule must contain fragment indexing in `fragments`.
-            batch_size (int): Number of molecules to process per prediction batch.
-
-        Returns:
-            E_elst (list of float): Electrostatic energies computed from monomer reference multipoles for each dimer.
-            E_elst_dimer (list of float): Electrostatic energies computed from model-predicted multipoles on the full dimer for each dimer.
-            E_induction (list of float): Difference `E_elst_dimer - E_elst` for each dimer, representing the induction-like contribution.
+        Returns three lists in kcal/mol: isolated-monomer electrostatics,
+        dimer-derived electrostatics, and the second minus the first. This
+        difference is an induction estimate, not an AP-Net2 readout.
         """
         E_elst, E_elst_dimer, E_induction = [], [], []
         dimer, monA, monB = self.predict_qcel_mols_dimer(
@@ -1581,20 +1714,8 @@ units angstrom
 
     @torch.inference_mode()
     def model_predict(self, data):
-        """
-        Produce atomic multipole predictions and hidden states for a batched input.
-
-        Parameters:
-            data: Batched graph-like object containing at least the attributes
-                `x` (atom types), `edge_index` (edge indices), `R` (positions),
-                `molecule_ind` (molecule indices per atom), `total_charge` (per-batch total charge),
-                and `natom_per_mol` (number of atoms per molecule).
-
-        Returns:
-            charge (Tensor): Per-atom scalar charges with shape (N,).
-            dipole (Tensor): Per-atom dipole vectors with shape (N, 3).
-            qpole (Tensor): Per-atom quadrupole tensors with shape (N, 3, 3), traceless.
-            hlist (Tensor or list[Tensor]): Per-atom hidden representations produced by the model.
+        """Legacy unpacked-tensor call; use ``predict_multipoles_batch`` for the
+        single-graph-argument network.
         """
         charge, dipole, qpole, hlist = self.model(
             data.x,

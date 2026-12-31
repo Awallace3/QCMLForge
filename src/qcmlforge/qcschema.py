@@ -1,13 +1,8 @@
-"""Save a QCArchive dataset as QCSchema files, and read a folder of them.
+"""Exchange QCArchive single-point results as individual JSON files.
 
-`load_folder` returns an object that `qcmlforge.qca_training` accepts in place of
-a QCArchive dataset, so results that never were on a server can be used too:
-
-    ds = qcschema.load_folder("results")
-    dimers = qca_training.sapt_dimers(ds, ds.specification_names[0])
-
-A file holds one single-point ``AtomicResult`` as JSON, as written by
-``qcengine.compute(...).json()`` or by `save_dataset`.
+Use :func:`load_folder` to read a local directory without a server.
+The result implements the subset of the dataset interface consumed by
+``qcmlforge.qca_training``.
 """
 
 import json
@@ -21,18 +16,36 @@ from qcelemental.models import Molecule
 
 
 def _safe(name: str) -> str:
-    """`name` with everything but letters, digits, ``_``, ``.`` and ``-`` replaced."""
+    """Replace runs of unsuitable filename characters with underscores and trim outer
+    underscores.
+    """
     return re.sub(r"[^\w.-]+", "_", name).strip("_")
 
 
 def save_dataset(ds, data_dir: str | Path, specification_name: str) -> Path:
-    """Write the complete records of one specification of a singlepoint dataset.
+    """Write completed single points for one specification to a directory.
 
-    Returns the folder, ``<data_dir>/<dataset name>``, which holds one
-    ``<entry name>.json`` per record. Characters that do not suit a file name
-    become ``_``; the original entry name and the entry's attributes are kept in
-    the file, under ``extras["qca_entry"]``. Existing files of the same entries are
-    replaced, so save another specification to another `data_dir`.
+    Parameters
+    ----------
+    ds : SinglepointDataset
+        QCArchive dataset providing entries and QCSchema-convertible records.
+    data_dir : path-like
+        Parent of the directory named after the dataset.
+    specification_name : str
+        Specification to export. Filenames omit this name; use a different
+        parent for a second specification to avoid overwriting results.
+
+    Returns
+    -------
+    pathlib.Path
+        Directory of JSON files, each preserving the original entry name
+        and attributes in ``extras["qca_entry"]``.
+
+    Raises
+    ------
+    ValueError
+        If two records map to the same filename in this export. Files
+        already written are not rolled back.
     """
     folder = Path(data_dir) / _safe(ds.name)
     folder.mkdir(parents=True, exist_ok=True)
@@ -56,22 +69,27 @@ def save_dataset(ds, data_dir: str | Path, specification_name: str) -> Path:
 
 
 class QCSchemaFolder:
-    """The part of a qcportal singlepoint dataset that the collectors use."""
+    """Expose completed local results through a read-only subset of the single-point
+    dataset interface.
+    """
 
     def __init__(self, name: str, entries: list[SimpleNamespace]) -> None:
+        """Keep the directory name and supplied entries in their original order."""
         self.name = name
         self._entries = entries
 
     @property
     def specification_names(self) -> list[str]:
-        """``method/basis`` of the results, in lower case."""
+        """Return sorted unique lowercase method/basis names."""
         return sorted({entry.specification for entry in self._entries})
 
     @property
     def entry_names(self) -> list[str]:
+        """Return sorted distinct entry names, not one name per file."""
         return sorted({entry.name for entry in self._entries})
 
     def iterate_entries(self, entry_names=None) -> Iterator[SimpleNamespace]:
+        """Yield entries in load order, optionally restricting names by membership."""
         for entry in self._entries:
             if entry_names is None or entry.name in entry_names:
                 yield entry
@@ -79,7 +97,9 @@ class QCSchemaFolder:
     def iterate_records(
         self, entry_names=None, specification_names=None, status=None
     ) -> Iterator[tuple[str, str, SimpleNamespace]]:
-        """All records are complete, so `status` has no effect."""
+        """Yield entry name, specification and record after name filtering; ``status``
+        is ignored.
+        """
         for entry in self.iterate_entries(entry_names):
             if (
                 specification_names is None
@@ -89,7 +109,9 @@ class QCSchemaFolder:
 
 
 def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
-    """The result in `path` and its keywords, or None if it is not a finished one."""
+    """Extract a successful result and normalized keyword string, skipping invalid JSON
+    and unfinished jobs.
+    """
     try:
         result = json.loads(path.read_text())
     except json.JSONDecodeError:  # such as a file cut off when a job was killed
@@ -136,12 +158,26 @@ def _read(path: Path) -> tuple[SimpleNamespace, str] | None:
 
 
 def load_folder(folder: str | Path) -> QCSchemaFolder:
-    """Read every ``*.json`` single-point result in `folder`.
+    """Read successful single-point results from a directory, nonrecursively.
 
-    Files of failed calculations, and JSON files that are no result, are skipped
-    and named. An entry is called after its file. Specifications are called
-    ``method/basis``; a warning tells if one was run with different keywords,
-    because those can change the level of theory.
+    Parameters
+    ----------
+    folder : path-like
+        Directory of ``*.json`` files. Files are processed in sorted order.
+
+    Returns
+    -------
+    QCSchemaFolder
+        Entry names come from saved QCArchive metadata when present, else
+        from filename stems. Specifications use lowercase method/basis names.
+        Different keyword sets under one name issue a warning, not a split.
+
+    Raises
+    ------
+    ValueError
+        If no finished results are found. Invalid JSON, unsuccessful jobs
+        and records missing the molecule or return result are skipped.
+        Other malformed fields can still raise parsing errors.
     """
     paths = sorted(Path(folder).glob("*.json"))
     entries, skipped, keywords = [], [], {}

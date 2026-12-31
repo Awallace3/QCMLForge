@@ -1,16 +1,28 @@
-"""Train/val/test splits, by a built-in rule or your own function, that can grow.
+"""Split training examples into groups and extend the split without moving old rows.
 
->>> parts = split(df, "system")  # {"train": ..., "val": ..., "test": ...}
->>> parts = split(df, my_splitter, {"train": 0.9, "test": 0.1})
->>> parts = extend(parts, new_rows, "system")  # no existing row moves
+>>> import pandas as pd
+>>> from qcmlforge.splits import split, extend
+>>> df = pd.DataFrame({"entry_name": ["a", "b", "c", "d"]})
+>>> parts = split(df, "entry", {"train": 0.5, "test": 0.5})
+Split: train 2 rows (50.0%), test 2 rows (50.0%)
+>>> new_rows = pd.DataFrame({"entry_name": ["e"]})
+>>> larger = extend(parts, new_rows, "entry")
+Round 1: train 1 rows (100.0%), test 0 rows (0.0%)
+>>> larger["test"]["entry_name"].equals(parts["test"]["entry_name"])
+True
 
 A splitter is any function that names the split of each row::
+
+    import numpy as np
 
     def my_splitter(df, fractions, existing, seed):
         # Largest dimers to test.
         size = df["ZA"].map(len) + df["ZB"].map(len)
         rank = size.rank(method="first", pct=True)
         return np.where(rank > 1 - fractions["test"], "test", "train")
+
+    # For a dimer table with ZA and ZB columns:
+    # parts = split(dimers, my_splitter, {"train": 0.9, "test": 0.1})
 
 ``fractions`` maps split names to their shares of ``df``, and ``existing`` maps
 them to the tables made so far. It is empty in `split`; in `extend` a splitter can
@@ -69,7 +81,9 @@ Group = str | Callable[[pd.DataFrame], Sequence]
 
 
 def _monomer_names(numbers: pd.Series, charges: pd.Series) -> list[str]:
-    """Hill formula and charge of each row's monomer."""
+    """Build formula-and-charge labels from element counts, ignoring atom order and
+    connectivity.
+    """
     names = []
     for z, charge in zip(numbers, charges):
         counts = Counter(np.asarray(z).tolist())
@@ -82,10 +96,12 @@ def _monomer_names(numbers: pd.Series, charges: pd.Series) -> list[str]:
 
 
 def group_keys(df: pd.DataFrame, group: Group) -> list[tuple[str, ...]]:
-    """Groups of each row: one, or one per distinct monomer for "monomer".
+    """Return one tuple of string grouping keys per input row.
 
-    `group` is a name from the module docstring, a column, or a function that
-    takes the table and returns one value per row.
+    ``entry`` uses ``entry_name``. ``system`` combines sorted formula
+    and charge labels; ``monomer`` keeps distinct labels separately, so
+    a dimer may have two keys. A column name or callable gives one key
+    per row. Missing labels or incorrect callable lengths raise ValueError.
     """
     if callable(group):
         values = pd.Series(list(group(df)), dtype=object)
@@ -118,20 +134,19 @@ def group_keys(df: pd.DataFrame, group: Group) -> list[tuple[str, ...]]:
 
 
 def _key_set(df: pd.DataFrame, group: Group) -> set[str]:
+    """Collect distinct grouping keys across all rows and both monomers."""
     return {key for keys in group_keys(df, group) for key in keys} if len(df) else set()
 
 
 def shared_groups(a: pd.DataFrame, b: pd.DataFrame, group: Group) -> set[str]:
-    """Groups with rows in both tables. For "monomer", a valid split may share
-    the partners of its held-out monomers."""
+    """Return the set of group labels present in both frames."""
     return _key_set(a, group) & _key_set(b, group)
 
 
 def drop_groups(
     df: pd.DataFrame, reference: pd.DataFrame, group: Group
 ) -> pd.DataFrame:
-    """Rows of `df` that share no group with `reference`, such as a benchmark
-    that must stay out of every split."""
+    """Remove rows sharing any key with the reference and reset the retained row index."""
     held = _key_set(reference, group)
     keep = [held.isdisjoint(keys) for keys in group_keys(df, group)]
     print(f"Dropped {len(df) - sum(keep)} rows whose {group} is in the reference")
@@ -139,8 +154,7 @@ def drop_groups(
 
 
 def _entries(df: pd.DataFrame) -> np.ndarray:
-    """An integer per row that is equal for rows of one entry. Rows without an
-    entry name, as in the published pickles, are entries of their own."""
+    """Factorize entry names, treating each unnamed row as a separate entry."""
     if "entry_name" not in df:
         return np.arange(len(df))
     codes = pd.factorize(df["entry_name"])[0]
@@ -150,19 +164,23 @@ def _entries(df: pd.DataFrame) -> np.ndarray:
 
 
 def _count_entries(df: pd.DataFrame) -> int:
+    """Count distinct named entries plus individual unnamed rows."""
     return len(np.unique(_entries(df)))
 
 
 def by_group(group: Group) -> Splitter:
-    """A splitter that keeps the rows of each group together.
+    """Return a callable assigning related rows to training or held-out sets.
 
-    Rows of a group that is in `existing` follow it. Other groups are drawn at
-    random, first for test and then for val, and the rest go to train. Fractions
-    count entries, not groups. Groups that would overshoot are passed over, so
-    large groups tend to stay in train.
+    Draw candidate groups in seeded order for test first, then validation.
+    Targets count distinct entries, not groups. Skip groups that would
+    overshoot the remaining allocation. Preserve existing held-out groups
+    when extending, taking account of partners shared between splits.
     """
 
     def splitter(df, fractions, existing, seed):
+        """Assign whole groups to test then validation, respecting existing assignments
+        and leaving the remaining rows for training.
+        """
         keys, entries = group_keys(df, group), _entries(df)
         held_out = [name for name in ("test", "val") if name in fractions]
         sizes = _target_sizes(len(np.unique(entries)), fractions, held_out, not existing)
@@ -182,15 +200,23 @@ def by_group(group: Group) -> Splitter:
         n_free = {key: len(rows) for key, rows in rows_of.items()}
 
         def free_rows(key: str) -> tuple[list[int], int]:
+            """Return the group's unassigned rows and the number of distinct entries
+            they represent.
+            """
             rows = [row for row in rows_of[key] if labels[row] == "train"]
             return rows, len(np.unique(entries[rows]))
 
         def emptied_by(rows: list[int]) -> list[str]:
-            """Groups that have no free rows left once `rows` are taken."""
+            """Identify groups that would lose all remaining candidates if these rows
+            were selected.
+            """
             taken = Counter(key for row in rows for key in keys[row] if key in n_free)
             return [key for key, count in taken.items() if n_free[key] == count]
 
         def take(rows: list[int], name: str) -> None:
+            """Label the selected rows and decrement the remaining counts of every group
+            they touch.
+            """
             labels[rows] = name
             for row in rows:
                 for key in keys[row]:
@@ -236,8 +262,7 @@ def by_group(group: Group) -> Splitter:
 def _target_sizes(
     n: int, fractions: dict[str, float], held_out: list[str], first: bool
 ) -> dict[str, int]:
-    """Entries wanted in each held-out split; a first split gives every one,
-    and train, at least one."""
+    """Round held-out entry targets, reserving space for each split on first assignment."""
     sizes = {name: round(n * fractions[name]) for name in held_out}
     if first:
         left = n
@@ -254,7 +279,7 @@ def _assign(
     existing: Splits,
     seed: int,
 ) -> Splits:
-    """Rows of `df` per split, after checking what the splitter returned."""
+    """Validate one allowed split label per row and return frames with fresh indices."""
     function = splitter if callable(splitter) else by_group(splitter)
     labels = np.asarray(function(df, dict(fractions), existing, seed), dtype=object)
     if labels.shape != (len(df),):
@@ -274,6 +299,7 @@ def _assign(
 
 
 def _check_fractions(fractions: dict[str, float]) -> None:
+    """Require recognized names and nonnegative shares summing to one within ``1e-6``."""
     unknown = set(fractions) - set(SPLITS)
     if unknown:
         raise ValueError(f"unknown splits {sorted(unknown)}; use {SPLITS}")
@@ -282,6 +308,7 @@ def _check_fractions(fractions: dict[str, float]) -> None:
 
 
 def _describe(parts: Splits) -> str:
+    """Format row counts and percentages by split, using zero percent for empty input."""
     total = max(1, sum(map(len, parts.values())))
     return ", ".join(
         f"{name} {len(part)} rows ({len(part) / total:.1%})"
@@ -290,7 +317,9 @@ def _describe(parts: Splits) -> str:
 
 
 def _warn_if_far(parts: Splits, fractions: dict[str, float]) -> None:
-    """Warn about splits whose share of the entries misses `fractions`."""
+    """Warn when an observed entry share differs from the requested fraction by more
+    than five percentage points.
+    """
     counts = {name: _count_entries(part) for name, part in parts.items()}
     total = sum(counts.values())
     far = [
@@ -312,24 +341,31 @@ def split(
     fractions: dict[str, float] = DEFAULT_FRACTIONS,
     seed: int = 42,
 ) -> Splits:
-    """Split `df` into the parts named by `fractions`.
+    """Assign rows to a fresh training, validation and test partition.
 
     Parameters
     ----------
-    splitter
-        ``"entry"``, ``"system"``, ``"monomer"``, a column name, or your own
-        function; see the module docstring.
-    fractions
-        Share of each split, adding up to 1. Train/val/test at 80/10/10 by
-        default; leave out ``"val"`` for train/test. The shares are approximate,
-        because groups stay whole; the actual ones are printed, with a warning
-        if one is more than 5 percentage points off.
+    df : pandas.DataFrame
+        Input rows. Existing row indices are discarded.
+    splitter : str or callable
+        Grouping name or a splitter accepting the frame, fractions, prior
+        assignments and seed and returning one label per row.
+    fractions : dict, optional
+        Target shares by split, default 80/10/10. Include ``train`` and
+        omit unwanted splits rather than requesting empty partitions.
+    seed : int, optional
+        Randomization seed, default 42.
 
     Returns
     -------
     dict
-        One table per split. ``qca_training.write_dimers(**parts, root=root)``
-        writes them for training.
+        One reindexed frame per requested split. Group sizes can prevent
+        exact fractions.
+
+    Raises
+    ------
+    ValueError
+        For invalid shares, insufficient groups, invalid labels or empty splits.
     """
     _check_fractions(fractions)
     if "train" not in fractions:
@@ -358,27 +394,35 @@ def extend(
     of: str = "new",
     seed: int = 42,
 ) -> Splits:
-    """Add `new` rows to an existing split without moving any existing row.
+    """Add a round of examples without reassigning existing rows.
 
-    With a built-in splitter, new rows of a group that is already in the split
-    follow that group: a new conformer of a test system goes to test whatever
-    `fractions` is. Unseen groups are divided by one of these strategies:
+    Parameters
+    ----------
+    existing : dict of str to pandas.DataFrame
+        Existing partitions, including ``'train'``.
+    new : pandas.DataFrame
+        Candidate rows. Named entries already present are skipped after
+        checking row counts and shared identity fields.
+    splitter : str or callable
+        Use the same grouping rule as before to preserve held-out groups.
+    fractions : dict of str to float, optional
+        Requested shares. By default unseen groups go to training.
+    of : {'new', 'total'}, optional
+        Target shares of the new entries (default) or the combined dataset.
+    seed : int, optional
+        Seed supplied to the splitter, default 42.
 
-    - no `fractions`: all to train. The usual active-learning choice.
-    - `fractions`: these shares of the new entries, so that val and test cover
-      the new chemistry too.
-    - `fractions` with ``of="total"``: whatever brings the whole dataset closest
-      to these shares.
+    Returns
+    -------
+    dict of str to pandas.DataFrame
+        Updated tables. Original rows without a ``round`` column receive
+        zero, and new rows receive the next round number.
 
-    A ``round`` column numbers the additions: 0 for the original rows, then 1, 2
-    and so on. ``test[test["round"] == 0]`` is the original test set, for
-    comparing models across rounds.
-
-    Entries that are already present are skipped, so it is safe to pass a whole
-    dataset again. An entry whose geometry, charges, specification or F-SAPT
-    fragments changed raises, because its name no longer identifies the same
-    training example. Use the same
-    `splitter` every time: a looser one lets related systems cross over.
+    Raises
+    ------
+    ValueError
+        For invalid shares, partitions or ``of`` mode, or when an existing
+        name identifies a different number of rows or conflicting data.
     """
     requested = fractions
     fractions = {"train": 1.0} if fractions is None else fractions
@@ -427,7 +471,7 @@ def extend(
 def _shares_to_reach(
     shares: dict[str, float], old: Splits, n_new: int
 ) -> dict[str, float]:
-    """Shares of `n_new` entries that bring all entries closest to `shares`."""
+    """Normalize remaining entry deficits for a requested final split distribution."""
     n_old = {name: _count_entries(old[name]) if name in old else 0 for name in shares}
     total = sum(n_old.values()) + n_new
     missing = {
@@ -437,12 +481,10 @@ def _shares_to_reach(
 
 
 def split_like(df: pd.DataFrame, existing: Splits, group: Group) -> Splits:
-    """Split another table of the same systems the way `existing` is split.
+    """Assign a new table using existing group memberships without appending old rows.
 
-    Use it for F-SAPT rows of dimers that are already split, or, with
-    ``"monomer"``, for the MBIS monomers. Otherwise the finetuning or the atomic
-    model trains on what the pairwise model is tested on. Rows of unseen groups
-    go to train.
+    Unseen groups default to training. Returns one frame per existing
+    split and raises ValueError if any would be empty.
     """
     shares = {name: float(name == "train") for name in existing}
     parts = _assign(df.reset_index(drop=True), by_group(group), shares, existing, seed=0)
@@ -453,7 +495,9 @@ def split_like(df: pd.DataFrame, existing: Splits, group: Group) -> Splits:
 
 
 def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
-    """Drop entries that the split already has, after checking they are equal."""
+    """Drop known entries after checking row counts and shared identity columns for
+    conflicts.
+    """
     named = [part for part in old.values() if "entry_name" in part]
     if "entry_name" not in new or not named:
         return new.reset_index(drop=True)
@@ -489,6 +533,9 @@ def _without_present(new: pd.DataFrame, old: Splits) -> pd.DataFrame:
 
 
 def _same(a, b) -> bool:
+    """Compare strings exactly and same-shaped numeric arrays exactly or within NumPy
+    tolerance.
+    """
     if isinstance(a, str) or isinstance(b, str):
         return a == b
     a, b = np.asarray(a), np.asarray(b)

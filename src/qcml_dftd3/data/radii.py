@@ -14,12 +14,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Data: Radii
-===========
-
-Covalent radii.
-"""
+"""Covalent radii for the D3 coordination-number calculation."""
 import torch
 import qcelemental
 ang2au = qcelemental.constants.conversion_factor("angstrom", "bohr")
@@ -27,9 +22,11 @@ ang2au = qcelemental.constants.conversion_factor("angstrom", "bohr")
 def COV_D3(
     device: torch.device | None = None, dtype: torch.dtype = torch.double
 ) -> torch.tensor:
-    """
-    Covalent radii (taken from Pyykko and Atsumi, Chem. Eur. J. 15, 2009,
-    188-197). Values for metals decreased by 10 %.
+    """Return covalent radii in bohr indexed by atomic number, default float64.
+
+    The table uses Pyykkö and Atsumi (Chem. Eur. J. 15, 2009, 188–197)
+    with metal radii reduced by 10%. The coordination function, not
+    this table, applies the factor 4/3.
     """
 
     # fmt: off

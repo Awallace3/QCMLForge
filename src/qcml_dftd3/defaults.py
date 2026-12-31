@@ -12,12 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Defaults
-========
-
-This module defines the default values for all parameters within DFT-D3.
-"""
+"""Default D3 cutoffs, coordination parameters, energy scales and damping coefficients."""
 
 __all__ = [
     "D3_CN_CUTOFF",

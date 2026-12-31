@@ -1,47 +1,15 @@
-"""Shard-locality-aware sampling for the sharded on-disk dimer stores.
+"""Shuffle disk-backed training data in blocks of shards.
 
-Why this exists
----------------
-The store keeps ``datapoint_storage_n_objects`` dimers per ``.pt`` shard (16 on
-the production CLIFF2 store) and ``Dataset.get`` deserialises a whole shard to
-return one dimer, caching only the most recent one.  A sequential pass
-therefore pays one read per 16 dimers; a uniformly shuffled pass pays one read
-per dimer.  Measured on the production store (job 12379500), that is
-1301.6 samples/s sequential against 79.4 shuffled -- a 16.4x read
-amplification that is exactly the shard size.
+Reading a single dimer can deserialize a whole shard. Rather than
+shuffling all records globally, this sampler permutes the shards and
+shuffles records within a window of ``block_shards`` per worker.
+For example, 256 full shards of 16 records mix 4,096 records per
+worker. Larger windows increase both mixing and cache requirements.
 
-This sampler recovers most of that without giving up shuffling.  It shuffles
-*shards* rather than dimers, hands each loader worker its own disjoint block of
-shards, shuffles the dimers within that block, and emits batches round-robin so
-that block lands on the worker it was cut for.  A worker then reads each of its
-``block_shards`` shards once and serves ``shard_size * block_shards`` dimers
-out of its LRU -- read amplification 1x, with dimers mixed across a window of
-``shard_size * block_shards`` rather than across the whole store.
-
-The mixing window is the knob.  ``block_shards=256`` on a 16-dimer store mixes
-over 4,096 dimers per worker per block, and which shards share a block is
-re-drawn every epoch from a fresh permutation, so a dimer's batch-mates change
-from epoch to epoch.  It is not the same distribution as a global shuffle, and
-that is the trade this sampler exists to expose: it must be opted into.
-
-Worker alignment
-----------------
-``DataLoader`` hands batch *b* to worker ``b % num_workers`` (round-robin over
-``_index_queues``).  The interleaving below is built on that.  If it ever stops
-holding, the sampler still emits every index exactly once -- the blocks just
-stop lining up with the workers that cache them, and the win degrades toward
-the unshuffled baseline.  Correctness does not depend on it.
-
-Splitting across DDP ranks
---------------------------
-Ranks are cut on *item* count, not shard count.  Striding the shard
-permutation by rank is only an even split when every shard is equally
-populated, and they are not: the final shard of a store is short, and an
-index-selected dataset can leave any shard short.  Cutting the concatenated
-item sequence instead splits at most one shard across a rank boundary -- so at
-most ``num_replicas - 1`` shards are read twice in an epoch, against 93,750
-shards on the production store -- and no rank has to discard a sample to match
-the others' length.
+Batch interleaving assumes round-robin loader dispatch. Changing the
+worker assignment can reduce cache reuse without changing the index
+sequence. Distributed ranks divide the permuted stream by item
+count, not by shard count, to handle short shards and sliced stores.
 """
 
 from __future__ import annotations
@@ -53,30 +21,12 @@ from torch.utils.data import Sampler
 
 
 def shard_ids_for_dataset(dataset, shard_size: int) -> np.ndarray:
-    """Shard index of every sampler position in ``dataset``.
+    """Return one int64 storage shard ID per dataset position.
 
-    Parameters
-    ----------
-    dataset : torch.utils.data.Dataset
-        The dataset the loader will read.  Only ``__len__`` and, when present,
-        ``indices()`` are used.
-    shard_size : int
-        Dimers per shard (``datapoint_storage_n_objects``).
-
-    Returns
-    -------
-    numpy.ndarray
-        ``int64`` array of length ``len(dataset)``; entry *i* is the shard
-        holding the sample at position *i*.
-
-    Notes
-    -----
-    A PyG dataset that has been sliced (``dataset[:max_size]``) or
-    index-selected (the excluded-elements path) addresses its samples by
-    position, while the shard a sample lives in is a property of its position
-    in the *underlying* store.  ``indices()`` is that mapping; for an unsliced
-    dataset it is the identity and this reduces to
-    ``arange(len) // shard_size``.
+    Use PyG's ``indices()`` to map a selection back to its underlying
+    store, then divide by the positive record count ``shard_size`` using
+    integer floor division. If the mapping fails or has the wrong size,
+    use consecutive positions starting at zero.
     """
     try:
         underlying = np.asarray(dataset.indices(), dtype=np.int64)
@@ -88,29 +38,8 @@ def shard_ids_for_dataset(dataset, shard_size: int) -> np.ndarray:
 
 
 def _wrapped_ranges(lo: int, count: int, n: int) -> List[Tuple[int, int]]:
-    """Half-open ranges covering ``count`` positions from ``lo``, mod ``n``.
-
-    Parameters
-    ----------
-    lo : int
-        First global position to take.
-    count : int
-        How many positions to take.
-    n : int
-        Size of the space being wrapped over.
-
-    Returns
-    -------
-    list of (int, int)
-        Half-open ``[start, stop)`` ranges within ``[0, n)``.
-
-    Notes
-    -----
-    Wrapping is how the last rank is padded, and it replaces repeating a
-    rank's own indices back at it: ``num_samples * num_replicas`` exceeds the
-    dataset by fewer than ``num_replicas`` items, and those few come from the
-    front of the epoch's shard order rather than from whatever the short rank
-    happened to hold.
+    """Split a cyclic run of ``count`` indices from ``lo`` into half-open intervals
+    modulo ``n``; nonpositive sizes give an empty list.
     """
     if n <= 0 or count <= 0:
         return []
@@ -126,7 +55,7 @@ def _wrapped_ranges(lo: int, count: int, n: int) -> List[Tuple[int, int]]:
 
 
 class ShardBlockSampler(Sampler):
-    """Shuffle shards, not dimers.
+    """Shuffle shard order, then shuffle records within per-worker blocks.
 
     Parameters
     ----------
@@ -156,12 +85,12 @@ class ShardBlockSampler(Sampler):
 
     Notes
     -----
-    Every rank draws exactly ``len(self)`` indices, which DDP requires: a
-    short rank hangs the next epoch's collective.  Unlike
-    ``DistributedSampler``, the ranks are cut on item count rather than on
-    shard count, so meeting that requirement costs only the global remainder
-    (fewer than ``num_replicas`` duplicated samples per epoch) instead of
-    discarding whatever a heavier rank held.
+    The nominal length is the ceiling of the dataset size divided by
+    the number of ranks. Rank slices wrap if necessary, so padding can
+    repeat records. With ``drop_last=True`` the unblocked worker tails
+    are omitted. Nonempty distributed outputs are then padded back to
+    the nominal length; a single-process iterator may emit fewer indices
+    than ``len(sampler)``.
     """
 
     def __init__(
@@ -176,6 +105,9 @@ class ShardBlockSampler(Sampler):
         rank: int | None = None,
         drop_last: bool = False,
     ) -> None:
+        """Group dataset positions stably by shard and calculate the per-rank epoch
+        length.
+        """
         self.shard_size = max(1, int(shard_size))
         self.batch_size = max(1, int(batch_size))
         self.block_shards = max(1, int(block_shards))
@@ -211,33 +143,18 @@ class ShardBlockSampler(Sampler):
             self.num_samples = self.n_items
 
     def set_epoch(self, epoch: int) -> None:
-        """Re-draw the shard permutation for ``epoch``."""
+        """Select the integer epoch used to seed the next iteration; this does not
+        consume any indices.
+        """
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
+        """Return the number of sampled positions per rank, not the number of batches."""
         return self.num_samples
 
     def _rank_parts(self, shard_perm: np.ndarray) -> List[np.ndarray]:
-        """This rank's share of ``shard_perm``, cut on item count.
-
-        Parameters
-        ----------
-        shard_perm : numpy.ndarray
-            This epoch's shard permutation.
-
-        Returns
-        -------
-        list of numpy.ndarray
-            Sampler positions, one array per shard the rank touches, in
-            permutation order.  The arrays sum to exactly ``len(self)``.
-
-        Notes
-        -----
-        A shard that straddles a rank boundary is sliced, so it is read by two
-        ranks; there are at most ``num_replicas - 1`` such shards per epoch.
-        That is the price of never discarding a sample, and it is cheap: two
-        extra reads per epoch on a four-rank job.  With ``num_replicas == 1``
-        the range is the whole dataset and every group comes back whole.
+        """Slice permuted shards at this rank's item boundaries, wrapping into the first
+        shards for distributed padding.
         """
         sizes = self._group_sizes[shard_perm]
         ends = np.cumsum(sizes)
@@ -257,7 +174,9 @@ class ShardBlockSampler(Sampler):
         return parts
 
     def _epoch_indices(self) -> List[int]:
-        """Sampler positions for the current epoch, in emission order."""
+        """Construct this rank's epoch order, accounting for worker blocks and the
+        incomplete tail.
+        """
         if not self.n_shards:
             return []
         rng = np.random.default_rng([self.seed, self.epoch])
@@ -306,4 +225,5 @@ class ShardBlockSampler(Sampler):
         return out
 
     def __iter__(self) -> Iterator[int]:
+        """Iterate over the current epoch's shard-local ordering for this rank."""
         return iter(self._epoch_indices())
