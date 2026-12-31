@@ -123,8 +123,11 @@ mixed precision the summed 3B energy has an MAE of 1.0 × 10⁻⁷ kcal/mol and 
 maximum error of 1.1 × 10⁻⁵ kcal/mol. These are implementation differences,
 not accuracy against quantum chemistry. Rounding does not shrink with distance
 as fast as the energy does, and it accumulates in long sums: the formamide
-crystal total shifts by 0.0029 kJ/mol over 48,064 trimers. The float64 series
-is an experimental dtype override, not a supported option of this function.
+crystal total shifts by 0.0029 kJ/mol over 48,064 trimers. For such sums, load
+the model with [`dtype=torch.float64`](#precision-for-weak-interactions). It
+matches the archive to within 10⁻¹³ kcal/mol on 2,935 of these trimers. The
+"float64 override" in the figure is an earlier experiment that left some
+constants in float32, so its errors are larger.
 
 Removing one fragment sends the induction to zero, but can leave a small
 constant dispersion residual because charge equilibration spans the whole
