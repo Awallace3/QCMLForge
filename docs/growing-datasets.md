@@ -94,6 +94,55 @@ joins it. The options decide where the rest go:
   to `extend`. A write that would leave out a split the folder already has raises.
 - **Every write featurizes all rows again**, at roughly 1 ms per dimer.
 
+## Let the models choose what to compute
+
+Put every candidate into the QCArchive dataset, but submit only some of them. Train
+several models on those, and compute next the dimers on which they disagree most:
+
+```python
+from qcmlforge import selection
+
+pool = selection.uncomputed_dimers(ds, "my spec")  # entries without a record
+pool = splits.drop_groups(pool, parts["test"], "system")  # and the same for val
+predictions = selection.predict(models, pool)
+scores = selection.disagreement(predictions)  # kcal/mol
+chosen = selection.select(pool, scores, 100, group="system", max_per_group=5)
+ds.submit(chosen["entry_name"].tolist(), specification_names="my spec")
+```
+
+When they finish, add them as above and continue training every model.
+`examples/qca/select/main.py` runs one round from start to end.
+
+- **Train the models on the same split**, from different random weights or from
+  different published ones (`set_pretrained_model(model_id=1)`, `2`, ...).
+- **Drop the val and test systems from the pool.** `extend` would send them to val or
+  test, where they do not improve the model.
+- **`max_per_group` spreads the choice** over more systems. In the test below it made
+  no measurable difference.
+- **Use your own score** in place of `disagreement`: any array with one number per
+  row, where larger means "compute this first".
+- **Disagreement is not an error bar.** It ranks dimers. Models that share a mistake
+  agree on it.
+
+### What to expect
+
+**Disagreement finds the dimers that the models get wrong**, before any label exists:
+
+![True error of the candidates, grouped by disagreement](images/selection-error.png)
+
+**It lowers the largest errors, not the typical one.** Disagreement in kcal/mol is
+largest for strong interactions, such as ions and close contacts, so those are what it
+adds. If the typical dimer matters more to you, choose at random or use another score.
+
+Both were tested on SAPT0 dimers of at most 16 atoms whose labels were hidden. Four
+AP-Net2 models were trained from scratch on 300 random dimers, then twice on 200 more,
+chosen from 2,500. Six random splits, each with its own 800 test dimers:
+
+![Test error after training on random dimers or on those with the most disagreement](images/selection-training.png)
+
+These are small models far from converged. The effect may differ when you finetune
+published models on more data, so keep a test set and check.
+
 ## Score the test set
 
 ```python
