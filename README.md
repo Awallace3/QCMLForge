@@ -98,6 +98,10 @@ For joint total-energy/force and SAPT training, see the
 [memory-mapped dataset and batching example](docs/cotrain-datasets.md).
 
 ## Inference
+
+For total energies, forces, direct SAPT components and three-pass interaction
+energies, see [FF6-DH SP ATM J2](docs/ff6-dh.md).
+
 ### Pretrained weights
 Pretrained weights are not shipped with the package. They are downloaded from
 [Hugging Face](https://huggingface.co/awallace3/qcmlforge) on first use (about

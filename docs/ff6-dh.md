@@ -1,0 +1,125 @@
+# FF6-DH SP ATM J2
+
+One [QCMLForge](https://github.com/awallace3/qcmlforge) checkpoint supports
+two different interaction-energy protocols. **Direct** gives four SAPT-like
+components. **Three-pass** gives one interaction energy by subtracting
+isolated-fragment energies at the same geometry. They need not agree.
+
+## Inference
+
+Use a QCMLForge build containing `apnet_pt.ff6_dh`. Set
+`QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1` to allow noninteractive downloads
+from [ff6-dh](https://huggingface.co/awallace3/qcmlforge/tree/main/ff6-dh).
+Alternatively pass the directory containing both files to `from_pretrained`.
+
+```python
+import torch
+from apnet_pt.ff6_dh import FF6DH, pack
+
+model = FF6DH.from_pretrained()
+batch = pack(
+    [8, 1, 1, 8, 1, 1],
+    [[0, 0, 0], [.96, 0, 0], [-.24, .93, 0],
+     [2.9, .1, .2], [3.1, 1, .4], [3.6, -.4, .1]],
+    counts=[[3, 3]], charges=[[0, 0]],
+)
+energy, forces = model.energy_forces(batch)  # absolute eV, eV/Å
+with torch.no_grad():
+    components = model.direct(batch)         # (B, 4) kcal/mol
+    direct_ie = components.sum(-1)
+    subtraction_ie = model.three_pass(batch) # (B,) kcal/mol
+```
+
+Concatenate atoms in A₀, B₀, A₁, B₁, … order. Use Å, integer formal
+charges and positive atom counts. For total energy alone, use one count
+and charge per structure, e.g. `counts=[6], charges=[0]`. Repack when
+coordinates change: neighbor lists are built at packing time. To use a
+GPU, move the model and positions tensor to the same device before packing;
+preserve the model's mixed precision. Forces need autograd, not
+`torch.inference_mode()`.
+
+`model(batch)` returns the training residual in eV. `model(batch, absolute=True)`
+adds fitted per-element energies from `reference.json`, as does
+`energy_forces` by default. The offsets cancel in three-pass scoring and
+do not affect forces. Use `group=` in `pack` for one group or a list per batch:
+
+* `omol25|wb97m-v/def2-tzvpd` (default): H through Xe except Ne.
+* `opoly26|wb97m-v/def2-tzvpd`: H, Li, B, C, N, O, F, Na, Mg, Al, P, S, Cl,
+  K, Ca, Fe, Ni, Cu, Zn, Br, Sr, I.
+
+Missing absolute references raise an error; do not substitute another
+group's baseline. Groups also select learned total-energy corrections.
+
+## Comparison with the paper gallery
+
+The figure compares CPU inference with the archived V100 predictions for
+the full E49 checkpoint on the gallery's seven interaction-energy benchmarks.
+Direct totals sum the four components (`I,SA`). Three-pass totals use
+the OMol25 energy group (`S,T`). Each column uses the same dimers and
+reference energies as its gallery counterpart.
+
+![Interaction-energy MAEs and per-dimer differences for both FF6-DH protocols](ff6-dh-gallery.png)
+
+## Co-training
+
+The Double-Helix trunk updates atom and bond features within 4.5 Å.
+Both routes use topology screening, global charge equilibration, variational
+polarization and a shared local pair correction. Direct scoring uses six
+SAPT-specific projection rows, cross-fragment pairs and a polarization
+difference with dimer properties held fixed. Its hybrid targets are
+SAPT(PBE0) electrostatics and exchange, SAPT0 induction and D4 dispersion,
+in that order. It is not an ab initio SAPT calculation. Three-pass uses
+the total-energy rows for AB, A and B, including site-damped three-body
+ATM dispersion (β = 1.2 bohr⁻¹ carbon reference, 10 Å cutoff), nuclear
+repulsion and the group-specific energy head.
+
+For a joint update, use `model.train()` and an optimizer over **all**
+`model.parameters()`. For example, with residual energy labels in eV,
+force labels in eV/Å and dimer labels in kcal/mol:
+
+```python
+def joint_loss(model, structures, dimers, y_e, y_f, y_sapt, y_ie):
+    e, f = model.energy_forces(structures, absolute=False, create_graph=True)
+    return ((e - y_e).square().mean() + (f - y_f).square().mean()
+            + (model.direct(dimers) - y_sapt).abs().mean()
+            + (model.three_pass(dimers) - y_ie).abs().mean())
+```
+
+This is illustrative, not the original training schedule. Choose loss
+weights for your labels. `create_graph=True` includes the polarization
+response needed to backpropagate force errors. Save `model.state_dict()`
+and restore it strictly into `FF6DH()`; this includes both heads and the
+reference. Bare construction starts with separate rows and no fitted reference.
+
+## Scope and limitations
+
+* Isolated, closed-shell singlets only, including each fragment. Electron
+  parity is checked but cannot establish a singlet ground state.
+* The dimer conserves total charge, **not** individual fragment charges.
+  Opposite-sign ion pairs can have reversed predicted fragment charge
+  signs and large interaction errors. Treat ionic and dissociation scans
+  with particular caution.
+* Ne is missing. Coverage is sparse for some elements through Xe;
+  a reference entry does not establish predictive accuracy.
+* Dense polarization and ATM scale cubically with padded system size.
+  Batch similar sizes. The first call builds kernel tables, cached under
+  `~/.cache/apnet_pt/kernels` (`APNET_KERNEL_CACHE` overrides; `0` disables
+  disk caching). No guarantee of long-term MD stability.
+
+## Release and attribution
+
+`ff6-dh-sp-atm-j2-full-v1`, validation-selected epoch 49, seed 42,
+step 537234. The model-only file contains the total-energy state, ordered
+groups and active theory split (`A, B, D, C, eta_B, eta`); the architecture
+is fixed in the package. SHA-256:
+
+* `sp-atm-j2-e49.pt`: `ffe480e620aa80827ceff3fd04114da3657f025a0d5c44937add57f10a6f4e6f`
+* `reference.json`: `a61520726e901720bfadc06185c2996fcf229a9f71de82b02f4c67fee56bf74c`
+
+Training used subsets and derived targets from [OMol25](https://doi.org/10.48550/arXiv.2505.08762)
+and [OPoly26](https://doi.org/10.48550/arXiv.2512.23117) (Levine et al.,
+[dataset release](https://huggingface.co/facebook/OMol25)) and
+[Splinter](https://doi.org/10.6084/m9.figshare.22196992.v1) (Spronk et al.).
+Source datasets: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+This release contains learned parameters and fitted energy offsets, not
+source records or third-party model checkpoints.
