@@ -3,7 +3,12 @@
 [![Tests](https://github.com/Awallace3/QCMLForge/actions/workflows/test.yml/badge.svg)](https://github.com/Awallace3/QCMLForge/actions/workflows/test.yml)
 
 Leverage QCArchive data for creating QC ML models. AP-Net2 has been
-re-implemented in PyTorch with newer versions to come.
+re-implemented in PyTorch.
+
+**What is stable:** AP-Net2 and ΔAP-Net2 inference. The functions listed in the
+[stability policy](https://github.com/Awallace3/QCMLForge/blob/main/docs/release-notes.md#what-is-stable)
+keep working throughout 1.x. Everything else may change in any release,
+including training, AP-Net3 and the experimental FF6-DH.
 
 # PyTorch AP-Net2 
 Code re-implemented from TensorFlow version located [here](https://github.com/zachglick/apnet)
@@ -181,12 +186,12 @@ interaction_energies = apnet_pt.pretrained_models.apnet2_model_predict(
     compile=False,
     batch_size=2,
 )
-print(interaction_energies)
+print(interaction_energies.round(4))
 # interaction_energies: np.ndarray of shape (N, 5) in kcal/mol, columns
-# [E_total, E_elst, E_exch, E_ind, E_disp]; last digits vary run to run
-# [[-2.67262248 -3.41546969  2.33096213 -0.61418158 -0.97393334]
-#  [-2.67262368 -3.41547084  2.33096209 -0.61418151 -0.97393341]
-#  [-2.67261759 -3.41546469  2.33096199 -0.61418152 -0.97393337]]
+# [E_total, E_elst, E_exch, E_ind, E_disp]
+# [[-2.6726 -3.4155  2.331  -0.6142 -0.9739]
+#  [-2.6726 -3.4155  2.331  -0.6142 -0.9739]
+#  [-2.6726 -3.4155  2.331  -0.6142 -0.9739]]
 ```
 
 By default this uses the APNet2 ensemble trained by QCMLForge, which reaches
@@ -265,20 +270,22 @@ no_reorient
 no_com
 
 """)
+fAs = [
+    {
+        "Methyl1_A": [1, 2, 7, 8],  # 1-indexed fragment labels!
+        "Methyl2_A": [3, 4, 5, 6],  # 1-indexed fragment labels!
+    }
+]
+fBs = [
+    {
+        "Peptide_B": [9, 10, 11, 16, 26],
+        "T-Butyl_B": [12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+    }
+]
 dimer_energies, atom_pairs, df_fragments = apnet2_model_predict_pairs(
     [mol_fsapt],
-    fAs=[
-        {
-            "Methyl1_A": [1, 2, 7, 8],  # 1-indexed fragment labels!
-            "Methyl2_A": [3, 4, 5, 6],  # 1-indexed fragment labels!
-        }
-    ],
-    fBs=[
-        {
-            "Peptide_B": [9, 10, 11, 16, 26],
-            "T-Butyl_B": [12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25],
-        }
-    ],
+    fAs=fAs,
+    fBs=fBs,
     ap2_fused=True,
     weights="qcmlforge_v1",
     compile=False,
@@ -290,6 +297,23 @@ print(df_fragments.to_string(index=False))
 #Methyl1_A-T-Butyl_B -0.676424 -0.423032  0.111288 -0.030383 -0.334297
 #Methyl2_A-Peptide_B -0.302270 -0.212438 -0.042306 -0.008193 -0.039332
 #Methyl2_A-T-Butyl_B  0.284465 -0.827971  4.198934 -0.515159 -2.571339
+```
+
+That is the fused ensemble, which has only been published for the older
+`qcmlforge_v1` weights. To use the current default weights, so that the fragments
+add up to the `apnet2_model_predict` energies, pass `ap2_fused=False`:
+
+```py
+dimer_energies, atom_pairs, df_fragments = apnet2_model_predict_pairs(
+    [mol_fsapt], fAs=fAs, fBs=fBs, ap2_fused=False, compile=False
+)
+print(df_fragments.to_string(index=False))
+# prints at the bottom
+#              fA-fB     total      elst     exch      indu      disp
+#Methyl1_A-Peptide_B  0.164584  0.160919 0.008904  0.005845 -0.011085
+#Methyl1_A-T-Butyl_B -0.662921 -0.370618 0.069882 -0.040249 -0.321936
+#Methyl2_A-Peptide_B -0.253351 -0.179292 0.011286 -0.051086 -0.034259
+#Methyl2_A-T-Butyl_B  0.300117 -0.954550 4.305116 -0.522352 -2.528097
 ```
 
 ### ΔAP-Net2 error and compute-time estimates

@@ -1,4 +1,6 @@
+import re
 import warnings
+from pathlib import Path
 
 import apnet_pt
 import qcelemental as qcel
@@ -351,3 +353,40 @@ if __name__ == "__main__":
     # test_ap2_fused_ensemble()
     # test_ap2_fused_ensemble_predict_pairs()
     test_ap2_fused_ensemble_predict_pairs()
+
+
+def _run_readme_examples(first, count):
+    """Execute consecutive README Python blocks; return them and their variables."""
+    text = (Path(__file__).parents[1] / "README.md").read_text()
+    blocks = re.findall(r"```py\n(.*?)```", text, re.S)
+    start = next(i for i, block in enumerate(blocks) if first in block)
+    results = []
+    namespace = {}
+    for block in blocks[start : start + count]:
+        exec(block, namespace)
+        results.append((block, dict(namespace)))
+    return results
+
+
+@pytest.mark.pretrained_models("qcmlforge_ensemble")
+def test_readme_ap2_example_matches_published_weights():
+    [(block, result)] = _run_readme_examples("apnet2_model_predict(", 1)
+    printed = [
+        [float(x) for x in row.split()]
+        for row in re.findall(r"^# +\[+([-\d. ]+)\]+$", block, re.M)
+    ]
+    assert np.shape(printed) == (3, 5)
+    np.testing.assert_allclose(result["interaction_energies"], printed, atol=6e-5)
+
+
+@pytest.mark.pretrained_models("ap2_fused_ensemble", "qcmlforge_ensemble")
+def test_readme_fragment_examples_match_published_weights():
+    for block, result in _run_readme_examples("mol_fsapt = ", 2):
+        printed = [line[1:].split() for line in re.findall(r"^#Methyl.*$", block, re.M)]
+        df = result["df_fragments"]
+        assert [row[0] for row in printed] == df["fA-fB"].tolist()
+        np.testing.assert_allclose(
+            df.iloc[:, 1:].to_numpy(float),
+            [[float(x) for x in row[1:]] for row in printed],
+            atol=1e-5,
+        )

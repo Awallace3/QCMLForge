@@ -6,6 +6,31 @@ Changes since 0.1.0, the previous version on PyPI. The 0.1.0 wheel cannot be
 imported, because it is missing `dftd3.data`. Versions 0.1.1 and 0.1.2 were
 never published on PyPI.
 
+### What is stable
+
+These keep their names, arguments and output layout throughout 1.x:
+
+- **AP-Net2 inference**
+  - `apnet_pt.pretrained_models`: `apnet2_model_predict`,
+    `apnet2_model_predict_pairs` and `atom_model_predict`, which predicts the
+    atomic multipoles AP-Net2 uses.
+  - `apnet_pt.AtomPairwiseModels.apnet2.APNet2Model`: creating it with
+    `pre_trained_model_path`, `atom_model_pre_trained_path` and `use_GPU`, then
+    calling `predict_qcel_mols`.
+  - `apnet_pt.hf_pretrained`: `apnet2_weight_sets`, `apnet2_weight_set_size` and
+    `resolve_apnet2_weights`.
+  - `apnet_pt.constants.ALLOWED_ELEMENTS`.
+- **dAP-Net2 inference**
+  - `apnet_pt.pretrained_models`: `dapnet2_model_predict` and
+    `dapnet2_levels_of_theory_pretrained`.
+
+Predicted energies are not frozen. If the default weights change, the release
+notes will say so.
+
+Everything else may change in any release. This includes training, dataset
+tools, the MCP server, AP-Net3 and FF6-DH, which is experimental. The AP-Net3
+code is in the package, but 1.0.0 does not release or support an AP-Net3 model.
+
 ### Predicted energies change
 
 **The default AP-Net2 weights are new.** They were retrained with the paper's
@@ -60,6 +85,8 @@ totals do not match the new `apnet2_model_predict` default. Pass
 
 ### New
 
+- The package is still MIT licensed, and now ships `LICENSE-THIRD-PARTY.txt` with
+  the notices for code and data from other projects.
 - `weights="ap2_tf_paper"` selects the ensemble published with the AP-Net2
   paper, converted from TensorFlow. See
   [the weight sets](apnet2-pretrained-weights.md).
@@ -70,7 +97,6 @@ totals do not match the new `apnet2_model_predict` default. Pass
   [examples](https://github.com/Awallace3/QCMLForge/blob/main/examples/README.md).
 - Training on total energies, forces and SAPT components together. See
   [co-training datasets](cotrain-datasets.md).
-- AP-Net3 with D3 dispersion, and faster data loading for it.
 - Optional [Weights & Biases tracking](wandb.md): `pip install "qcmlforge[tracking]"`.
 - MCP tools that estimate dAP-Net2 errors and Psi4 timings. The server needs
   `pip install "qcmlforge[mcp]"` and Psi4 from conda-forge.
@@ -85,10 +111,9 @@ totals do not match the new `apnet2_model_predict` default. Pass
   one molecule.
 - `apnet2_model_predict_pairs(ap2_fused=False)` averages all five ensemble
   members. Before, it counted member 0 twice and skipped member 1.
-- Atom-pair energies from AP-Net3 with D3 no longer count classical terms more
-  than once.
-- `apnet3_model_predict_pairs` now explains that its experimental checkpoints
-  are only available in a source checkout.
+- In the AP-Net3 code, which is not stable, atom-pair energies with D3 no longer
+  count classical terms more than once, and `apnet3_model_predict_pairs`
+  explains that its checkpoints are only available in a source checkout.
 
 ### Known limitations
 
@@ -97,5 +122,5 @@ totals do not match the new `apnet2_model_predict` default. Pass
   truncates fractional charges.
 - Loading a model prints messages to standard output.
 - The batching bug described above is still present in `AtomHirshfeldModel`, and
-  the AP-Net3 induced-dipole models share the affected code. Batch monomers that
+  the unsupported AP-Net3 induced-dipole models share the affected code. Batch monomers that
   contain isolated atoms separately when you use these models directly.

@@ -864,6 +864,8 @@ def _build_shard_block_sampler(
 
 
 class APNet3D3_AtomType_Model:
+    """AP-Net3 harness. Not stable: AP-Net3 is not a released model."""
+
     def __init__(
         self,
         dataset=None,

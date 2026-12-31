@@ -562,7 +562,9 @@ def apnet3_model_predict_pairs(
     print_results: bool = False,
 ):
     """
-    Predicts AP2 pairwise energies that correspond to an FSAPT calculation. fA
+    Not stable: AP-Net3 is not a released model and may change at any time.
+
+    Predicts AP3 pairwise energies that correspond to an FSAPT calculation. fA
     and fB are LISTS of dictionaries that specify the atom indices for fragment
     A and B to sum their contributions. The syntax is identical to the Psi4
     FSAPT updates from https://github.com/psi4/psi4/pull/3222

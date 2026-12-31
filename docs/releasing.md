@@ -10,6 +10,9 @@ The version is set once, in `src/qcmlforge/_version.py`. `apnet_pt`,
    that the tag matches the version, and uploads to PyPI.
 3. Check the result in a new environment:
    `pip install qcmlforge==<version>`.
+4. For 1.0.0 only: once it is on PyPI, merge
+   [#56](https://github.com/Awallace3/QCMLForge/pull/56), the documentation for
+   this version.
 
 A version can be uploaded to PyPI only once, even if it is deleted later.
 

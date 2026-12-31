@@ -8,7 +8,7 @@ dynamic = ["version"]
 authors = [
   { name="Austin M. Wallace", email="awallace43@gatech.edu" },
 ]
-description = "Train and run machine-learning models of intermolecular interactions (AP-Net2, dAP-Net2, AP-Net3) in PyTorch with QCArchive data."
+description = "Train and run machine-learning models of intermolecular interactions (AP-Net2, dAP-Net2) in PyTorch with QCArchive data."
 readme = "README.md"
 # QCElemental's v1 Molecule, used throughout, does not run on Python 3.14.
 requires-python = ">=3.12,<3.14"
