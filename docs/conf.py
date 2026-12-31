@@ -1,10 +1,19 @@
 """Build the reference from source without importing the training stack."""
 
+from pathlib import Path
+from runpy import run_path
+
 from sphinx.util import logging
 
 project = "QCMLForge"
+version_file = Path(__file__).resolve().parents[1] / "src/qcmlforge/_version.py"
+# The pre-release docs branch predates the shared version file in PR #61.
+release = run_path(str(version_file))["__version__"] if version_file.is_file() else "1.0.0"
 html_theme = "pydata_sphinx_theme"
-html_theme_options = {"github_url": "https://github.com/awallace3/qcmlforge"}
+html_theme_options = {
+    "github_url": "https://github.com/Awallace3/QCMLForge",
+    "logo": {"text": f"{project} {release}"},
+}
 extensions = [
     "autoapi.extension",
     "sphinx.ext.napoleon",

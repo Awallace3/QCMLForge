@@ -1,15 +1,27 @@
 Getting started
 ===============
 
-Install the package from a checkout in a fresh environment. Choose a
-PyTorch build suitable for your machine before installing QCMLForge if
-you need a specific CPU or CUDA build.
+Install QCMLForge |release| with **Python 3.12 or 3.13**:
 
 .. code-block:: bash
 
-   python3.12 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install -e .
+   pip install qcmlforge
+
+QCMLForge uses PyTorch 2.14 or 2.15. For a CPU-only installation on
+Linux, install the CPU build of PyTorch **before** QCMLForge. To work
+on the source code, see the :doc:`developer_guide`.
+
+Weights are not bundled with the package. The first prediction downloads
+them from `Hugging Face <https://huggingface.co/awallace3/qcmlforge>`_
+and caches them locally. A terminal prompts before downloading. For a
+script or notebook, enable downloads before starting Python:
+
+.. code-block:: bash
+
+   export QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED=1
+
+Without permission to download, a non-interactive run raises
+``RuntimeError`` if a required checkpoint is missing.
 
 Build a water dimer
 -------------------
@@ -26,14 +38,14 @@ edges within and between molecules.
 
    dimer = qcel.models.Molecule.from_data("""
    0 1
-   O  0.000  0.000  0.000
-   H  0.957  0.000  0.000
-   H -0.240  0.927  0.000
+   O  0.000000  0.000000  0.000000
+   H  0.758602  0.000000  0.504284
+   H  0.260455  0.000000 -0.872893
    --
    0 1
-   O  2.950  0.000  0.000
-   H  3.430  0.758  0.332
-   H  3.430 -0.758  0.332
+   O  3.000000  0.500000  0.000000
+   H  3.758602  0.500000  0.504284
+   H  3.260455  0.500000 -0.872893
    units angstrom
    no_com
    no_reorient
@@ -41,7 +53,7 @@ edges within and between molecules.
 
    ra, rb, za, zb, qa, qb = qcel_to_dimerdata(dimer)
    assert ra.shape == rb.shape == (3, 3)
-   assert np.isclose(np.linalg.norm(ra[0] - rb[0]), 2.95)
+   assert np.isclose(np.linalg.norm(ra[0] - rb[0]), np.hypot(3.0, 0.5))
 
 QCElemental stores geometry in bohr even though the input was in ångströms.
 The converter returns ångströms, atomic numbers and the **mean** charge per

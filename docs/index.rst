@@ -1,9 +1,14 @@
 QCMLForge
 =========
 
-QCMLForge trains PyTorch models on quantum chemistry data. Use a pretrained
-AP-Net2 ensemble to estimate the interaction between two molecules, or build
-a training set from QCArchive records.
+Use QCMLForge |release| to predict interaction energies with AP-Net2 or
+estimate the error of a quantum chemistry calculation with dAP-Net2.
+The :ref:`stable inference APIs <stable-inference>` keep their names,
+arguments and output layout throughout 1.x.
+
+**Upgrading from 0.1.0?** The default AP-Net2 weights changed in 1.0.0.
+See the `release notes <https://github.com/Awallace3/QCMLForge/blob/main/docs/release-notes.md#predicted-energies-change>`_
+before comparing energies.
 
 .. grid:: 1 1 2 2
    :gutter: 3
@@ -12,7 +17,7 @@ a training set from QCArchive records.
       :link: getting_started
       :link-type: doc
 
-      Construct a dimer and check the units of its coordinates.
+      Install QCMLForge and build a water dimer.
 
    .. grid-item-card:: User guide
       :link: user_guide
@@ -30,13 +35,17 @@ a training set from QCArchive records.
       :link: api
       :link-type: doc
 
-      Look up model methods, graph converters and dataset utilities.
+      Check which APIs are stable and browse the full package reference.
 
    .. grid-item-card:: Developer guide
       :link: developer_guide
       :link-type: doc
 
-      Build the same site locally as on Read the Docs.
+      Install from source and build the Read the Docs site locally.
+
+QCMLForge is licensed under the `MIT License <https://github.com/Awallace3/QCMLForge/blob/main/LICENSE>`_.
+The distribution also includes `LICENSE-THIRD-PARTY.txt <https://github.com/Awallace3/QCMLForge/blob/main/LICENSE-THIRD-PARTY.txt>`_
+with notices for bundled third-party files.
 
 .. toctree::
    :hidden:

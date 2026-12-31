@@ -1,6 +1,23 @@
 Developer guide
 ===============
 
+Install from source
+-------------------
+
+To edit the code or run tests, use a checkout and a fresh Python 3.12
+or 3.13 environment instead of the PyPI installation:
+
+.. code-block:: bash
+
+   git clone --depth 1 https://github.com/Awallace3/QCMLForge.git
+   cd QCMLForge
+   python3.12 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install -e .
+
+Build the site
+--------------
+
 From the repository root, use a separate Python 3.12 environment for the
 documentation. No model download, GPU or QCArchive connection is needed.
 

@@ -10,7 +10,7 @@ and pair checkpoints. Reuse ``dimer`` from :doc:`getting_started`.
 
 .. code-block:: python
 
-   from apnet_pt import APNet2Model
+   from apnet_pt.AtomPairwiseModels.apnet2 import APNet2Model
    from apnet_pt.hf_pretrained import resolve_apnet2_weights
 
    paths = resolve_apnet2_weights(0)
@@ -29,15 +29,28 @@ The pair axes are component, atom in A and atom in B. These array indices
 start at zero. Named group dictionaries for the ensemble pair helper
 instead count from one across the entire dimer.
 
-Other prediction targets
-------------------------
+Correct a source energy with dAP-Net2
+-------------------------------------
 
-* :py:class:`apnet_pt.AtomModels.ap2_atom_model.AtomModel` exposes atomic
-  hidden states as well as multipoles. Its ``model`` is the PyTorch module;
-  the harness accepts QCElemental molecules.
-* AP-Net3 uses learned atom-type parameters. Its experimental group
-  prediction helper needs local test checkpoints, not AP-Net2 weights.
-* :py:func:`apnet_pt.pretrained_models.dapnet2_model_predict` estimates
-  a signed error rather than SAPT components. For published checkpoints
-  the label is source minus reference. Subtract the predicted error from
-  the source interaction energy in kcal/mol.
+dAP-Net2 estimates the signed error **source minus reference** in kcal/mol.
+For the published checkpoints the reference is CCSD(T)/CBS/CP. Choose
+the source level that matches your calculation, including its counterpoise
+convention:
+
+.. code-block:: python
+
+   from apnet_pt.pretrained_models import (
+       dapnet2_levels_of_theory_pretrained,
+       dapnet2_model_predict,
+   )
+
+   source = "MP2/aug-cc-pVTZ/CP"
+   assert source in dapnet2_levels_of_theory_pretrained()
+   errors = dapnet2_model_predict(
+       [dimer], m1=source, m2="CCSD(T)/CBS/CP", compile=False, use_GPU=False
+   )
+   assert errors.shape == (1,)
+
+**Subtract** ``errors[0]`` from the MP2 interaction energy for this geometry,
+not from the AP-Net2 ensemble prediction. The dAP-Net2 models changed in
+1.0.0, but the sign convention did not.
