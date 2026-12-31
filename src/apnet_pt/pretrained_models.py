@@ -533,6 +533,25 @@ monA-monB full IE: {pred_IEs[i]}
     return pred_IEs, pairwise_energies, df
 
 
+def _apnet3_pairs_checkpoints(directory: str | os.PathLike) -> dict[str, str]:
+    """Paths of the experimental AP-Net3 checkpoints, which are not published."""
+    names = {
+        "atom": "am_3.pt",
+        "hf_vw": "am_h+1_3.pt",
+        "elst": "am_elst_h+1_3.pt",
+        "ap3": "ap3_.pt",
+    }
+    paths = {kind: os.path.join(directory, name) for kind, name in names.items()}
+    missing = [path for path in paths.values() if not os.path.isfile(path)]
+    if missing:
+        raise FileNotFoundError(
+            "apnet3_model_predict_pairs needs experimental AP-Net3 checkpoints "
+            "that are not published with the package. Run it from a source "
+            f"checkout of QCMLForge. Missing: {missing}"
+        )
+    return paths
+
+
 def apnet3_model_predict_pairs(
     mols: list[Molecule],
     compile: bool = True,
@@ -543,28 +562,25 @@ def apnet3_model_predict_pairs(
     print_results: bool = False,
 ):
     """
-    Predicts AP2 pairwise energies that correspond to an FSAPT calculation. fA
+    Not stable: AP-Net3 is not a released model and may change at any time.
+
+    Predicts AP3 pairwise energies that correspond to an FSAPT calculation. fA
     and fB are LISTS of dictionaries that specify the atom indices for fragment
     A and B to sum their contributions. The syntax is identical to the Psi4
     FSAPT updates from https://github.com/psi4/psi4/pull/3222
     """
 
     current_file_path = os.path.dirname(os.path.realpath(__file__))
-    am_path = f"{current_file_path}/../../tests/test_models/ap3_ensemble_0/am_3.pt"
-    at_hf_vw_path = (
-        f"{current_file_path}/../../tests/test_models/ap3_ensemble_0/am_h+1_3.pt"
+    paths = _apnet3_pairs_checkpoints(
+        f"{current_file_path}/../../tests/test_models/ap3_ensemble_0"
     )
-    at_elst_path = (
-        f"{current_file_path}/../../tests/test_models/ap3_ensemble_0/am_elst_h+1_3.pt"
-    )
-    ap3_path = f"{current_file_path}/../../tests/test_models/ap3_ensemble_0/ap3_.pt"
     print("THIS MODEL IS EXPERIMENTAL AND MAY NOT YIELD ACCURATE RESULTS")
     atom_type_hf_vw_model = AtomPairwiseModels.mtp_mtp.AtomTypeParamModel(
         ds_root=None,
         use_GPU=False,
         ignore_database_null=True,
-        atom_model_pre_trained_path=am_path,
-        pre_trained_model_path=at_hf_vw_path,
+        atom_model_pre_trained_path=paths["atom"],
+        pre_trained_model_path=paths["hf_vw"],
     )
     atom_type_elst_model = AtomPairwiseModels.mtp_mtp.AM_DimerParam_Model(
         ds_root=None,
@@ -572,7 +588,7 @@ def apnet3_model_predict_pairs(
         ignore_database_null=True,
         atom_model=atom_type_hf_vw_model.model,
         atom_model_type="AtomTypeParamNN",
-        pre_trained_model_path=at_elst_path,
+        pre_trained_model_path=paths["elst"],
     )
 
     # Initialize AP3 model for FSAPT training
@@ -587,7 +603,7 @@ def apnet3_model_predict_pairs(
         ignore_database_null=True,
         ds_spec_type=6,  # NOTE spec_type 5 for FSAPT
         ds_type="fsapt_energies",  # Important: set ds_type for FSAPT
-        pre_trained_model_path=ap3_path,
+        pre_trained_model_path=paths["ap3"],
     )
     assert fAs is not None, (
         "fAs must be provided. Example: [{'Methyl1_A': [1, 2, 7, 8], 'Methyl2_A': [3, 4, 5, 6]}...]"
@@ -789,8 +805,9 @@ def dapnet2_levels_of_theory_pretrained() -> list[str]:
     """Return user-facing source levels with pretrained dAPNet2 models.
 
     Each value uses ``method/basis/correction`` notation and can be passed
-    directly as ``m1`` to :func:`dapnet2_model_predict`. All models predict a
-    correction to ``CCSD(T)/CBS/CP``.
+    directly as ``m1`` to :func:`dapnet2_model_predict`. All models predict
+    the signed error ``E(m1) - E(CCSD(T)/CBS/CP)`` in kcal/mol. Subtract it
+    from the ``m1`` interaction energy.
     """
     return list(DAPNET2_PRETRAINED_LEVELS)
 

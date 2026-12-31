@@ -2,7 +2,8 @@
 Main init for the qcmlforge package
 """
 
-__version__ = "0.0.1"
+from ._version import __version__
+
 __author__ = "Austin M. Wallace"
 __credits__ = "Georgia Institute of Technology"
 

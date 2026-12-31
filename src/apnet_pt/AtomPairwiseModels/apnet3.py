@@ -747,6 +747,8 @@ class APNet3_MPNN(nn.Module):
 
 
 class APNet3Model:
+    """AP-Net3 harness. Not stable: AP-Net3 is not a released model."""
+
     def __init__(
         self,
         dataset=None,

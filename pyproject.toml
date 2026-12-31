@@ -1,24 +1,31 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "qcmlforge"
-version = "0.1.2"
+dynamic = ["version"]
 authors = [
   { name="Austin M. Wallace", email="awallace43@gatech.edu" },
 ]
-description = "Package for creating QC ML models on QCArchive datasets. The AP-Net2 has been re-implemnented in PyTorch with newer versions to come."
+description = "Train and run machine-learning models of intermolecular interactions (AP-Net2, dAP-Net2) in PyTorch with QCArchive data."
 readme = "README.md"
-requires-python = ">=3.12"
+# QCElemental's v1 Molecule, used throughout, does not run on Python 3.14.
+requires-python = ">=3.12,<3.14"
+license = "MIT"
+license-files = ["LICENSE", "LICENSE-THIRD-PARTY.txt"]
 classifiers = [
-    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
 ]
 dependencies = [
     "torch>=2.14,<2.16",
     "qm_tools_aw",
     "numpy>=2.2.0",
+    "pandas>=2.2.2",
     "qcelemental>=0.29.0",
     "torch-geometric>=2.7",
     "pytorch-minimize",
@@ -26,8 +33,9 @@ dependencies = [
     "huggingface_hub>=0.30.0",
     "lmdb==2.1.1",
     "h5py",
+    "pyyaml",
+    "tqdm",
 ]
-license = {text = "MIT"}
 
 [project.optional-dependencies]
 mcp = ["mcp>=1,<2"]
@@ -36,11 +44,23 @@ tracking = ["wandb>=0.19.9,<1"]
 [project.urls]
 "Homepage" = "https://github.com/Awallace3/QCMLForge"
 "Bug Tracker" = "https://github.com/Awallace3/QCMLForge/issues"
+"Release Notes" = "https://github.com/Awallace3/QCMLForge/blob/main/docs/release-notes.md"
 
-[tool.setuptools-git-versioning]
-enabled = true
-dev_template = "{tag}.{ccount}+git.{sha}"
-dirty_template = "{tag}.{ccount}+git.{sha}.dirty"
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { attr = "qcmlforge._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["apnet_pt*", "qcml_dftd3*", "qcml_mcp*", "qcmlforge*"]
+
+# Listed explicitly so that weights left in a source tree are never published.
+[tool.setuptools.package-data]
+"apnet_pt.data" = ["vdw-params.csv"]
+"qcml_dftd3.data" = ["reference-c6.pt"]
+"qcml_mcp.data" = ["*.pkl"]
 
 [tool.pytest.ini_options]
 # Bare `pytest` only collects tests/, not scratch copies such as agent_scratch/.

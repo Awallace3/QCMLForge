@@ -13,7 +13,7 @@ checkpoint = {
     "config": { ... model hyperparameters ... },
     "model_type": "APNet2_MPNN",
     "metadata": {
-        "apnet_version": "0.0.1",
+        "apnet_version": "1.0.0",
         "save_date": "2024-01-01T12:00:00",
         "device": "cuda",
     },

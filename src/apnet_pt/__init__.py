@@ -2,7 +2,8 @@
 Main init for the AP-Net package
 """
 
-__version__ = "0.0.1"
+from qcmlforge._version import __version__
+
 __author__ = "Austin M. Wallace; Zachary M. Glick"
 __credits__ = "Georgia Institute of Technology"
 

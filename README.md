@@ -3,14 +3,30 @@
 [![Tests](https://github.com/Awallace3/QCMLForge/actions/workflows/test.yml/badge.svg)](https://github.com/Awallace3/QCMLForge/actions/workflows/test.yml)
 
 Leverage QCArchive data for creating QC ML models. AP-Net2 has been
-re-implemented in PyTorch with newer versions to come.
+re-implemented in PyTorch.
+
+**What is stable:** AP-Net2 and ΔAP-Net2 inference. The functions listed in the
+[stability policy](https://github.com/Awallace3/QCMLForge/blob/main/docs/release-notes.md#what-is-stable)
+keep working throughout 1.x. Everything else may change in any release,
+including training, AP-Net3 and the experimental FF6-DH.
 
 # PyTorch AP-Net2 
 Code re-implemented from TensorFlow version located [here](https://github.com/zachglick/apnet)
 
 ## Installation
 
-To install the package, run the following commands:
+QCMLForge needs Python 3.12 or 3.13:
+```bash
+pip install qcmlforge
+```
+
+On Linux this installs PyTorch with CUDA. For a smaller CPU-only installation,
+install PyTorch first with
+`pip install "torch==2.15.*" --index-url https://download.pytorch.org/whl/cpu`.
+See the [release notes](https://github.com/Awallace3/QCMLForge/blob/main/docs/release-notes.md) before upgrading,
+because the default AP-Net2 energies changed in 1.0.0.
+
+To work on the code or run the tests, install from source:
 ```bash
 # --depth 1 skips the multi-GB git history; drop it if you need the history
 git clone --depth 1 https://github.com/Awallace3/QCMLForge.git
@@ -77,7 +93,7 @@ demonstrates a complete workflow of using QCArchive to generate QM data and
 then training AP-Net models with QCMLForge.
 
 ## From QM data to predictions
-[`examples/`](examples/README.md) has one short script per task. Each computes QM
+[`examples/`](https://github.com/Awallace3/QCMLForge/blob/main/examples/README.md) has one short script per task. Each computes QM
 data with QCFractal, trains a model on it, and runs in about a minute on your own
 machine:
 
@@ -88,19 +104,19 @@ python examples/qca/sapt/main.py   # SAPT data -> trained AP-Net2
 ```
 
 It also shows how to
-[predict with the trained model](examples/README.md#predict-with-a-trained-model),
-[use QCEngine instead of a server](examples/README.md#use-qcengine-instead-of-a-server),
-and [add data after training](examples/qca/add_data/main.py).
+[predict with the trained model](https://github.com/Awallace3/QCMLForge/blob/main/examples/README.md#predict-with-a-trained-model),
+[use QCEngine instead of a server](https://github.com/Awallace3/QCMLForge/blob/main/examples/README.md#use-qcengine-instead-of-a-server),
+and [add data after training](https://github.com/Awallace3/QCMLForge/blob/main/examples/qca/add_data/main.py).
 
 ## Co-training datasets
 
 For joint total-energy/force and SAPT training, see the
-[memory-mapped dataset and batching example](docs/cotrain-datasets.md).
+[memory-mapped dataset and batching example](https://github.com/Awallace3/QCMLForge/blob/main/docs/cotrain-datasets.md).
 
 ## Inference
 
 For total energies, forces, direct SAPT components and three-pass interaction
-energies, see [FF6-DH SP ATM J2](docs/ff6-dh.md).
+energies, see [FF6-DH SP ATM J2](https://github.com/Awallace3/QCMLForge/blob/main/docs/ff6-dh.md).
 
 ### Pretrained weights
 Pretrained weights are not shipped with the package. They are downloaded from
@@ -170,12 +186,12 @@ interaction_energies = apnet_pt.pretrained_models.apnet2_model_predict(
     compile=False,
     batch_size=2,
 )
-print(interaction_energies)
+print(interaction_energies.round(4))
 # interaction_energies: np.ndarray of shape (N, 5) in kcal/mol, columns
-# [E_total, E_elst, E_exch, E_ind, E_disp]; last digits vary run to run
-# [[-2.67262248 -3.41546969  2.33096213 -0.61418158 -0.97393334]
-#  [-2.67262368 -3.41547084  2.33096209 -0.61418151 -0.97393341]
-#  [-2.67261759 -3.41546469  2.33096199 -0.61418152 -0.97393337]]
+# [E_total, E_elst, E_exch, E_ind, E_disp]
+# [[-2.6726 -3.4155  2.331  -0.6142 -0.9739]
+#  [-2.6726 -3.4155  2.331  -0.6142 -0.9739]
+#  [-2.6726 -3.4155  2.331  -0.6142 -0.9739]]
 ```
 
 By default this uses the APNet2 ensemble trained by QCMLForge, which reaches
@@ -194,9 +210,9 @@ interaction_energies = apnet_pt.pretrained_models.apnet2_model_predict(
 )
 ```
 
-See [docs/apnet2-pretrained-weights.md](docs/apnet2-pretrained-weights.md) for
+See [docs/apnet2-pretrained-weights.md](https://github.com/Awallace3/QCMLForge/blob/main/docs/apnet2-pretrained-weights.md) for
 what each weight set contains and how they score, and
-[docs/apnet2-tensorflow-weights.md](docs/apnet2-tensorflow-weights.md) for the
+[docs/apnet2-tensorflow-weights.md](https://github.com/Awallace3/QCMLForge/blob/main/docs/apnet2-tensorflow-weights.md) for the
 TensorFlow parity data and the loading caveats.
 
 #### F-SAPT-like fragment-pair energies with APNet2
@@ -205,7 +221,7 @@ Use `apnet2_model_predict_pairs` to see which groups contribute to the dimer
 interaction. It sums APNet2's predicted atom-pair energies for each pair of
 groups following the usage of F-SAPT in Psi4 (1-indexed fA/fB fragments).
 
-The [APNet2 ensemble test](tests/test_ensemble.py) uses a 26-atom dimer: two
+The [APNet2 ensemble test](https://github.com/Awallace3/QCMLForge/blob/main/tests/test_ensemble.py) uses a 26-atom dimer: two
 methyl groups on ethane (A) interact with the peptide and tert-butyl groups on
 monomer B. Supply one dictionary per dimer in each of `fAs` and `fBs`. Atom
 numbers are **1-based across the whole dimer**: A uses 1–8 and B uses 9–26. The
@@ -254,20 +270,22 @@ no_reorient
 no_com
 
 """)
+fAs = [
+    {
+        "Methyl1_A": [1, 2, 7, 8],  # 1-indexed fragment labels!
+        "Methyl2_A": [3, 4, 5, 6],  # 1-indexed fragment labels!
+    }
+]
+fBs = [
+    {
+        "Peptide_B": [9, 10, 11, 16, 26],
+        "T-Butyl_B": [12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+    }
+]
 dimer_energies, atom_pairs, df_fragments = apnet2_model_predict_pairs(
     [mol_fsapt],
-    fAs=[
-        {
-            "Methyl1_A": [1, 2, 7, 8],  # 1-indexed fragment labels!
-            "Methyl2_A": [3, 4, 5, 6],  # 1-indexed fragment labels!
-        }
-    ],
-    fBs=[
-        {
-            "Peptide_B": [9, 10, 11, 16, 26],
-            "T-Butyl_B": [12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25],
-        }
-    ],
+    fAs=fAs,
+    fBs=fBs,
     ap2_fused=True,
     weights="qcmlforge_v1",
     compile=False,
@@ -281,10 +299,28 @@ print(df_fragments.to_string(index=False))
 #Methyl2_A-T-Butyl_B  0.284465 -0.827971  4.198934 -0.515159 -2.571339
 ```
 
+That is the fused ensemble, which has only been published for the older
+`qcmlforge_v1` weights. To use the current default weights, so that the fragments
+add up to the `apnet2_model_predict` energies, pass `ap2_fused=False`:
+
+```py
+dimer_energies, atom_pairs, df_fragments = apnet2_model_predict_pairs(
+    [mol_fsapt], fAs=fAs, fBs=fBs, ap2_fused=False, compile=False
+)
+print(df_fragments.to_string(index=False))
+# prints at the bottom
+#              fA-fB     total      elst     exch      indu      disp
+#Methyl1_A-Peptide_B  0.164584  0.160919 0.008904  0.005845 -0.011085
+#Methyl1_A-T-Butyl_B -0.662921 -0.370618 0.069882 -0.040249 -0.321936
+#Methyl2_A-Peptide_B -0.253351 -0.179292 0.011286 -0.051086 -0.034259
+#Methyl2_A-T-Butyl_B  0.300117 -0.954550 4.305116 -0.522352 -2.528097
+```
+
 ### ΔAP-Net2 error and compute-time estimates
 `dapnet2_model_predict` estimates the interaction-energy error (kcal/mol) of a
-level of theory (`m1`) relative to CCSD(T)/CBS/CP (the only `m2`). Models are
-downloaded from Hugging Face on first use.
+level of theory (`m1`) relative to CCSD(T)/CBS/CP (the only `m2`), which is
+E(`m1`) - E(`m2`). **Subtract** it from the `m1` interaction energy to estimate
+the CCSD(T)/CBS/CP one. Models are downloaded from Hugging Face on first use.
 
 ```py
 import apnet_pt
@@ -359,7 +395,7 @@ python3 ./train_models.py \
 `models/ap2_tf_paper/` holds the published TensorFlow ensemble converted to PyTorch
 checkpoints, which reproduce the original model's predictions to float32
 accumulation noise. See
-[Running APNet2 with the original TensorFlow weights](docs/apnet2-tensorflow-weights.md).
+[Running APNet2 with the original TensorFlow weights](https://github.com/Awallace3/QCMLForge/blob/main/docs/apnet2-tensorflow-weights.md).
 
 # PyTorch AtomicModule 
 Code re-implemented from TensorFlow version located [here](https://github.com/zachglick/apnet)
