@@ -562,18 +562,25 @@ class Energy(nn.Module):
         )
         return energy.double() * (H2KCAL * EV_PER_KCAL)
 
-    def forward(self, batch: dict, *, sapt_head=None, second: bool = False) -> Tensor:
-        """Return residual eV or direct SAPT components in kcal/mol."""
+    def _sites(self, batch: dict, sapt_head=None) -> tuple:
+        """Predict sites once, with their screened pair terms and fields."""
         z, R = batch["z"], batch["R"]
         i, j, idx = batch["ai"], batch["aj"], batch["near"]
-        atoms, pairs = batch["atom_dimer"], batch["pol_dimer"]
+        atoms = batch["atom_dimer"]
         pos = R.to(self.trunk_dtype)
         x, ev = self.so3lr_trunk(z, pos, i[idx], j[idx])
         h, q, at, probs = self._block_topo_adapter_props(
             z, pos, x, ev, atoms, batch["charge"], i, j, idx, sapt_head
         )
         xyz = R.to(self.physics_dtype) * ANG2BOHR
-        terms, repulsion, fields = self._pair_terms(batch, xyz, at, probs)
+        return x, h, q, at, xyz, *self._pair_terms(batch, xyz, at, probs)
+
+    def forward(self, batch: dict, *, sapt_head=None, second: bool = False) -> Tensor:
+        """Return residual eV or direct SAPT components in kcal/mol."""
+        z, R = batch["z"], batch["R"]
+        i, j, idx = batch["ai"], batch["aj"], batch["near"]
+        atoms, pairs = batch["atom_dimer"], batch["pol_dimer"]
+        x, h, q, at, xyz, terms, repulsion, fields = self._sites(batch, sapt_head)
         pol = self._polarize(batch, xyz, at, fields, i, j, second)
         if sapt_head is None:
             atm = self._atm(batch, xyz, at)
