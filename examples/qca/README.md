@@ -81,6 +81,7 @@ load with `ds_spec_type="qca"`:
 | MBIS multipoles | `mbis_monomers` | `write_monomers` | `AtomModel` |
 | SAPT components | `sapt_dimers` | `write_dimers` | `APNet2_AM_Model`, or the AP-Net3 models |
 | F-SAPT fragment pairs | `fsapt_fragments` | `write_fsapt_fragments` | `APNet2_AM_Model(ds_type="fsapt_energies")` |
+| Interaction energies at two or more levels | `interaction_energies` for each level, then `combine_levels` | `write_levels` | `dAPNet2Model` |
 | Total energies and forces, for co-training | `total_energies` | `write_cotrain_energies` | your own loop over `CompactTEStore`, as in `cotrain/main.py` ([docs](../../docs/cotrain-datasets.md)) |
 | SAPT components, for co-training | `sapt_dimers` | `write_cotrain_dimers` | the same loop, over `MinimalDimerStore` |
 
@@ -122,8 +123,16 @@ for batch in DataLoader(dataset, batch_size=16, collate_fn=ap2_fused_collate_upd
 
 `train_models.py` reads the same files with `--spec_type_am qca` or
 `--spec_type_ap qca`. Add `--ds_type fsapt_energies` to finetune
-`APNet2-fused` on fragments.
+`APNet2-fused` on fragments. The script cannot train dAPNet2 on these files,
+because it has no option for the backbone. Use `dAPNet2Model` in Python.
 
+- **dAPNet2 needs two calculations of each dimer**, one per level of theory. It
+  learns `ds_m1 - ds_m2`, the error of the first level, so subtract its prediction
+  from the first level's energy. `combine_levels` matches dimers by entry name,
+  checks that the geometries agree, and drops dimers that lack a level. A level can
+  also be the total of `sapt_dimers`. Train on
+  `pretrained_models.dapnet2_backbone()` if you want to predict with
+  `pretrained_models.dapnet2_model_predict(..., pre_trained_model_path=...)`.
 - **One specification per call.** If a dataset spreads its records over several
   specifications, as `pdb13k SAPT(PBE0)-D4(I) dHF-ind` does, `pd.concat` the
   frames. Check that no entry appears twice.

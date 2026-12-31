@@ -823,20 +823,16 @@ def _resolve_dapnet2_pretrained_path(m1: str, m2: str) -> str:
     ) from RuntimeError("\n".join(errors))
 
 
-def dapnet2_model_predict(
-    mols: list[Molecule],
-    m1: str,
-    m2: str,
-    compile: bool = True,
-    pre_trained_model_path: str = None,
-    batch_size: int = 16,
-    use_GPU: bool = None,
-) -> np.ndarray:
+def dapnet2_backbone(use_GPU: bool | None = None):
+    """The frozen APNet2 whose pair features the dAPNet2 models read.
+
+    Returns an ``APNet2Model`` with its atomic model. Pass it as ``apnet2_model``
+    to train a ``dAPNet2Model`` that :func:`dapnet2_model_predict` can use.
+    """
     base_model_paths = _resolve_pretrained_paths(
         list(DAPNET2_BACKBONE_PATHS.values())
     )
     atom_model_path = base_model_paths[DAPNET2_BACKBONE_PATHS["atom"]]
-    apnet2_model_path = base_model_paths[DAPNET2_BACKBONE_PATHS["apnet2"]]
     atom_model = AtomModels.ap2_atom_model.AtomModel(
         ds_root=None,
         ignore_database_null=True,
@@ -846,16 +842,33 @@ def dapnet2_model_predict(
         atom_model=atom_model.model,
         use_GPU=use_GPU,
     ).set_pretrained_model(
-        ap2_model_path=apnet2_model_path,
+        ap2_model_path=base_model_paths[DAPNET2_BACKBONE_PATHS["apnet2"]],
         am_model_path=atom_model_path,
     )
-    apnet2.model.return_hidden_states = True
+    return apnet2.set_return_hidden_states()
+
+
+def dapnet2_model_predict(
+    mols: list[Molecule],
+    m1: str,
+    m2: str,
+    compile: bool = True,
+    pre_trained_model_path: str = None,
+    batch_size: int = 16,
+    use_GPU: bool = None,
+) -> np.ndarray:
+    """Predict the error ``m1 - m2`` (kcal/mol) of level m1's interaction energies.
+
+    Subtract it from the m1 energies to estimate m2. Pass `pre_trained_model_path`
+    for a model trained on `dapnet2_backbone`; m1 and m2 are then not used.
+    """
+    apnet2 = dapnet2_backbone(use_GPU)
     if pre_trained_model_path is None:
         if m2 != "CCSD(T)/CBS/CP":
             raise ValueError("Pretrained models only predict m2=CCSD(T)/CBS/CP")
         pre_trained_model_path = _resolve_dapnet2_pretrained_path(m1, m2)
     dapnet2 = AtomPairwiseModels.dapnet2.dAPNet2Model(
-        atom_model=atom_model,
+        atom_model=apnet2.atom_model,
         apnet2_model=apnet2,
         pre_trained_model_path=pre_trained_model_path,
         use_GPU=use_GPU,

@@ -7,12 +7,14 @@ Collect records    Write                     Train
 `sapt_dimers`      `write_dimers`            ``APNet2_AM_Model`` (SAPT terms)
 `fsapt_fragments`  `write_fsapt_fragments`   ``APNet2_AM_Model`` finetuning
                                              (``ds_type="fsapt_energies"``)
+`interaction_      `write_levels`, after     ``dAPNet2Model`` (difference
+energies`          `combine_levels`          between two levels of theory)
 `total_energies`   `write_cotrain_energies`  ``cotrain.CompactTEStore``, jointly
 `sapt_dimers`      `write_cotrain_dimers`    with ``cotrain.MinimalDimerStore``
 =================  ========================  ================================
 
-Collecting takes a qcportal singlepoint dataset and a specification name, and
-returns a DataFrame with one row per training example. Pass ``entry_names`` to
+Collecting takes a qcportal singlepoint dataset (`interaction_energies`: a manybody
+dataset) and a specification name, and returns a DataFrame with one row per training example. Pass ``entry_names`` to
 collect only part of a large dataset. Writing puts it in
 ``<root>/raw/`` under the file names that ``spec_type="qca"`` reads, with
 ``root`` being the model's ``ds_root``. It also deletes what the loaders cached
@@ -59,13 +61,17 @@ MONOMER_FILE = "monomers_qca.pkl"
 COTRAIN_DIMERS = "mastiff-classical-store-v1"
 COTRAIN_ENERGIES = "ff4-compact-te-v1"
 REFERENCE_FILE = "reference.json"
+MONOMER_COLUMNS = ["RA", "ZA", "TQA", "RB", "ZB", "TQB"]
+SAME_GEOMETRY = 1e-3  # angstrom, between interatomic distances
 COMPONENT_COLUMNS = ["Elst_aug", "Exch_aug", "Ind_aug", "Disp_aug"]
 
 
-def _complete_records(ds, specification_name, n_fragments, entry_names):
+def _complete_records(
+    ds, specification_name, n_fragments, entry_names, molecule_of="molecule"
+):
     """Yield ``(entry_name, record)`` for complete records whose molecule has
     `n_fragments` fragments (None for any number) and no ghost atoms; report how
-    many were skipped.
+    many were skipped. `molecule_of` is the record's attribute with the molecule.
     """
     if specification_name not in ds.specification_names:
         raise ValueError(
@@ -78,7 +84,7 @@ def _complete_records(ds, specification_name, n_fragments, entry_names):
         specification_names=[specification_name],
         status="complete",
     ):
-        molecule = record.molecule
+        molecule = getattr(record, molecule_of)
         if n_fragments not in (None, len(molecule.fragments)):
             skipped[f"not {n_fragments} fragment(s)"] += 1
         elif not np.all(molecule.real):
@@ -225,6 +231,95 @@ def sapt_dimers(
             }
         )
     return _table(rows)
+
+
+def interaction_energies(
+    ds,
+    specification_name: str,
+    entry_names: list[str] | None = None,
+    bsse: str = "cp",
+) -> pd.DataFrame:
+    """One row per dimer of a manybody dataset with its interaction energy ``IE``.
+
+    `bsse` names the correction to read: ``"cp"``, ``"nocp"`` or ``"vmfc"``. The
+    specification must have computed it. One level of theory is no label yet: pass
+    two or more of these tables to `combine_levels`.
+    """
+    key = f"{bsse}_corrected_interaction_energy"
+    rows = []
+    for entry_name, record in _complete_records(
+        ds, specification_name, 2, entry_names, molecule_of="initial_molecule"
+    ):
+        results = record.properties["results"]
+        if results.get(key) is None:
+            raise ValueError(
+                f"{specification_name!r} has no {key!r}; add {bsse!r} to its "
+                "bsse_correction, or pass another bsse"
+            )
+        rows.append(
+            {
+                "entry_name": entry_name,
+                "spec_name": specification_name,
+                **_monomers(record.initial_molecule),
+                "IE": results[key] * HARTREE_TO_KCALMOL,
+            }
+        )
+    return _table(rows)
+
+
+def _same_dimer(a: pd.Series, b: pd.Series) -> bool:
+    """Whether two rows are one dimer in one geometry, in any orientation."""
+    if a["TQA"] != b["TQA"] or a["TQB"] != b["TQB"]:
+        return False
+    if not all(np.array_equal(a[z], b[z]) for z in ("ZA", "ZB")):
+        return False
+    distances = []
+    for row in (a, b):
+        R = np.concatenate([row["RA"], row["RB"]])
+        distances.append(np.linalg.norm(R[:, None] - R[None], axis=-1))
+    return np.allclose(*distances, rtol=0, atol=SAME_GEOMETRY)
+
+
+def combine_levels(levels: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """One row per dimer with a column of interaction energies per level of theory.
+
+    A model that corrects one level to another needs both energies of the same
+    dimer. `levels` maps the name of each level, such as ``"HF/aug-cc-pVDZ/CP"``,
+    to its rows from `interaction_energies` or `sapt_dimers` (whose total is used).
+    The tables can come from different datasets. Rows are matched by entry name;
+    dimers that lack a level are left out and counted. A shared name with
+    different monomers or geometries raises.
+    """
+    if len(levels) < 2:
+        raise ValueError("give at least two levels of theory")
+    tables = {}
+    for name, df in levels.items():
+        if df.empty:
+            raise ValueError(f"{name!r} has no rows; are its records complete?")
+        energy = "IE" if "IE" in df else "Total_aug"
+        if df["entry_name"].duplicated().any():
+            raise ValueError(f"{name!r} has more than one row for some entries")
+        if name in ("entry_name", *MONOMER_COLUMNS):
+            raise ValueError(f"{name!r} cannot be the name of a level")
+        tables[name] = df.set_index("entry_name").rename(columns={energy: name})
+    first = next(iter(tables.values()))
+    shared = [
+        entry
+        for entry in first.index
+        if all(entry in df.index for df in tables.values())
+    ]
+    for name, df in tables.items():
+        if len(df) > len(shared):
+            print(f"{name}: left out {len(df) - len(shared)} dimers without all levels")
+        for entry in shared:
+            if not _same_dimer(first.loc[entry], df.loc[entry]):
+                raise ValueError(
+                    f"entry {entry!r} is a different dimer or geometry in {name!r}"
+                )
+    combined = first.loc[shared, MONOMER_COLUMNS].copy()
+    for name, df in tables.items():
+        combined[name] = df.loc[shared, name].astype(float)
+    return combined.reset_index()
 
 
 class PartitionError(ValueError):
@@ -475,13 +570,14 @@ def _check_not_open(caches: list[Path]) -> None:
         )
 
 
-def _write(frames, names, processed, root) -> list[Path]:
-    """Write `frames`, dropping the loaders' stale `processed` glob matches."""
+def _write(frames, names, processed, root, cache="processed") -> list[Path]:
+    """Write `frames`, dropping the loaders' stale `processed` glob matches in the
+    folder `cache`."""
     # Do every check first, so a rejected write leaves the old files alone.
     for frame, name in zip(frames, names):
         if frame.empty:
             raise ValueError(f"no rows to write to {name}")
-    folder = Path(root) / "processed"
+    folder = Path(root) / cache
     caches = [path for pattern in processed for path in folder.glob(pattern)]
     _check_not_open(caches)
     raw = Path(root) / "raw"
@@ -508,7 +604,7 @@ def _write(frames, names, processed, root) -> list[Path]:
     return paths
 
 
-def _write_splits(kind, parts, processed, root) -> list[Path]:
+def _write_splits(kind, parts, processed, root, cache="processed") -> list[Path]:
     """Write ``<kind>_qca_<split>.pkl`` for each split that is not None."""
     parts = {name: part for name, part in parts.items() if part is not None}
     dropped = [
@@ -522,7 +618,7 @@ def _write_splits(kind, parts, processed, root) -> list[Path]:
             "pass them too, or write to another root"
         )
     names = [_split_path(root, kind, name).name for name in parts]
-    return _write(list(parts.values()), names, processed, root)
+    return _write(list(parts.values()), names, processed, root, cache)
 
 
 def _split_path(root: str | Path, kind: str, split: str) -> Path:
@@ -532,7 +628,7 @@ def _split_path(root: str | Path, kind: str, split: str) -> Path:
 def read_split(root: str | Path, kind: str = "dimers") -> splits.Splits:
     """Read back the splits that a ``write_*`` function put under `root`.
 
-    `kind` is ``"dimers"``, ``"fsapt"`` or ``"monomers"``.
+    `kind` is ``"dimers"``, ``"fsapt"``, ``"monomers"`` or ``"levels"``.
     """
     paths = {name: _split_path(root, kind, name) for name in splits.SPLITS}
     parts = {name: pd.read_pickle(p) for name, p in paths.items() if p.exists()}
@@ -598,6 +694,27 @@ def write_fsapt_fragments(
         {"train": train, "val": val, "test": test},
         ["lmdb_ap3_fused_fsapt*_spec_qca"],
         root,
+    )
+
+
+def write_levels(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    root: str | Path,
+    val: pd.DataFrame | None = None,
+) -> list[Path]:
+    """Write `combine_levels` rows, one table per split.
+
+    ``dAPNet2Model(ds_spec_type="qca", ds_m1=..., ds_m2=...)`` learns the
+    difference between any two of the levels in them.
+    """
+    parts = {"train": train, "val": val, "test": test}
+    for name, part in parts.items():
+        # The loader would drop such rows from the labels only.
+        if part is not None and part.isna().any(axis=None):
+            raise ValueError(f"{name} has dimers without an energy at every level")
+    return _write_splits(
+        "levels", parts, ["dimer_dap2_ap2_*_spec_qca_*.pt"], root, "processed_delta"
     )
 
 

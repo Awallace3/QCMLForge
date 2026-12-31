@@ -6,7 +6,7 @@ cores for each of the 20 workers (a 48-core workstation) it takes about a
 minute; wB97M-V's VV10 term in the manybody example is the critical path. This
 needs the optional server stack from ``examples/qca/environment.yml`` (qcfractal,
 qcfractalcompute, psi4, qcmanybody, and PostgreSQL on PATH); without it the
-module is skipped, so GitHub CI never runs it.
+module is skipped. The "qcarchive" job of GitHub CI has that environment.
 
     conda activate qcml-qca
     python -m pytest tests/test_qca_examples_snowflake.py -v
@@ -62,12 +62,18 @@ def _run_all(client):
         "mbis": qd.mbis_monomer_example(client, basis="sto-3g"),
         "fsapt": qd.fsapt_example(client, basis="sto-3g"),
         "manybody": qd.manybody_ie_example(client, basis="sto-3g"),
+        "manybody_hf": qd.manybody_ie_example(client, method="HF", basis="sto-3g"),
         "qmmm": qd.qmmm_example(client, basis="sto-3g"),
     }
 
 
-N_WORKERS = 20  # 25 records plus 6 manybody children
-CORES_PER_WORKER = max(1, min(4, (os.cpu_count() or 1) // N_WORKERS))
+N_CORES = (
+    len(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity")
+    else os.cpu_count() or 1
+)
+N_WORKERS = min(20, N_CORES)  # 25 records plus 12 manybody children
+CORES_PER_WORKER = min(4, N_CORES // N_WORKERS)
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +111,7 @@ def frames(tmp_path_factory):
     try:
         client = snowflake.client()
         _run_all(client)
-        assert snowflake.await_results(timeout=300), "records did not finish"
+        assert snowflake.await_results(timeout=1200), "records did not finish"
         errors = [
             f"{r.id}: {r.error['error_message'][-500:]}"
             for r in client.query_records(status="error")
@@ -147,6 +153,22 @@ def test_manybody_cp_interaction_energies(frames):
     df = frames["manybody"].set_index("entry")
     assert sorted(df.index) == ["ammonia_dimer", "water_dimer"]
     assert (df["cp_ie"] < 0).all()
+
+
+def test_two_levels_of_theory_become_training_labels(frames, tmp_path):
+    """The same dimers at two levels, paired and written for dAPNet2."""
+    ds = frames["client"].get_dataset(
+        "manybody", "Example: wB97M-V CP interaction energies (S22)"
+    )
+    names = [f"psi4/{method}/sto-3g/CP" for method in ("HF", "wB97M-V")]
+    df = qt.combine_levels({name: qt.interaction_energies(ds, name) for name in names})
+    assert list(df["entry_name"]) == ["ammonia_dimer", "water_dimer"]
+    for name, example in zip(names, ("manybody_hf", "manybody")):
+        expected = frames[example].set_index("entry").loc[df["entry_name"], "cp_ie"]
+        np.testing.assert_allclose(df[name], expected)
+    assert (abs(df[names[0]] - df[names[1]]) > 0.1).all()
+    qt.write_levels(df.iloc[:1], df.iloc[1:], tmp_path)
+    assert list(qt.read_split(tmp_path, "levels")) == ["train", "test"]
 
 
 def test_qmmm_interaction_energies(frames):

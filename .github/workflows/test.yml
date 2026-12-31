@@ -81,3 +81,39 @@ jobs:
         QCMLFORGE_AUTO_DOWNLOAD_PRETRAINED: "1"
       run: |
         python -m pytest tests/
+
+  # The examples and collectors against a live QCArchive server, with psi4.
+  qcarchive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -l {0}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Conda
+      uses: conda-incubator/setup-miniconda@v3
+      with:
+        environment-file: examples/qca/environment.yml
+        activate-environment: qcml-qca
+        auto-activate-base: false
+
+    - name: Install package
+      run: pip install -e .
+
+    - name: Show what was installed
+      run: |
+        df -h /
+        conda list
+        ls -l "$CONDA_PREFIX"/lib/libint2*
+        ldd "$CONDA_PREFIX"/lib/python3.12/site-packages/psi4/core*.so | grep "not found" || true
+
+    - name: Check that nothing is missing  # the tests would be skipped
+      run: |
+        python -c "import psi4, qcfractal, qcfractalcompute, qcmanybody, torch"
+        which pg_ctl
+
+    - name: Run the live-server tests
+      run: python -m pytest tests/test_qca_examples_snowflake.py -v --durations=5

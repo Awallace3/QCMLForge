@@ -6,6 +6,7 @@ needed. tests/test_qca_examples_snowflake.py covers real records.
 
 import json
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import torch
 
 from apnet_pt import util
 from apnet_pt.AtomModels.ap2_atom_model import AtomModel
+from apnet_pt.AtomPairwiseModels.apnet2 import APNet2Model
 from apnet_pt.AtomPairwiseModels.apnet2_fused import (
     APNet2_AM_Model,
     sum_fragment_pairs,
@@ -30,6 +32,7 @@ from apnet_pt.AtomPairwiseModels.apnet3_fused import APNet3_AtomType_Model
 from apnet_pt.AtomPairwiseModels.apnet3_fused_variants import (
     APNet3_AtomType_Model as APNet3_Variant_Model,
 )
+from apnet_pt.AtomPairwiseModels.dapnet2 import dAPNet2Model
 from apnet_pt.pt_datasets.ap2_fused_ds import (
     ap2_fused_module_dataset,
     ap2_fused_module_dataset_lmdb,
@@ -43,6 +46,7 @@ from apnet_pt.pt_datasets.ap3_fused_fsapt_ds import (
     ap3_fused_fsapt_module_dataset_lmdb,
 )
 from apnet_pt.pt_datasets.cotrain import CompactTEStore, MinimalDimerStore
+from apnet_pt.pt_datasets.dapnet_ds import _feature_key
 from qcmlforge import qca_training as qt
 from qcmlforge import splits
 
@@ -900,3 +904,186 @@ def test_interrupted_write_keeps_the_old_split(dimers, tmp_path):
     with pytest.raises((AttributeError, pickle.PicklingError)):
         qt.write_dimers(df[:2], unpicklable, tmp_path)
     assert [len(d) for d in qt.read_split(tmp_path).values()] == [4, 2]
+
+
+HF, MP2 = "HF/jun-cc-pVDZ/CP", "MP2/jun-cc-pVDZ/CP"
+
+
+def _manybody(energies, shift=0.0):
+    """Stand-in for a qcportal manybody dataset; `energies` in kcal/mol."""
+    records = [
+        SimpleNamespace(
+            initial_molecule=_dimer(0.1 * int(name[5:]) + shift),
+            properties={
+                "results": {"cp_corrected_interaction_energy": energy / HARTREE}
+            },
+        )
+        for name, energy in energies.items()
+    ]
+    return SimpleNamespace(
+        name="fake",
+        specification_names=[SPEC],
+        iterate_records=lambda entry_names, specification_names, status: (
+            (name, SPEC, record)
+            for name, record in zip(energies, records)
+            if entry_names is None or name in entry_names
+        ),
+    )
+
+
+def _levels(n=6, shift=0.0):
+    """HF - MP2 is 0.5 + i for dimer i."""
+    return qt.combine_levels(
+        {
+            HF: qt.interaction_energies(
+                _manybody({f"dimer{i}": -1.0 for i in range(n)}, shift), SPEC
+            ),
+            MP2: qt.interaction_energies(
+                _manybody({f"dimer{i}": -1.5 - i for i in range(n)}, shift), SPEC
+            ),
+        }
+    )
+
+
+def test_interaction_energies_units_and_missing_correction():
+    ds = _manybody({"dimer0": -2.0})
+    row = qt.interaction_energies(ds, SPEC).iloc[0]
+    assert row["IE"] == pytest.approx(-2.0)
+    assert (row["TQA"], row["TQB"]) == (0, 1)
+    with pytest.raises(ValueError, match="nocp"):
+        qt.interaction_energies(ds, SPEC, bsse="nocp")
+
+
+def test_combine_levels_matches_dimers_by_name(dimers, capsys):
+    """A level can be a SAPT total; dimers without every level are left out."""
+    sapt = qt.sapt_dimers(dimers, SPEC)  # dimer0 to dimer5
+    ie = qt.interaction_energies(_manybody({"dimer4": -4.0, "dimer1": -1.0}), SPEC)
+    df = qt.combine_levels({"SAPT0": sapt, MP2: ie.iloc[::-1]})
+    assert list(df["entry_name"]) == ["dimer1", "dimer4"]
+    np.testing.assert_allclose(df[MP2], [-1.0, -4.0])
+    np.testing.assert_allclose(df["SAPT0"], -2.5)
+    assert "SAPT0: left out 4 dimers" in capsys.readouterr().out
+
+
+def test_combine_levels_needs_the_same_geometry():
+    levels = [
+        qt.interaction_energies(_manybody({"dimer0": -1.0}, shift), SPEC)
+        for shift in (0.0, 0.01)
+    ]
+    with pytest.raises(ValueError, match="different dimer or geometry"):
+        qt.combine_levels(dict(zip((HF, MP2), levels)))
+    # The orientation does not matter.
+    turned = levels[0].copy()
+    for column in ("RA", "RB"):
+        turned[column] = [R[:, [2, 0, 1]] + 5.0 for R in turned[column]]
+    assert len(qt.combine_levels({HF: levels[0], MP2: turned})) == 1
+    with pytest.raises(ValueError, match="two levels"):
+        qt.combine_levels({HF: levels[0]})
+
+
+def test_combine_levels_names_a_level_without_rows():
+    done = qt.interaction_energies(_manybody({"dimer0": -1.0}), SPEC)
+    for levels in ({HF: done, MP2: done.iloc[:0]}, {MP2: pd.DataFrame(), HF: done}):
+        with pytest.raises(ValueError, match=f"{re.escape(MP2)}.* has no rows"):
+            qt.combine_levels(levels)
+
+
+def test_write_levels_rejects_missing_energies(tmp_path):
+    df = _levels()
+    df.loc[2, MP2] = np.nan
+    with pytest.raises(ValueError, match="train has dimers without"):
+        qt.write_levels(df.iloc[:4], df.iloc[4:], tmp_path)
+
+
+def _dapnet2(root, seed=0, **options):
+    """A dAPNet2 on a small random backbone."""
+    torch.manual_seed(seed)
+    backbone = APNet2Model(atom_model=AtomModel(use_GPU=False).model, use_GPU=False)
+    backbone.model(**backbone.example_input())  # sets the lazy layers' sizes
+    return dAPNet2Model(
+        apnet2_model=backbone,
+        ds_root=str(root),
+        ds_spec_type="qca",
+        ds_m1=HF,
+        ds_m2=MP2,
+        ignore_database_null=False,
+        use_GPU=False,
+        **options,
+    )
+
+
+def _label(dataset):
+    return [round(float(y), 4) for batch in dataset for y in batch.y]
+
+
+def test_dapnet2_trains_on_the_difference_of_two_levels(tmp_path):
+    df = _levels()
+    qt.write_levels(df.iloc[:3], df.iloc[4:], tmp_path, val=df.iloc[3:4])
+    model = _dapnet2(tmp_path)
+    train, selection = model.dataset
+    assert _label(train) == [0.5, 1.5, 2.5]
+    assert _label(selection) == [3.5]  # val picks the epoch
+    path = tmp_path / "dap2.pt"
+    model.train(
+        n_epochs=8, lr=1e-3, model_path=str(path), skip_compile=True,
+        dataloader_num_workers=0,
+    )
+    molecules, _ = util.load_dimer_dataset(
+        tmp_path / "raw" / "levels_qca_test.pkl", columns=[HF, MP2]
+    )
+    loaded = dAPNet2Model(
+        apnet2_model=model.apnet2_model, pre_trained_model_path=str(path), use_GPU=False
+    )
+    assert np.isfinite(loaded.predict_qcel_mols(molecules, batch_size=2)).all()
+
+
+def test_dapnet2_accepts_batches_without_short_range_pairs(tmp_path):
+    far = _levels(shift=30.0)
+    qt.write_levels(far.iloc[:4], far.iloc[4:], tmp_path)
+    model = _dapnet2(tmp_path)
+    assert model.dataset[0][0].h_AB.shape[0] == 0
+    model.train(
+        n_epochs=1, lr=1e-3, skip_compile=True, dataloader_num_workers=0
+    )  # fmt: skip
+    molecules, _ = util.load_dimer_dataset(
+        tmp_path / "raw" / "levels_qca_test.pkl", columns=[HF, MP2]
+    )
+    np.testing.assert_array_equal(model.predict_qcel_mols(molecules, batch_size=2), 0)
+
+
+def test_dapnet2_features_follow_the_files_and_the_backbone(tmp_path):
+    df = _levels()
+    qt.write_levels(df.iloc[:4], df.iloc[4:], tmp_path)
+    first = _dapnet2(tmp_path).dataset[0][0].h_AB
+    assert torch.equal(_dapnet2(tmp_path).dataset[0][0].h_AB, first)
+    other = _dapnet2(tmp_path, seed=1).dataset[0][0].h_AB
+    assert not torch.allclose(other, first)
+    # New rows replace the stored features and labels.
+    qt.write_levels(df.iloc[1:4], df.iloc[4:], tmp_path)
+    train = _dapnet2(tmp_path).dataset[0]
+    assert _label(train) == [1.5, 2.5, 3.5]
+    assert train[0].h_AB.shape[0] == first.shape[0] * 3 // 4
+
+
+def test_dapnet2_qca_files_need_a_backbone(tmp_path):
+    df = _levels()
+    qt.write_levels(df.iloc[:4], df.iloc[4:], tmp_path)
+    with pytest.raises(ValueError, match="needs apnet_model"):
+        dAPNet2Model(
+            ds_root=str(tmp_path), ds_spec_type="qca", ds_m1=HF, ds_m2=MP2,
+            ignore_database_null=False, use_GPU=False,
+        )
+
+
+def test_dapnet2_feature_key_needs_weights_and_follows_the_cutoffs():
+    atom_model = AtomModel(use_GPU=False).model
+    keys = set()
+    for r_cut in (5.0, 4.0):
+        torch.manual_seed(0)
+        backbone = APNet2Model(atom_model=atom_model, r_cut=r_cut, use_GPU=False)
+        with pytest.raises(ValueError, match="no weights yet"):
+            _feature_key(backbone)
+        backbone.model(**backbone.example_input())
+        keys.add(_feature_key(backbone))
+        assert _feature_key(backbone) in keys
+    assert len(keys) == 2
