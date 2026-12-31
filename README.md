@@ -281,6 +281,133 @@ print(df_fragments.to_string(index=False))
 #Methyl2_A-T-Butyl_B  0.284465 -0.827971  4.198934 -0.515159 -2.571339
 ```
 
+### External point charges (QM/MM)
+Fused AP-Net2 and AP-Net3 accept Psi4-style point charges. Group the
+`[q, x, y, z]` rows by monomer, with charges in e and coordinates in bohr
+in the same frame as the dimer.
+
+```py
+from apnet_pt import pretrained_models
+from apnet_pt.AtomPairwiseModels.apnet2_fused import APNet2_AM_Model
+
+model = APNet2_AM_Model().set_pretrained_model(model_id=1)
+water = [[-0.834, 9.1, 0.9, 0.0], [0.417, 10.2, 2.4, 0.0], [0.417, 10.2, -0.6, 0.0]]
+model.predict_qcel_mols([mol_dimer], external_potentials=[{"B": water}])
+model.predict_qcel_mols(
+    [mol_dimer],
+    external_potentials=[{"B": water}],
+    external_mode="atoms",
+    external_atomic_numbers=[{"B": [8, 1, 1]}],
+)
+```
+
+| `external_mode` | What the charges do | Use it when |
+|---|---|---|
+| `"field"` (default) | add their electrostatics with the multipoles of the other monomer | they are far from the other monomer, or you do not know the elements |
+| `"atoms"` | join the pair graph with their supplied charges and can affect all four energy components | they touch the other monomer |
+
+Both calls work with a loaded fused `APNet3_AtomType_Model` using
+`use_precomputed_classical=False`. Pass one entry per dimer. Use `None` to
+include a bare dimer in the same batch.
+
+```py
+bare, points, atoms = ap3.predict_qcel_mols(
+    [mol_dimer] * 3, batch_size=3,
+    external_potentials=[None, {"B": water}, {"B": water}],
+    external_mode="atoms",
+    external_atomic_numbers=[None, {"B": [0, 0, 0]}, {"B": [8, 1, 1]}],
+)
+print(points - bare)  # electrostatics and induction, in kcal/mol
+print(atoms - bare)  # electrostatics, exchange, induction, dispersion
+```
+
+Both modes return dimer energies. In `"atoms"` mode, the external sites keep
+their supplied charges and have zero permanent dipoles and quadrupoles.
+AP-Net3 predicts the additional atomic parameters separately from the QM
+monomer so its permanent multipoles stay unchanged. The full graph then
+includes the external atoms in damped electrostatics and induced dipoles.
+Charges with atomic number 0 also polarize the other monomer in AP-Net3's
+`"atoms"` mode, so the solver sees the total charge of the field.
+
+[SPARCLE-QC](https://github.com/Awallace3/sparcleqc) writes its psi4 inputs as
+QCSchema files too, with the elements in `extras`. psi4 ignores them. To run the
+files on QCArchive and predict the same dimers with either fused model:
+
+```py
+import json
+from pathlib import Path
+from qcmlforge import qcschema
+
+ds.add_entries([
+    qcschema.singlepoint_entry(path.stem, json.loads(path.read_text()))
+    for path in Path("4yff").glob("*_psi4_file*.json")
+])
+df = qcschema.external_potentials(ds)  # or of qcschema.load_folder("results")
+model.predict_qcel_mols(
+    list(df["molecule"]),
+    external_potentials=list(df["external_potentials"]),
+    external_mode="atoms",
+    external_atomic_numbers=list(df["external_atomic_numbers"]),
+)
+```
+
+For a water dimer with a third water in B, 2.2 Å from A, changes in kcal/mol
+relative to the dimer alone:
+
+| | elst | exch | ind | disp |
+|---|---|---|---|---|
+| psi4 SAPT0, third water as QM | -1.5 | 11.5 | -0.6 | -2.5 |
+| AP-Net2, `"atoms"` | -0.2 | 11.8 | -1.4 | -2.5 |
+| AP-Net2, `"field"` | 4.5 | 0 | 0 | 0 |
+| AP-Net3 (`ap3_ensemble_0`), `"atoms"` | -0.6 | 11.8 | -0.9 | -2.5 |
+| AP-Net3 (`ap3_ensemble_0`), `"field"` | 4.7 | 0 | 0 | 0 |
+| psi4 F-SAPT0, third water as charges | 3.8 | 0.1 | 0.1 | 0.0 |
+
+- **Elements are never guessed.** A QM/MM field is a bare list of charges, so
+  `"atoms"` raises without `external_atomic_numbers`. Give 0 for charges that are
+  no atoms, such as those moved off a cut bond, and for charges far away: they stay
+  point charges. This saves work. They have no short-range terms and are not
+  polarizable themselves.
+- **QCArchive entries keep the elements in their `attributes`**, which are no part of
+  the computation. Do not use the extras of the molecule: a server stores equal
+  molecules once, with the extras of the first.
+- **Field mode omits polarization.** With the third water
+  behind B (4.8 Å from A) psi4's electrostatics change by -0.96, and AP-Net2's by
+  -0.57, which is the unpolarized value.
+- In AP-Net2, 9,000 charges take about 0.2 s as a field, and 31 s and 5 GB as atoms (CPU).
+
+#### Reuse external atoms in another fused model
+
+`apnet_pt.external_potential.collate_with_external_atoms` takes the model's
+inference collator and appends the selected sites to each monomer before
+batching. Set `predict_external_parameters=True` if the atomic network needs
+to supply features for those sites. Use `add_external_atoms` to fix their
+permanent multipoles before computing interaction energies. Pass any remaining
+point charges to the field evaluator once. For a model with induced dipoles, also
+pass them as `points`: the batch then has their field at each atom of the other
+monomer (`external_field_A`, `external_field_B`).
+
+#### Evaluate a field with another model
+
+Any model that predicts site charges can use
+[`apnet_pt.external_potential`](src/apnet_pt/external_potential.py).
+For example, to evaluate monomer A against the water charges on B above,
+pass A's positions in angstrom and charges in units of the elementary charge
+as PyTorch tensors.
+
+```py
+from apnet_pt.external_potential import parse_external_potential, point_charge_energy
+
+points = parse_external_potential({"B": water})
+delta_elst = point_charge_energy(R_A, q_A, points["B"])  # kcal/mol
+```
+
+Pass `mu=mu_A` and `quad=quad_A` in atomic units when available.
+For charges on both sides, use `field_energy(sites, points)` with
+`sites = {"A": (q_A, mu_A, quad_A, R_A), "B": (q_B, mu_B, quad_B, R_B)}`.
+It includes the interaction between the two sets of point charges once.
+`field_energies` applies the same calculation to a batch of dimers.
+
 ### ΔAP-Net2 error and compute-time estimates
 `dapnet2_model_predict` estimates the interaction-energy error (kcal/mol) of a
 level of theory (`m1`) relative to CCSD(T)/CBS/CP (the only `m2`). Models are

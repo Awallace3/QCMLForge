@@ -114,3 +114,52 @@ def test_saved_entry_name_and_attributes_are_restored(tmp_path):
     (found,) = qcschema.load_folder(tmp_path).iterate_entries()
     assert found.name == "a/b c"
     assert found.attributes == entry["attributes"]
+
+
+FIELD = [[-0.8, 0.0, 0.0, -9.0], [0.4, 1.0, 0.0, -9.5], [0.4, -1.0, 0.0, -9.5]]
+KEYWORDS = {"function_kwargs": {"external_potentials": {"B": FIELD}}}
+NUMBERS = {"B": [8, 1, 0]}
+
+
+def test_input_extras_become_attributes_of_the_entry():
+    pytest.importorskip("qcportal")
+    result = _result()
+    atomic_input = {
+        "molecule": result["molecule"],
+        "driver": "energy",
+        "model": result["model"],
+        "keywords": {"freeze_core": "true", **KEYWORDS},
+        "extras": {"external_atomic_numbers": NUMBERS},
+    }
+    entry = qcschema.singlepoint_entry("a", atomic_input, {"role": "cx"})
+    assert entry.additional_keywords == KEYWORDS  # freeze_core: specification
+    assert entry.attributes == {"external_atomic_numbers": NUMBERS, "role": "cx"}
+    assert not entry.molecule.extras
+
+
+@pytest.mark.parametrize("where", ["qcengine", "qcarchive"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_charges_and_their_elements_are_read_back(where, version, tmp_path, recwarn):
+    numbers = {"external_atomic_numbers": NUMBERS}
+    extras = numbers if where == "qcengine" else {
+        "qca_entry": {"name": "a", "attributes": numbers}
+    }  # fmt: skip
+    result = _result(keywords=KEYWORDS, version=version, **extras)
+    if (where, version) == ("qcengine", 2):  # only the input has them
+        del result["extras"]["external_atomic_numbers"]
+        result["input_data"]["specification"]["extras"] = numbers
+    _write(tmp_path, a=result, b=_result(version=version))
+    df = qcschema.external_potentials(qcschema.load_folder(tmp_path))
+    assert not recwarn.list  # a field is no other level of theory
+    assert list(df["entry_name"]) == ["a", "b"]
+    assert list(df["external_potentials"]) == [{"B": FIELD}, None]
+    assert list(df["external_atomic_numbers"]) == [NUMBERS, None]
+
+
+def test_counterpoise_monomers_have_no_external_potentials(tmp_path, capsys):
+    ghosted = _result(keywords=KEYWORDS)
+    ghosted["molecule"]["real"] = [True, True, True, False]
+    _write(tmp_path, cx=_result(), prot=ghosted, monomer=_result(f"0 1\n{WATER}"))
+    df = qcschema.external_potentials(qcschema.load_folder(tmp_path))
+    assert list(df["entry_name"]) == ["cx"]
+    assert "Skipped 2 entries" in capsys.readouterr().out

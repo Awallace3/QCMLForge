@@ -21,6 +21,12 @@ from ..pt_datasets.ap3_fused_fsapt_ds import (
 )
 from .. import constants
 from .. import model_io
+from ..external_potential import (
+    add_external_atoms,
+    collate_with_external_atoms,
+    predict_fused_with_field,
+    prepare_external_potentials,
+)
 from ..training_tracking import (
     TrackerBackend,
     WandbConfig,
@@ -319,7 +325,7 @@ class APNet2_AM_MPNN(nn.Module):
         oodR = 1.0 / dR
 
         # Identity for 3D
-        delta = torch.eye(3, device=qA.device)
+        delta = torch.eye(3, device=qA.device, dtype=qA.dtype)
 
         # Extracting tensor elements
         qA_source = qA.squeeze(-1).index_select(0, e_ABsr_source)
@@ -427,10 +433,7 @@ class APNet2_AM_MPNN(nn.Module):
             dim=1,
         )
 
-    def forward(
-        self,
-        batch,
-    ):
+    def forward(self, batch, *, return_multipoles: bool = False):
         """
         Compute short-range SAPT components via intramonomer message passing, evaluate multipole electrostatic interactions for intermonomer pairs, and assemble per-edge and per-dimer energy outputs; optionally return atom-pair feature tensors and directional cutoff factors.
 
@@ -442,6 +445,8 @@ class APNet2_AM_MPNN(nn.Module):
                 e_AA_source, e_AA_target, e_BB_source, e_BB_target (intramonomer edge indices for A and B);
                 batch_atomic_A, batch_atomic_B (inputs consumed by the frozen atom_model);
                 total_charge_A (used for determining ndimer size).
+            return_multipoles: Return dimer energies and the site tensors for
+                field evaluation in place of the pair-level outputs.
 
         Returns:
             If self.return_hidden_states is True:
@@ -513,6 +518,23 @@ class APNet2_AM_MPNN(nn.Module):
         qA = qA.reshape(-1, 1)
         qB, muB, quadB, _ = self.atom_model(batch.batch_atomic_B)
         qB = qB.reshape(-1, 1)
+        if "external_index_A" in batch:
+            qA, muA, quadA = add_external_atoms(
+                qA,
+                muA,
+                quadA,
+                batch.atom_index_A,
+                batch.external_index_A,
+                batch.external_charge_A,
+            )
+            qB, muB, quadB = add_external_atoms(
+                qB,
+                muB,
+                quadB,
+                batch.atom_index_B,
+                batch.external_index_B,
+                batch.external_charge_B,
+            )
 
         ################################################################
         ### predict SAPT components via intramonomer message passing ###
@@ -712,6 +734,8 @@ class APNet2_AM_MPNN(nn.Module):
         padded[:, :cols] = E_elst_dimer
         E_elst_dimer = padded
         E_output = E_sr_dimer + E_elst_dimer
+        if return_multipoles:
+            return E_output, {"A": (qA, muA, quadA, RA), "B": (qB, muB, quadB, RB)}
         if self.return_hidden_states:
             return (
                 E_output,
@@ -1223,7 +1247,29 @@ class APNet2_AM_Model:
         verbose=False,
         return_pairs=False,
         return_elst=False,
+        external_potentials=None,
+        external_mode="field",
+        external_atomic_numbers=None,
     ):
+        """Predict elst, exch, indu and disp (kcal/mol) of each dimer.
+
+        Parameters
+        ----------
+        external_potentials : list of dict or None, optional
+            Point charges around each dimer, one entry per molecule, as psi4 takes
+            them: ``{"B": [[q, x, y, z], ...]}`` in bohr. ``"A"`` or ``"B"`` is the
+            monomer that they belong to. See ``apnet_pt.external_potential``.
+        external_mode : {"field", "atoms"}
+            ``"field"`` adds the electrostatics between the charges and the
+            multipoles of the other monomer. The other components do not change,
+            and neither do the multipoles. ``"atoms"`` adds the charges to their
+            monomer in the graph, so that they also get exchange, induction,
+            dispersion and charge penetration. Use it when charges touch the other
+            monomer.
+        external_atomic_numbers : list of dict or None, optional
+            Needed by ``"atoms"``: ``{"B": [8, 1, 1, ...]}``, one number per charge.
+            Charges with 0 stay point charges.
+        """
         assert not (return_elst and return_pairs), (
             "return_elst and return_pairs are not compatible"
         )
@@ -1234,6 +1280,12 @@ class APNet2_AM_Model:
 
         N = len(mols)
         predictions = np.zeros((N, 4))
+        if external_potentials is not None:
+            if return_pairs or return_elst or self.model.return_hidden_states:
+                raise ValueError("external_potentials only support dimer energies")
+            external = prepare_external_potentials(
+                N, external_potentials, external_mode, external_atomic_numbers
+            )
         if return_pairs or return_elst:
             pairwise_energies = []
         if self.model.return_hidden_states:
@@ -1263,8 +1315,21 @@ class APNet2_AM_Model:
                     if return_pairs or return_elst:
                         pairwise_energies.append([])
                 continue
-            dimer_batch = ap2_fused_collate_update_no_target(data)
-            dimer_batch.to(device=self.device)
+            if external_potentials is not None:
+                rows = [i + j for j in valid_indices]
+                atoms, points = zip(*(external[row] for row in rows))
+                dimer_batch = collate_with_external_atoms(
+                    data, atoms, r_cut, r_cut_im, ap2_fused_collate_update_no_target
+                ).to(self.device)
+                predictions[i:upper_bound] = np.nan
+                predictions[rows] = predict_fused_with_field(
+                    self.model,
+                    dimer_batch,
+                    points,
+                    quadrupole_scale=self.model.quadrupole_scale,
+                )
+                continue
+            dimer_batch = ap2_fused_collate_update_no_target(data).to(self.device)
             preds = self.model(dimer_batch)
             if self.model.return_hidden_states:
                 E_sr_dimer, E_sr, E_elst_sr, E_elst_lr, hAB, hBA, cutoff = preds

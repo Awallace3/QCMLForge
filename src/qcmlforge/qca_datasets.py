@@ -504,7 +504,9 @@ def qmmm_example(
     plays the ligand, B the protein) and the MM region is one TIP3P water
     next to B. ``systems`` maps a system name to its three roles,
     ``{"cx" | "lig" | "prot": (Molecule, field)}``, where ``field`` is a list
-    of ``[q, x, y, z]`` rows in bohr or None; see `cdk2_qmmm_example`. All
+    of ``[q, x, y, z]`` rows in bohr or None; see `cdk2_qmmm_example`. A third
+    item, the atomic numbers of the charges, is kept in the entry's attributes
+    for `qcmlforge.qcschema.external_potentials`; psi4 does not see it. All
     three roles share the complex geometry, and ghost atoms give each the
     full counterpoise basis. ``upstream_psi4=False`` runs the J/K builds on
     the GPU through cuEST (the ``saptdft_cuest`` psi4 build).
@@ -531,10 +533,11 @@ def qmmm_example(
                 role: Molecule(**{**data, "real": real.tolist()})
                 for role, real in (("lig", in_a), ("prot", ~in_a))
             }
+            numbers = mm.atomic_numbers.tolist()
             systems[name] = {
-                "cx": (dimer, field),
+                "cx": (dimer, field, numbers),
                 "lig": (ghosted["lig"], None),
-                "prot": (ghosted["prot"], field),
+                "prot": (ghosted["prot"], field, numbers),
             }
     ds = client.add_dataset(
         "singlepoint",
@@ -544,8 +547,11 @@ def qmmm_example(
     )
     entries = []
     for system, roles in systems.items():
-        for role, (molecule, field) in roles.items():
+        for role, (molecule, field, *numbers) in roles.items():
             keywords = {}
+            attributes = {"system": system, "role": role}
+            if numbers:
+                attributes["external_atomic_numbers"] = {"B": numbers[0]}
             if field:
                 keywords = {"function_kwargs": {"external_potentials": {"B": field}}}
             entries.append(
@@ -553,7 +559,7 @@ def qmmm_example(
                     name=f"{system}-{role}",
                     molecule=molecule,
                     additional_keywords=keywords,
-                    attributes={"system": system, "role": role},
+                    attributes=attributes,
                 )
             )
     ds.add_entries(entries)

@@ -211,7 +211,10 @@ dimers = qt.sapt_dimers(ds, "sapt0/jun-cc-pvdz")
 - **QM/MM fields** ride in each entry's
   `additional_keywords["function_kwargs"]["external_potentials"]` as
   `[q, x, y, z]` rows in bohr. psi4's QCEngine runner passes them to
-  `psi4.energy()`. Keep the frame fixed (`no_com`/`no_reorient`, or
+  `psi4.energy()`. The elements of the charges go in the entry's
+  `attributes["external_atomic_numbers"]`, as `{"B": [8, 1, 1]}`, which does not
+  affect the computation; `qcschema.external_potentials(ds)` returns both for
+  AP-Net2. Keep the frame fixed (`no_com`/`no_reorient`, or
   `fix_com`/`fix_orientation`) so the charges stay aligned with the atoms. Make
   ghosted roles by masking `real`, which keeps atom order and frame. Keep
   cuEST QM regions small: CDK2's 206-atom region needed a 466 GB GPU
