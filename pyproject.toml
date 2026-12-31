@@ -12,7 +12,7 @@ description = "Train and run machine-learning models of intermolecular interacti
 readme = "README.md"
 # QCElemental's v1 Molecule, used throughout, does not run on Python 3.14.
 requires-python = ">=3.12,<3.14"
-license = "MIT AND Apache-2.0 AND MPL-2.0"
+license = "MIT"
 license-files = ["LICENSE", "LICENSE-THIRD-PARTY.txt"]
 classifiers = [
     "Intended Audience :: Science/Research",
