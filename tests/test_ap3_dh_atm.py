@@ -85,3 +85,33 @@ def test_trimer_atm_and_polarization():
         model(one)
     with pytest.raises(ValueError, match="nonempty"):
         batch_from_trimers([dict(cluster(), zA=[])])
+
+
+def test_sapt_pair_is_local_symmetric_and_frozen_for_ap3():
+    opts = dict(charge_context="global", charge_feedback=True, charge_multipoles=True)
+    torch.manual_seed(42)
+    control = FF3DH(**opts)
+    torch.manual_seed(42)
+    model = FF3DH(**opts, sapt_pair=True)
+    pair = model.sapt_pair
+    near = batch_from_dimers([cluster("AB")])
+    initial = control(near)[0]
+    before = model.three_body(batch_from_trimers([cluster()]))
+    energy, extra = model(near)
+    torch.testing.assert_close(energy, initial, atol=0, rtol=0)
+    energy.sum().backward()
+    assert pair.net[-1].weight.grad.abs().sum(1).min() > 0
+    torch.optim.Adam(pair.parameters(), lr=0.001).step()
+    new, extra = model(near)
+    correction = extra["sapt_pair_kcal"]
+    assert correction.abs().min() > 0
+    torch.testing.assert_close(new - initial, correction.double())
+    swapped = batch_from_dimers([cluster("BA"), cluster("AC", far=True)])
+    other = model(swapped)[1]["sapt_pair_kcal"]
+    torch.testing.assert_close(other[0], correction[0])
+    assert not other[1].any()
+    model.set_stage("ap3")
+    assert not any(p.requires_grad for p in pair.parameters())
+    assert all(p.requires_grad for p in model.residual.parameters())
+    torch.testing.assert_close(model(near)[0][:, 2], new[:, 2])
+    torch.testing.assert_close(model.three_body(batch_from_trimers([cluster()])), before)

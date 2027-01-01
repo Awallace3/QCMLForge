@@ -7,6 +7,7 @@ from ..ff1.model import H2KCAL
 from ..ff1.trunk import ANG2BOHR, EPS_R, f_cut, mlp
 from ..total_energy.dispersion import SiteATM
 from ..total_energy.ff4 import DEFAULT_MSG_WEIGHTS, GlobalQEqLayer, TopologyHead
+from ..total_energy.pair_residual import PairResidual as SAPTPair
 from . import physics
 from .double_helix_trunk import DoubleHelixTrunk
 from .kernels import safe_unit
@@ -209,7 +210,12 @@ class PairResidual(nn.Module):
 
 
 class FF3DH(FF2Model):
-    """Native DH initialization, new FF3 adapter/readouts, frozen-base AP3 fit."""
+    """Isolated DH monomers, a physical interaction model and frozen-base AP3.
+
+    ``sapt_pair`` adds FF7's zero-start 4.5 Å pair correction to all four
+    interaction components during the physics fit. It freezes with the base
+    before the AP3 fit. Three-molecule ATM is evaluated only by ``three_body``.
+    """
 
     def __init__(
         self,
@@ -218,6 +224,7 @@ class FF3DH(FF2Model):
         charge_context: str | None = None,
         charge_feedback: bool = False,
         charge_multipoles: bool = False,
+        sapt_pair: bool = False,
     ):
         # These legacy flags select the 128-channel feature adapter shape and
         # conservative external-QEq flux, never a pretrained SO3LR network.
@@ -260,6 +267,7 @@ class FF3DH(FF2Model):
                 self.trunk.n_feat + 1, 2 * self.trunk.n_chan, bias=False
             )
             nn.init.zeros_(self.moment_mix.weight)
+        self.sapt_pair = SAPTPair(self.trunk.n_feat) if sapt_pair else None
         self.set_stage("physics")
 
     def set_stage(self, stage):
@@ -349,6 +357,20 @@ class FF3DH(FF2Model):
             raise ValueError("Use three_body for a trimer batch")
         R, atoms, h, u = self._encode(batch)
         pred, extras = self._interaction(batch, R, atoms)
+        if self.sapt_pair is not None:
+            # Only cross-monomer pairs. Keep the isolated atom properties
+            # and analytical polarization/CT available without the residual.
+            i, j = batch["ai"], batch["aj"]
+            xyz = batch["R"]
+            near = (xyz[i] - xyz[j]).square().sum(-1) < self.sapt_pair.cutoff**2
+            delta = self.sapt_pair(
+                xyz, h, atoms["q"], atoms["mu"], atoms["th"], i[near], j[near]
+            )
+            correction = torch.zeros_like(pred).index_add(
+                0, batch["pair_dimer"][near], delta.to(pred)
+            )
+            extras["sapt_pair_kcal"] = correction
+            pred = pred + correction
         if self.stage == "ap3":
             pred = pred + self.residual(batch, h, u, extras)
         return pred, extras
