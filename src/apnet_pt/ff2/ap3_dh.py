@@ -3,9 +3,13 @@
 import torch
 from torch import nn
 
+from ..ff1.model import H2KCAL
 from ..ff1.trunk import ANG2BOHR, EPS_R, f_cut, mlp
+from ..total_energy.dispersion import SiteATM
 from ..total_energy.ff4 import DEFAULT_MSG_WEIGHTS, GlobalQEqLayer, TopologyHead
+from . import physics
 from .double_helix_trunk import DoubleHelixTrunk
+from .kernels import safe_unit
 from .model import FF2Model
 from .so3lr_backbone import SO3LRFeatureTrunk, ev_cartesian
 
@@ -303,7 +307,46 @@ class FF3DH(FF2Model):
     def _forward_atoms(self, batch):
         return self._encode(batch)[:2]
 
+    def _polarization_energy(self, batch, R, z, at):
+        i, j = batch["ai"], batch["aj"]
+        r, rhat = safe_unit(R[j] - R[i])
+        field = self._permanent_field(i, j, r, rhat, self._s_cut(r), z.to(R), at)
+        return physics.polarization(
+            R, at["sqrt_alpha"], at["beta_pol"], field, batch,
+            self.use_cholesky, self.point_x, self.kernel_mode, self.pol_cg_iters,
+        )[0]
+
+    def three_body(self, batch):
+        """Nonadditive ATM and polarization in kcal/mol for ``batch_from_trimers``.
+
+        Add ``total`` once per distinct molecular triple to the sum of dimer
+        interactions. No three-body exchange, charge transfer, or AP3 residual
+        is modeled. Uses the existing monomer and dispersion parameters.
+        """
+        if "sub_index" not in batch:
+            raise ValueError("three_body requires a trimer batch")
+        R, at = self.forward_monomers(batch)
+        alpha = at["alpha_iso"]
+        dg = self.dispersion_globals()
+        # Only intermonomer edges: every closed triangle is an ABC triple.
+        atm = SiteATM()(
+            R, alpha, at["eta"], batch, r42=self.r42.to(alpha),
+            alpha_free=self.alpha_free.to(alpha), a1=dg["a1"].to(alpha),
+            a2=dg["a2"].to(alpha),
+        ) * H2KCAL
+        # Isolated sites have no external field. Subtract the three separate
+        # two-fragment solves, not pair projections of the ABC solution.
+        full = self._polarization_energy(batch, R, batch["z"], at)
+        sub = {k[4:]: v for k, v in batch.items() if k.startswith("sub_")}
+        ix = sub["index"]
+        sites = {k: at[k][ix] for k in ("sqrt_alpha", "beta_pol", "q", "mu", "th")}
+        pairs = self._polarization_energy(sub, R[ix], batch["z"][ix], sites)
+        pol = (full - pairs.reshape(-1, 3).sum(1)) * H2KCAL
+        return {"atm": atm, "polarization": pol, "total": atm + pol}
+
     def forward(self, batch):
+        if "sub_index" in batch:
+            raise ValueError("Use three_body for a trimer batch")
         R, atoms, h, u = self._encode(batch)
         pred, extras = self._interaction(batch, R, atoms)
         if self.stage == "ap3":

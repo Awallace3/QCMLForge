@@ -772,6 +772,12 @@ class FF2Model(FF1Model):
             self.r42[z[i]].to(pd), self.r42[z[j]].to(pd),
             self.alpha_free[z[i]].to(pd), self.alpha_free[z[j]].to(pd),
             dg["a1"].to(pd), dg["a2"].to(pd), dg["s8"].to(pd), s_cut=sc)
+        field = self._permanent_field(i, j, r, rhat, sc, zf, at)
+        return {"elst": elst, "exch": exch, "ct": ct, "disp": disp, "c6": c6,
+                "field": field}
+
+    def _permanent_field(self, i, j, r, rhat, sc, zf, at):
+        pd = self.physics_dtype
         # permanent fields: probes (i, j) <- sources (j, i), both in one call
         probe, source = torch.cat([i, j]), torch.cat([j, i])
         r2, rh2 = torch.cat([r, r]), torch.cat([-rhat, rhat])
@@ -794,9 +800,7 @@ class FF2Model(FF1Model):
                                  r2, rh2, bp, src)
         if sc is not None:
             f = f * torch.cat([sc, sc])[:, None]
-        field = R_b.new_zeros(R_b.shape).index_add(0, probe, f)
-        return {"elst": elst, "exch": exch, "ct": ct, "disp": disp, "c6": c6,
-                "field": field}
+        return r.new_zeros((zf.shape[0], 3)).index_add(0, probe, f)
 
 
 class CompiledFF2(nn.Module):

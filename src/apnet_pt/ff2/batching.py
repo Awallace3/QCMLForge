@@ -119,6 +119,54 @@ def batch_from_dimers(dimers: Sequence[dict], r_cut: float = 5.0,
     return prepare(ff1_batching.batch_from_dimers(dimers, r_cut, dtype, device))
 
 
+def batch_from_trimers(trimers: Sequence[dict], r_cut: float = 5.0,
+                       dtype: torch.dtype = torch.float64, device="cpu") -> dict:
+    """Build ABC and its three dimer layouts for ``FF3DH.three_body``.
+
+    As for dimers, supply zA, RA (angstrom), optional formal charge qA,
+    and corresponding keys for B and C. Each monomer is encoded only once.
+    """
+    parts = [(row, k) for row in trimers for k in "ABC"]
+    sizes = [len(row["z" + k]) for row, k in parts]
+    if not sizes or min(sizes) == 0:
+        raise ValueError("Expected at least one trimer with three nonempty monomers")
+    z = torch.cat([torch.as_tensor(row["z" + k], dtype=torch.long, device=device)
+                   for row, k in parts])
+    R = torch.cat([torch.as_tensor(row["R" + k], dtype=dtype, device=device).reshape(n, 3)
+                   for (row, k), n in zip(parts, sizes)])
+    charge = torch.tensor([float(row.get("q" + k, 0)) for row, k in parts],
+                          dtype=torch.float64, device=device)
+    mon = torch.arange(len(parts), device=device).repeat_interleave(
+        torch.tensor(sizes, device=device))
+    group = mon // 3
+
+    def layout(groups, fragments, count):
+        out = dimer_layout(groups, count)
+        i, j = out["pol_k"], out["pol_l"]
+        cross = fragments[i] != fragments[j]
+        ai, aj = i[cross], j[cross]
+        out.update(atom_dimer=groups, ai=ai, aj=aj, pair_dimer=groups[ai])
+        return out
+
+    batch = layout(group, mon, len(trimers))
+    i, j = batch["pol_k"], batch["pol_l"]
+    same = mon[i] == mon[j]
+    i, j = i[same], j[same]
+    close = (R.detach()[i] - R.detach()[j]).norm(dim=-1) < r_cut
+    edges = torch.stack((i[close], j[close]))
+    edges = torch.cat((edges, edges.flip(0)), dim=1)
+    batch.update(z=z, R=R, monomer=mon, monomer_charge=charge, edges=edges)
+
+    # BC, AC, AB in contiguous groups; sub_index maps back to ABC sites.
+    omit, idx = torch.where((mon % 3)[None, :] != torch.arange(3, device=device)[:, None])
+    pair = 3 * group[idx] + omit
+    order = pair.argsort(stable=True)
+    idx = idx[order]
+    sub = layout(pair[order], mon[idx], len(parts))
+    batch.update({"sub_" + key: value for key, value in sub.items()}, sub_index=idx)
+    return prepare(batch)
+
+
 def batch_from_store(batch: dict) -> dict:
     """A mastiff-classical ``ClassicalStore.batch`` in FF-2's format."""
     return prepare(ff1_batching.batch_from_store(batch))
