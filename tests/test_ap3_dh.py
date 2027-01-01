@@ -7,6 +7,62 @@ from apnet_pt.ff2.double_helix_trunk import DoubleHelixTrunk
 from apnet_pt.total_energy.ff4 import FF4FullEnergy
 
 
+@pytest.mark.parametrize(
+    "feedback,moments", [(True, False), (False, True), (True, True)]
+)
+def test_charge_refinement_isolated_and_equivariant(feedback, moments):
+    d = dict(
+        zA=[8, 1, 1],
+        RA=[[0, 0, 0], [0, 0, 1], [0, 1, 0]],
+        qA=0,
+        zB=[7, 1],
+        RB=[[3, 0, 0], [3, 0, 1]],
+        qB=1,
+    )
+    b = batch_from_dimers([d])
+    torch.manual_seed(42)
+    baseline = FF3DH(charge_context="global")
+    torch.manual_seed(42)
+    model = FF3DH(
+        charge_context="global", charge_feedback=feedback, charge_multipoles=moments
+    )
+    pred, _ = model(b)
+    torch.testing.assert_close(pred, baseline(b)[0], atol=0, rtol=0)
+    # The last QEq layers start at zero. Train them before testing whether
+    # a change to feedback *alone* moves charge on the neutral partner.
+    pred[0, 0].backward()
+    torch.optim.Adam(model.native.qeq.parameters(), lr=0.001).step()
+    model.zero_grad(set_to_none=True)
+    pred, first = model(b)
+    pred[0, 0].backward()
+    shared = set(baseline.state_dict())
+    extra = [p for k, p in model.named_parameters() if k not in shared]
+    assert extra and all(
+        p.grad is not None and p.grad.isfinite().all() and p.grad.abs().max() > 0
+        for p in extra
+    )
+    torch.optim.Adam(extra, lr=0.001).step()
+    pred, atoms = model(b)
+    if feedback:
+        assert not torch.equal(first["q"][:3], atoms["q"][:3])
+    if moments:
+        for key in ("mu", "th"):
+            assert not torch.allclose(first[key], atoms[key])
+    sums = torch.zeros_like(b["monomer_charge"]).index_add_(0, b["monomer"], atoms["q"])
+    torch.testing.assert_close(sums, b["monomer_charge"])
+    moved = batch_from_dimers([{**d, "qB": -1, "RB": [[8, 0, 0], [8, 0, 1]]}])
+    other = model(moved)[1]
+    for key in ("q", "mu", "th"):
+        torch.testing.assert_close(atoms[key][:3], other[key][:3])
+    rotated = dict(b, R=b["R"].roll(1, dims=1))
+    energy, rot = model(rotated)
+    torch.testing.assert_close(energy, pred, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(rot["mu"], atoms["mu"].roll(1, dims=1))
+    torch.testing.assert_close(rot["th"], atoms["th"].roll((1, 1), dims=(1, 2)))
+    model.set_stage("ap3")
+    assert not any(p.requires_grad for p in extra)
+
+
 @pytest.mark.parametrize("mode", ["global", "element"])
 def test_charge_context_before_message_passing(mode):
     torch.manual_seed(42)

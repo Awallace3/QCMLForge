@@ -55,6 +55,7 @@ class DHMonomers(nn.Module):
     def __init__(self, state=None):
         super().__init__()
         self.context = None
+        self.feedback = None
         self.helix = DoubleHelixTrunk()
         self.topo_head = TopologyHead()
         self.adapter = SO3LRFeatureTrunk(
@@ -108,16 +109,25 @@ class DHMonomers(nn.Module):
         h, u, Q = self.adapter.project(x, ev, U=U, T=T)
         for layer in self.adapter.layers:
             h, u, Q = layer.forward_undirected(h, u, Q, i, j, direction, rbf, weight)
-        q, _, _ = self.qeq(
-            z,
-            h,
-            mon,
-            charge,
+        local = dict(
             edge_i=i,
             edge_j=j,
             edge_rbf=rbf,
             edge_gate=fc * p[:, 0].square(),
         )
+        q, _, _ = self.qeq(z, h, mon, charge, **local)
+        if self.feedback is not None:
+            # One differentiable pass on the same isolated graph. Each atom
+            # receives the radial distribution of its neighbors' signed QEq
+            # charges, including in neutral molecules. Keep topology fixed.
+            site = q.to(h)[:, None]
+            kernel = fc[:, None] * rbf
+            neighbors = h.new_zeros((len(h), rbf.shape[1]))
+            neighbors.index_add_(0, i, kernel * site[j])
+            neighbors.index_add_(0, j, kernel * site[i])
+            dx, dh = self.feedback(torch.cat((site, neighbors), 1)).chunk(2, 1)
+            x = x + dx
+            q, _, _ = self.qeq(z, h + dh, mon, charge, **local)
         return x, ev, q, logits
 
 
@@ -197,7 +207,14 @@ class PairResidual(nn.Module):
 class FF3DH(FF2Model):
     """Native DH initialization, new FF3 adapter/readouts, frozen-base AP3 fit."""
 
-    def __init__(self, dh_state=None, *, charge_context: str | None = None):
+    def __init__(
+        self,
+        dh_state=None,
+        *,
+        charge_context: str | None = None,
+        charge_feedback: bool = False,
+        charge_multipoles: bool = False,
+    ):
         # These legacy flags select the 128-channel feature adapter shape and
         # conservative external-QEq flux, never a pretrained SO3LR network.
         super().__init__(
@@ -217,12 +234,28 @@ class FF3DH(FF2Model):
         nn.init.zeros_(self.edge_head[-1].bias)
         self.tune_native = dh_state is None
         self.native = DHMonomers(dh_state)
+        if dh_state is not None and (charge_feedback or charge_multipoles):
+            raise ValueError("Charge refinement requires a trainable DH backbone")
         self.residual = PairResidual()
         if charge_context is not None:
             if dh_state is not None:
                 raise ValueError("Charge context requires a trainable DH backbone")
             # Construct last to preserve the seeded initialization of all shared layers.
             self.native.context = ChargeContext(charge_context)
+        # Start exactly at the unmodified prediction, with shared weights
+        # initialized identically regardless of the optional residuals.
+        if charge_feedback:
+            adapter = self.native.adapter
+            self.native.feedback = nn.Linear(
+                1 + adapter.rbf.centers.numel(), 2 * adapter.n_feat, bias=False
+            )
+            nn.init.zeros_(self.native.feedback.weight)
+        self.moment_mix = None
+        if charge_multipoles:
+            self.moment_mix = nn.Linear(
+                self.trunk.n_feat + 1, 2 * self.trunk.n_chan, bias=False
+            )
+            nn.init.zeros_(self.moment_mix.weight)
         self.set_stage("physics")
 
     def set_stage(self, stage):
@@ -254,6 +287,17 @@ class FF3DH(FF2Model):
         h, u, Q, geo = self.trunk(z, R, edges, x, ev)
         at = self._charges(batch, z, h, geo, so3lr_q=q)
         at.update(self._properties(z, h, u, Q, at, geo))
+        if self.moment_mix is not None:
+            # Refined q and scalar features mix channels, not Cartesian axes.
+            features = torch.cat((h, at["q"].to(h)[:, None]), 1)
+            a, b = self.moment_mix(features).chunk(2, dim=1)
+            gate = at["g_el"]
+            at["mu"] = at["mu"] + gate[:, None] * (u * a[:, None]).sum(-1)
+            at["th"] = at["th"] + gate[:, None, None] * (Q * b[:, None, None]).sum(-1)
+            # Penetration and permanent fields consume the two shells, not
+            # just the net moments supervised by MBIS.
+            at["shell_M"] = torch.stack((at["mu"] + at["d_sr"], -at["d_sr"]), 1)
+            at["shell_T"] = torch.stack((at["th"] + at["Q_sr"], -at["Q_sr"]), 1)
         return batch["R"].double() * ANG2BOHR, at, h, u
 
     def _forward_atoms(self, batch):
