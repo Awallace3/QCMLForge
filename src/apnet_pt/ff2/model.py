@@ -493,7 +493,8 @@ class FF2Model(FF1Model):
                                          "beta", "g_el", "cn", "beta_def", "d_sr",
                                          "Q_sr", "mu_residual", "n0", "s_pos", "s_neg")},
                   "e_pol": e_pol * H2KCAL, "e_ct": ct * H2KCAL,
-                  "c6_pair": pr["c6"], "exch_pair": pr["exch"] * H2KCAL,
+                  "c6_pair": pr["c6"], "elst_pair": pr["elst"] * H2KCAL,
+                  "exch_pair": pr["exch"] * H2KCAL,
                   "disp_pair": pr["disp"] * H2KCAL, "ct_pair": pr["ct"] * H2KCAL,
                   "fragments_by_rule": 0, "induced_dipole": induced}
         return pred, extras

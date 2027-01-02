@@ -215,6 +215,9 @@ class FF3DH(FF2Model):
     ``sapt_pair`` adds FF7's zero-start 4.5 Å pair correction to all four
     interaction components during the physics fit. It freezes with the base
     before the AP3 fit. Three-molecule ATM is evaluated only by ``three_body``.
+    ``pair_features`` optionally adds transverse multipole contractions
+    (angular), analytical edge energies (classical), or one intermolecular
+    message pass (message) inside that correction only.
     """
 
     def __init__(
@@ -225,6 +228,7 @@ class FF3DH(FF2Model):
         charge_feedback: bool = False,
         charge_multipoles: bool = False,
         sapt_pair: bool = False,
+        pair_features: str | None = None,
     ):
         # These legacy flags select the 128-channel feature adapter shape and
         # conservative external-QEq flux, never a pretrained SO3LR network.
@@ -267,7 +271,18 @@ class FF3DH(FF2Model):
                 self.trunk.n_feat + 1, 2 * self.trunk.n_chan, bias=False
             )
             nn.init.zeros_(self.moment_mix.weight)
-        self.sapt_pair = SAPTPair(self.trunk.n_feat) if sapt_pair else None
+        if pair_features is not None and (
+            not sapt_pair or pair_features not in ("angular", "classical", "message")
+        ):
+            raise ValueError("pair_features requires sapt_pair and angular, classical or message")
+        self.sapt_pair = None
+        if sapt_pair:
+            self.sapt_pair = SAPTPair(
+                self.trunk.n_feat,
+                angular=pair_features == "angular",
+                edge_dim=4 if pair_features == "classical" else 0,
+                message=pair_features == "message",
+            )
         self.set_stage("physics")
 
     def set_stage(self, stage):
@@ -363,8 +378,15 @@ class FF3DH(FF2Model):
             i, j = batch["ai"], batch["aj"]
             xyz = batch["R"]
             near = (xyz[i] - xyz[j]).square().sum(-1) < self.sapt_pair.cutoff**2
+            edge = None
+            if self.sapt_pair.edge is not None:
+                # Signed, damped pair energies in kcal/mol. Polarization is
+                # many-body; CT is the pairwise part of induction.
+                keys = ("elst_pair", "exch_pair", "ct_pair", "disp_pair")
+                edge = torch.stack([extras[k][near] for k in keys], 1).asinh().to(h)
             delta = self.sapt_pair(
-                xyz, h, atoms["q"], atoms["mu"], atoms["th"], i[near], j[near]
+                xyz, h, atoms["q"], atoms["mu"], atoms["th"], i[near], j[near],
+                edge=edge,
             )
             correction = torch.zeros_like(pred).index_add(
                 0, batch["pair_dimer"][near], delta.to(pred)

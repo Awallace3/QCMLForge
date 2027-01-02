@@ -115,3 +115,61 @@ def test_sapt_pair_is_local_symmetric_and_frozen_for_ap3():
     assert all(p.requires_grad for p in model.residual.parameters())
     torch.testing.assert_close(model(near)[0][:, 2], new[:, 2])
     torch.testing.assert_close(model.three_body(batch_from_trimers([cluster()])), before)
+
+
+@pytest.mark.parametrize("features", ["angular", "classical", "message"])
+def test_sapt_pair_features_train_without_changing_monomers(features):
+    opts = dict(charge_context="global", charge_feedback=True, charge_multipoles=True,
+                sapt_pair=True)
+    torch.manual_seed(42)
+    base = FF3DH(**opts)
+    torch.manual_seed(42)
+    model = FF3DH(**opts, pair_features=features)
+    shared, weights = base.state_dict(), model.state_dict()
+    for name, tensor in shared.items():
+        torch.testing.assert_close(weights[name], tensor, atol=0, rtol=0)
+    new = [p for name, p in model.named_parameters() if name not in shared]
+    assert new
+    # Two nonspherical partners so transverse contractions do not vanish.
+    ab = dict(cluster("AB"), zB=[8, 1, 1], RB=[[3, .1, .2], [3, 1, 0], [4, 0, 0]], qB=0)
+    batch = batch_from_dimers([ab])
+    expected, atoms = base(batch)
+    torch.testing.assert_close(model(batch)[0], expected, atol=0, rtol=0)
+    optimizer = torch.optim.Adam(model.sapt_pair.parameters(), lr=0.001)
+    for _ in range(3):
+        model.zero_grad()
+        model(batch)[0].sum().backward()
+        optimizer.step()
+    assert all(p.grad is not None and p.grad.isfinite().all() and p.grad.abs().max() > 0
+               for p in new)
+    extra = model(batch)[1]
+    for key in ("q", "mu", "th"):
+        torch.testing.assert_close(extra[key], atoms[key])
+    ba = {k + a: ab[k + b] for k in ("z", "R", "q") for a, b in ("AB", "BA")}
+    rotated = batch_from_dimers([ba, cluster("AC", far=True)])
+    rotated["R"] = rotated["R"][:, [2, 0, 1]]
+    correction = model(rotated)[1]["sapt_pair_kcal"]
+    torch.testing.assert_close(correction[0], extra["sapt_pair_kcal"][0], atol=1e-5, rtol=1e-5)
+    assert not correction[1].any()
+    model.set_stage("ap3")
+    assert not any(p.requires_grad for p in new)
+
+
+def test_sapt_messages_switch_off_before_aggregation():
+    torch.manual_seed(42)
+    head = FF3DH(sapt_pair=True, pair_features="message").sapt_pair.double()
+    with torch.no_grad():
+        head.net[-1].weight.normal_()
+    h = torch.randn(3, 128, dtype=torch.double)
+    q, mu, th = torch.zeros(3), torch.zeros(3, 3), torch.zeros(3, 3, 3)
+    i, j = torch.tensor([0, 0]), torch.tensor([1, 2])
+
+    def first_edge(distance, n=2):
+        pos = h.new_tensor([[0, 0, 0], [3, 0, 0], [0, distance, 0]], requires_grad=True)
+        value = head(pos, h, q, mu, th, i[:n], j[:n])[0].sum()
+        return value, torch.autograd.grad(value, pos)[0][2]
+
+    isolated = first_edge(4.5, 1)
+    assert (first_edge(3.5)[0] - isolated[0]).abs() > 1e-6
+    torch.testing.assert_close(first_edge(4.5), isolated, atol=1e-12, rtol=0)
+    torch.testing.assert_close(first_edge(4.5 - 1e-6), isolated, atol=1e-9, rtol=0)

@@ -21,6 +21,9 @@ class PairResidual(nn.Module):
     smoothly from zero at start to full strength at end.
     ``bond_dim`` enables a zero-initialized correction from invariant
     undirected bond states in the same order as ``i, j``.
+    ``edge_dim`` conditions the first hidden layer on symmetric edge inputs.
+    ``message`` exchanges projected node features once along the supplied
+    edges, applying the same smooth cutoff before neighbor aggregation.
     """
 
     cutoff = 4.5
@@ -30,6 +33,8 @@ class PairResidual(nn.Module):
         self, n_feat: int, *, angular: bool = False,
         inner: tuple[float, float] | None = None,
         bond_dim: int = 0,
+        edge_dim: int = 0,
+        message: bool = False,
     ) -> None:
         super().__init__()
         if inner is not None:
@@ -58,6 +63,11 @@ class PairResidual(nn.Module):
             self.bond = nn.Sequential(nn.Linear(bond_dim, 64), nn.SiLU(), nn.Linear(64, 4))
             nn.init.zeros_(self.bond[-1].weight)
             nn.init.zeros_(self.bond[-1].bias)
+        self.edge = nn.Linear(edge_dim, 64, bias=False) if edge_dim else None
+        self.message = (
+            nn.Sequential(nn.Linear(32 + 16, 32), nn.SiLU(), nn.Linear(32, 32))
+            if message else None
+        )
 
     def forward(
         self,
@@ -69,12 +79,23 @@ class PairResidual(nn.Module):
         i: Tensor,
         j: Tensor,
         bond: Tensor | None = None,
+        edge: Tensor | None = None,
     ) -> Tensor:
         """Return one four-vector per near pair, with positions in Å."""
         diff = pos[j] - pos[i]
         r = diff.norm(dim=-1)
         unit = (diff / r.clamp_min(1e-8)[:, None]).to(h.dtype)
-        nodes = torch.cat((self.project(h), q.to(h.dtype)[:, None]), dim=-1)
+        radial = self.rbf(r.to(h.dtype))
+        # Evaluate from the zero end to avoid cancellation close to cutoff.
+        t = ((self.cutoff - r) / (self.cutoff - self.switch_on)).clamp(0, 1)
+        switch = t.pow(3) * (10 + t * (6 * t - 15))
+        projected = self.project(h)
+        if self.message is not None:
+            env = switch.to(h.dtype)[:, None]
+            to_i = self.message(torch.cat((projected[j], radial), -1)) * env
+            to_j = self.message(torch.cat((projected[i], radial), -1)) * env
+            projected = projected.index_add(0, i, to_i).index_add(0, j, to_j)
+        nodes = torch.cat((projected, q.to(h.dtype)[:, None]), dim=-1)
 
         def endpoint(index: Tensor, axis: Tensor) -> Tensor:
             dip = (mu[index].to(h.dtype) * axis).sum(-1, keepdim=True)
@@ -84,11 +105,13 @@ class PairResidual(nn.Module):
 
         a, b = endpoint(i, unit), endpoint(j, -unit)
         # Squared differences avoid the cusp of |a-b| in force training.
-        inputs = torch.cat((a + b, (a - b).square(), self.rbf(r.to(h.dtype))), -1)
-        # Evaluate from the zero end to avoid cancellation close to cutoff.
-        t = ((self.cutoff - r) / (self.cutoff - self.switch_on)).clamp(0, 1)
-        switch = t.pow(3) * (10 + t * (6 * t - 15))
-        if self.angular is None:
+        inputs = torch.cat((a + b, (a - b).square(), radial), -1)
+        if self.edge is not None:
+            if edge is None:
+                raise ValueError("missing pair-aligned edge features")
+            hidden = self.net[1:-1](self.net[0](inputs) + self.edge(edge))
+            delta = self.net[-1](hidden)
+        elif self.angular is None:
             delta = self.net(inputs)
         else:
             hidden = self.net[:-1](inputs)
